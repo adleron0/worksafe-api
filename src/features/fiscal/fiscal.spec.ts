@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { decryptCertificate, encryptCertificate, loadCertificate } from './certificate';
-import { buildCancelEvent, buildDps, dpsIdOf, DpsInput } from './dps.builder';
+import { buildCancelEvent, buildDps, dpsIdOf, dpsLayoutFor, DpsInput } from './dps.builder';
 import { ibgeOf, money } from './fiscal.utils';
 import { parseNfseXml } from './nfse-xml';
 import { packXml, parseSefinResponse, unpackXml } from './sefin.client';
@@ -20,10 +20,10 @@ const hasXmllint = (() => {
  * O XSD oficial usa "^...$" no padrão da série; em XSD isso não é âncora e o
  * libxml lê os dois como caracteres. A cópia usada no teste tira as âncoras.
  */
-function validate(xml: string, schema: string): string {
+function validate(xml: string, schema: string, xsdDir = XSD_DIR): string {
   const dir = mkdtempSync(join(tmpdir(), 'nfse-'));
-  for (const name of readdirSync(XSD_DIR)) {
-    const text = readFileSync(join(XSD_DIR, name), 'utf8').replace(/value="\^([^"]*)\$"/g, 'value="$1"');
+  for (const name of readdirSync(xsdDir).filter((n) => n.endsWith('.xsd'))) {
+    const text = readFileSync(join(xsdDir, name), 'utf8').replace(/value="\^([^"]*)\$"/g, 'value="$1"');
     writeFileSync(join(dir, name), text);
   }
   const file = join(dir, 'doc.xml');
@@ -38,6 +38,7 @@ function validate(xml: string, schema: string): string {
 
 const base = (): DpsInput => ({
   environment: 'restrita',
+  layout: 'v101',
   issuedAt: new Date('2026-11-25T15:00:00Z'),
   series: '900',
   number: 1,
@@ -142,6 +143,59 @@ describe('fiscal: DPS', () => {
     expect(id).toBe(`PRE${key}101101`);
     const signed = signXml(xml, 'infPedReg', cert.privateKeyPem, cert.certificatePem);
     if (hasXmllint) expect(validate(signed, 'pedRegEvento_v1.01.xsd')).toBe('ok');
+  });
+});
+
+describe('fiscal: DPS no leiaute da NT 009 (produção restrita desde 24/11/2026)', () => {
+  const cert = loadCertificate(makeTestPfx(), 'teste123');
+  const NT009_DIR = join(XSD_DIR, 'nt009');
+  const nt = (): DpsInput => ({ ...base(), layout: 'nt009' });
+
+  afterEach(() => { delete process.env.FISCAL_LAYOUT_PRODUCAO; delete process.env.FISCAL_LAYOUT_RESTRITA; });
+
+  it('escolhe o leiaute pelo ambiente, com troca por variável', () => {
+    expect(dpsLayoutFor('restrita')).toBe('nt009');
+    expect(dpsLayoutFor('producao')).toBe('v101');
+    process.env.FISCAL_LAYOUT_PRODUCAO = 'nt009';
+    process.env.FISCAL_LAYOUT_RESTRITA = 'v101';
+    expect(dpsLayoutFor('producao')).toBe('nt009');
+    expect(dpsLayoutFor('restrita')).toBe('v101');
+    process.env.FISCAL_LAYOUT_PRODUCAO = 'qualquer';
+    expect(dpsLayoutFor('producao')).toBe('v101');
+  });
+
+  it('finNFSe depois do tpEmit, indDest depois do tomador e descrição no fim do cServ', () => {
+    const { xml } = buildDps(nt());
+    expect(xml).toContain('<tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>');
+    expect(xml).toMatch(/<\/toma><indDest>0<\/indDest><serv>/);
+    expect(xml).toMatch(/<cServ><cTribNac>\d{6}<\/cTribNac>.*<xDescServ>[^<]*<\/xDescServ><\/cServ>/);
+    const signed = signXml(xml, 'infDPS', cert.privateKeyPem, cert.certificatePem);
+    if (hasXmllint) expect(validate(signed, 'DPS_v1.01.xsd', NT009_DIR)).toBe('ok');
+  });
+
+  it('sem tomador, com ISS retido e retenções federais', () => {
+    const input = nt();
+    input.taker = null;
+    input.values = { gross: 10000, unconditionalDiscount: 500, issTaxation: 1, issWithheld: true, issRate: 5, federal: { inss: 1100, ir: 150, csll: 100, pisRate: 0.65, cofinsRate: 3 } };
+    input.info = { reference: 'Proposta PC-2026-0042', order: '4500012345', notes: 'Valor líquido' };
+    const { xml } = buildDps(input);
+    expect(xml).toContain('</prest><indDest>0</indDest><serv>');
+    const signed = signXml(xml, 'infDPS', cert.privateKeyPem, cert.certificatePem);
+    if (hasXmllint) expect(validate(signed, 'DPS_v1.01.xsd', NT009_DIR)).toBe('ok');
+  });
+
+  it('grupo IBS/CBS sem finNFSe/indDest e com CST e cClassTrib direto em trib', () => {
+    const input = nt();
+    input.ibsCbs = { indOp: '030101', classTrib: '000001', personalUse: false };
+    const { xml } = buildDps(input);
+    expect(xml).toContain('<IBSCBS><indFinal>0</indFinal><cIndOp>030101</cIndOp><valores><trib><CST>000</CST><cClassTrib>000001</cClassTrib></trib></valores></IBSCBS></infDPS>');
+    const signed = signXml(xml, 'infDPS', cert.privateKeyPem, cert.certificatePem);
+    if (hasXmllint) expect(validate(signed, 'DPS_v1.01.xsd', NT009_DIR)).toBe('ok');
+  });
+
+  it('o leiaute antigo não passa no XSD novo (garante que o teste enxerga a diferença)', () => {
+    const signed = signXml(buildDps(base()).xml, 'infDPS', cert.privateKeyPem, cert.certificatePem);
+    if (hasXmllint) expect(validate(signed, 'DPS_v1.01.xsd', NT009_DIR)).not.toBe('ok');
   });
 });
 

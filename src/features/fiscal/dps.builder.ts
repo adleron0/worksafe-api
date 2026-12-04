@@ -12,6 +12,23 @@ import { clean, dateTimeBr, digits, money, rate, xmlText } from './fiscal.utils'
 export const DPS_VERSION = '1.01';
 export const APP_VERSION = 'WorkSafe-1.0';
 
+/**
+ * Leiaute da DPS. O XSD continua "1.01", mas a NT 009 (reforma tributária) mexeu
+ * na estrutura: finNFSe, indDest e dest saíram do grupo IBS/CBS para o infDPS,
+ * xDescServ foi para o fim de cServ e CST/cClassTrib subiram para trib.
+ * A produção restrita já valida pela NT 009 (XSD de 24/11/2026); a produção
+ * ainda pelo leiaute anterior. Cada ambiente pode ser trocado pelas variáveis
+ * FISCAL_LAYOUT_RESTRITA e FISCAL_LAYOUT_PRODUCAO ('v101' ou 'nt009') quando a
+ * produção virar, sem precisar de deploy de código.
+ */
+export type DpsLayout = 'v101' | 'nt009';
+
+export function dpsLayoutFor(environment: 'restrita' | 'producao'): DpsLayout {
+  const custom = (environment === 'producao' ? process.env.FISCAL_LAYOUT_PRODUCAO : process.env.FISCAL_LAYOUT_RESTRITA)?.trim().toLowerCase();
+  if (custom === 'v101' || custom === 'nt009') return custom;
+  return environment === 'producao' ? 'v101' : 'nt009';
+}
+
 export interface DpsAddress {
   ibge: string; // município (7 dígitos)
   cep: string;
@@ -42,6 +59,7 @@ export interface DpsFederal {
 
 export interface DpsInput {
   environment: 'restrita' | 'producao';
+  layout?: DpsLayout; // vazio = o do ambiente (dpsLayoutFor)
   issuedAt: Date;
   series: string;
   number: number;
@@ -118,6 +136,7 @@ function addressEl(address: DpsAddress): string {
 
 export function buildDps(input: DpsInput): { id: string; xml: string } {
   const id = dpsIdOf(input.emitterIbge, input.provider.cnpj, input.series, input.number);
+  const nt009 = (input.layout ?? dpsLayoutFor(input.environment)) === 'nt009';
   const v = input.values;
   const fed = v.federal ?? {};
   const has = (n?: number) => typeof n === 'number' && n > 0;
@@ -158,9 +177,10 @@ export function buildDps(input: DpsInput): { id: string; xml: string } {
     '<cServ>' +
     el('cTribNac', digits(input.service.nationalCode).padStart(6, '0')) +
     opt('cTribMun', clean(input.service.municipalCode, 3)) +
-    el('xDescServ', clean(input.service.description, 2000)) +
+    (nt009 ? '' : el('xDescServ', clean(input.service.description, 2000))) +
     opt('cNBS', digits(input.service.nbs)) +
     opt('cIntContrib', clean(input.service.internalCode, 20)) +
+    (nt009 ? el('xDescServ', clean(input.service.description, 2000)) : '') +
     '</cServ>' +
     infoCompl +
     '</serv>';
@@ -200,18 +220,25 @@ export function buildDps(input: DpsInput): { id: string; xml: string } {
   const valores = '<valores>' + `<vServPrest>${el('vServ', money(v.gross))}</vServPrest>` + discount + `<trib>${tribMun}${tribFed}${totTrib}</trib>` + '</valores>';
 
   const ib = input.ibsCbs;
-  const ibsCbs = ib
-    ? '<IBSCBS>' +
-      el('finNFSe', 0) +
-      el('indFinal', ib.personalUse ? 1 : 0) +
-      el('cIndOp', digits(ib.indOp).padStart(6, '0')) +
-      el('indDest', 0) +
-      '<valores><trib><gIBSCBS>' +
-      el('CST', digits(ib.classTrib).padStart(6, '0').slice(0, 3)) +
-      el('cClassTrib', digits(ib.classTrib).padStart(6, '0')) +
-      '</gIBSCBS></trib></valores>' +
-      '</IBSCBS>'
-    : '';
+  const classTrib = ib ? digits(ib.classTrib).padStart(6, '0') : '';
+  const ibsCbs = !ib
+    ? ''
+    : nt009
+      ? '<IBSCBS>' +
+        el('indFinal', ib.personalUse ? 1 : 0) +
+        el('cIndOp', digits(ib.indOp).padStart(6, '0')) +
+        '<valores><trib>' + el('CST', classTrib.slice(0, 3)) + el('cClassTrib', classTrib) + '</trib></valores>' +
+        '</IBSCBS>'
+      : '<IBSCBS>' +
+        el('finNFSe', 0) +
+        el('indFinal', ib.personalUse ? 1 : 0) +
+        el('cIndOp', digits(ib.indOp).padStart(6, '0')) +
+        el('indDest', 0) +
+        '<valores><trib><gIBSCBS>' +
+        el('CST', classTrib.slice(0, 3)) +
+        el('cClassTrib', classTrib) +
+        '</gIBSCBS></trib></valores>' +
+        '</IBSCBS>';
 
   const subst = input.substitutes
     ? '<subst>' + el('chSubstda', digits(input.substitutes.accessKey)) + el('cMotivo', input.substitutes.reason) + opt('xMotivo', clean(input.substitutes.description, 255)) + '</subst>'
@@ -228,10 +255,14 @@ export function buildDps(input: DpsInput): { id: string; xml: string } {
     el('nDPS', input.number) +
     el('dCompet', input.competence) +
     el('tpEmit', 1) +
+    // NT 009: finalidade (0 = nota regular) passa a ser obrigatória no infDPS
+    (nt009 ? el('finNFSe', 0) : '') +
     el('cLocEmi', digits(input.emitterIbge)) +
     subst +
     prest +
     toma +
+    // NT 009: indicador do destinatário (0 = o próprio tomador) também obrigatório
+    (nt009 ? el('indDest', 0) : '') +
     serv +
     valores +
     ibsCbs +
