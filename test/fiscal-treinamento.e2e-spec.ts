@@ -21,7 +21,7 @@ process.env.FISCAL_SECRET = 'chave-fiscal-de-teste-com-32-chars!!';
 
 describe('Área fiscal — nota da inscrição (e2e)', () => {
   const ALL = ['view_nfse', 'emitir_nfse', 'cancelar_nfse', 'config_fiscal', 'list_financeiro'];
-  const SEFIN = SEFIN_URLS.restrita;
+  const SEFIN = SEFIN_URLS.producao;
   const key = (n: number) => `2611606212345678000195000000000000${String(n).padStart(4, '0')}26110000000001`.slice(0, 50);
   let jwt: JwtService;
   let job: FiscalTrainingJob;
@@ -58,6 +58,8 @@ describe('Área fiscal — nota da inscrição (e2e)', () => {
       await db.financialRecords.create({ data: { companyId: company.id, gateway: 'manual', status: paid ? 'received' : 'waiting', paymentMethod: 'pix', value: 500, paidAt: paid ? new Date() : null, accrualDate: '2026-11', subscriptionId: sub.id, customerId: (extra.customerId as number) ?? null } });
       return sub;
     };
+    // em Testes (restrita) a nota não gera cobrança, faturamento nem e-mail: aqui o fluxo é o de produção
+    await testDb().fiscal_Settings.updateMany({ data: { environment: 'producao' } });
     return { company, customer, h, subscribe };
   }
 

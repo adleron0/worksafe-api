@@ -42,7 +42,7 @@ export class FiscalReceivedService {
     const targets = entityId
       ? [await this.settings.entityOf(companyId, entityId)]
       : (await this.prisma.fiscal_Settings.findMany({ where: { companyId, certificateEncrypted: { not: null }, entityId: { not: null } }, select: { entityId: true } })).map((r) => r.entityId!);
-    if (!targets.length) throw new BadRequestException('Nenhum CNPJ do grupo tem certificado digital: envie o A1 em Fiscal → Configuração.');
+    if (!targets.length) throw new BadRequestException('Nenhum CNPJ do grupo tem certificado digital: envie o A1 em Empresas do grupo, na aba Fiscal do CNPJ.');
     let created = 0;
     let seen = 0;
     let lastNsu = 0;

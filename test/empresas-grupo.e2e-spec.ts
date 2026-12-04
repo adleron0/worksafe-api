@@ -91,6 +91,26 @@ describe('Empresas do grupo — vários CNPJs (e2e)', () => {
     await api().put(`/company-entities/${first[0].id}`).set(h).send({ active: false }).expect(400);
   });
 
+  it('serviço fiscal emitido por vários CNPJs: filtra a lista e avisa sem travar', async () => {
+    const { customer, state, city, h } = await cenario();
+    const servicos = (await api().get('/company-entities').set(h).expect(200)).body[0];
+    const tr = (await api().post('/company-entities').set(h).send({
+      cnpj: TREINAMENTOS, corporateName: 'WorkSafe Treinamentos Ltda', tradeName: 'WorkSafe Treinamentos',
+      stateId: state.id, cityId: city.id, address: 'Rua do Sol', addressNumber: '10', neighborhood: 'Santo Antônio',
+    }).expect(201)).body;
+    const both = (await api().post('/fiscal/service-codes').set(h).send({ name: 'Treinamento', nationalCode: '080201', issRate: 5, description: 'T.', entityIds: [servicos.id, tr.id] }).expect(201)).body;
+    const onlyServ = (await api().post('/fiscal/service-codes').set(h).send({ name: 'Altura', nationalCode: '070202', issRate: 5, description: 'A.', entityIds: [servicos.id] }).expect(201)).body;
+    const all = (await api().post('/fiscal/service-codes').set(h).send({ name: 'Consultoria', nationalCode: '170101', issRate: 5, description: 'C.' }).expect(201)).body;
+    expect(both.entityIds.sort()).toEqual([servicos.id, tr.id].sort());
+    expect(all.entityIds).toEqual([]);
+    const forTr = (await api().get(`/fiscal/service-codes?entityId=${tr.id}`).set(h).expect(200)).body.map((s: any) => s.id).sort();
+    expect(forTr).toEqual([both.id, all.id].sort());
+    await api().post('/fiscal/service-codes').set(h).send({ name: 'X', nationalCode: '070202', description: 'X.', entityIds: [999999] }).expect(400);
+    // nota por um CNPJ que não está marcado: só aviso
+    const preview = (await api().post('/fiscal/invoices/preview').set(h).send({ takerKind: 'cliente', customerId: customer.id, serviceCodeId: onlyServ.id, grossValue: 100, entityId: tr.id }).expect(200)).body;
+    expect(preview.warnings.join(' ')).toMatch(/não está marcado para WorkSafe Treinamentos/);
+  });
+
   it('nota fiscal sai pelo CNPJ escolhido, com o certificado e a numeração dele', async () => {
     const { company, customer, state, city, h } = await cenario();
     const servicos = (await api().get('/company-entities').set(h).expect(200)).body[0];

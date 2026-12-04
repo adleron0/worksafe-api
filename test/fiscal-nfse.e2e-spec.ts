@@ -20,7 +20,7 @@ process.env.FISCAL_SECRET = 'chave-fiscal-de-teste-com-32-chars!!';
 
 describe('Área fiscal — NFS-e nacional (e2e)', () => {
   const FISCAL = ['view_nfse', 'emitir_nfse', 'cancelar_nfse', 'config_fiscal', 'list_financeiro'];
-  const SEFIN = SEFIN_URLS.restrita;
+  const SEFIN = SEFIN_URLS.producao;
   const CHAVE = '26116062123456780001950000000000000126110000000001';
   const CHAVE2 = '26116062123456780001950000000000000226110000000002';
   let jwt: JwtService;
@@ -75,6 +75,8 @@ describe('Área fiscal — NFS-e nacional (e2e)', () => {
     const ready = (await api().get('/fiscal/settings').set(h).expect(200)).body;
     expect(ready.pending).toEqual([]);
     expect(ready.ready).toBe(true);
+    // em Testes (restrita) a nota não gera cobrança, faturamento nem e-mail: aqui o fluxo é o de produção
+    await testDb().fiscal_Settings.updateMany({ data: { environment: 'producao' } });
     return { company, customer, service, h };
   }
 
@@ -95,6 +97,7 @@ describe('Área fiscal — NFS-e nacional (e2e)', () => {
 
   it('prévia: preenche a discriminação pelo modelo e aponta o que falta', async () => {
     const { customer, service, h } = await cenario();
+    await testDb().fiscal_Settings.updateMany({ data: { environment: 'restrita' } });
     const ok = (await api().post('/fiscal/invoices/preview').set(h).send(draftBody(customer.id, service.id)).expect(200)).body;
     expect(ok.canEmit).toBe(true);
     expect(ok.description).toContain('Indústria Alfa SA');
@@ -240,5 +243,60 @@ describe('Área fiscal — NFS-e nacional (e2e)', () => {
     expect(sent).toContain('<cIndOp>030101</cIndOp>');
     expect(sent).toContain('<CST>000</CST><cClassTrib>000001</cClassTrib>');
   });
-});
 
+  it('Testes (restrita): a nota não gera conta a receber nem faturamento; E1235 reenvia no outro leiaute', async () => {
+    const { customer, service, h } = await cenario();
+    await testDb().fiscal_Settings.updateMany({ data: { environment: 'restrita' } });
+    const RESTRITA = SEFIN_URLS.restrita;
+    const sent: string[] = [];
+    nock(RESTRITA).post('/nfse', (b) => { sent.push(unpackXml(b.dpsXmlGZipB64)); return true; })
+      .reply(400, { erros: [{ Codigo: 'E1235', Descricao: 'Falha no esquema XML' }] });
+    nock(RESTRITA).post('/nfse', (b) => { sent.push(unpackXml(b.dpsXmlGZipB64)); return true; })
+      .reply(201, { chaveAcesso: CHAVE, nfseXmlGZipB64: packXml(nfseXml(CHAVE, '50')) });
+    const inv = (await api().post('/fiscal/invoices').set(h).send({ ...draftBody(customer.id, service.id), emit: true }).expect(201)).body;
+    expect(inv.status).toBe('autorizada');
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toContain('<finNFSe>0</finNFSe>'); // restrita começa pela NT 009
+    expect(sent[1]).not.toContain('<finNFSe>'); // e cai para o leiaute antigo
+    expect(inv.receivables ?? []).toHaveLength(0);
+  });
+
+  it('padrões do serviço: retenções, ISS retido e observações entram na nota nova', async () => {
+    const { customer, h } = await cenario();
+    const withDefaults = (await api().post('/fiscal/service-codes').set(h).send({
+      name: 'Trabalho em altura', nationalCode: '070202', issRate: 5, description: 'Serviço para {cliente}.',
+      defaults: { issWithheld: true, retentions: { ir: 1.5, csll: 1, inss: 0 }, notes: 'Retenção conforme contrato.' },
+    }).expect(201)).body;
+    expect(withDefaults.defaults).toEqual({ issWithheld: true, retentions: { ir: 1.5, csll: 1 }, notes: 'Retenção conforme contrato.' });
+    const body = { ...draftBody(customer.id, withDefaults.id) };
+    const preview = (await api().post('/fiscal/invoices/preview').set(h).send(body).expect(200)).body;
+    expect(preview.calc.issWithheld).toBe(true);
+    expect(preview.calc.federal.ir.value).toBe(22.5);
+    expect(preview.calc.federal.csll.value).toBe(15);
+    // o que vem na tela vale mais que o padrão
+    const typed = (await api().post('/fiscal/invoices/preview').set(h).send({ ...body, issWithheld: false, retentions: {} }).expect(200)).body;
+    expect(typed.calc.issWithheld).toBe(false);
+    expect(typed.calc.federal.ir.value).toBe(0);
+  });
+
+  it('locação de bens móveis (99.04.01): sem ISS, só IBS/CBS', async () => {
+    const { customer, h } = await cenario();
+    const rental = (await api().post('/fiscal/service-codes').set(h).send({
+      name: 'Locação de equipamentos', nationalCode: '990401', issRate: 5, description: 'Locação para {cliente}.', defaults: { issWithheld: true },
+    }).expect(201)).body;
+    expect(rental).toMatchObject({ rental: true, nonIss: true, issRate: null, issTaxation: 4 });
+    expect(rental.defaults.issWithheld).toBe(false);
+    const preview = (await api().post('/fiscal/invoices/preview').set(h).send({ ...draftBody(customer.id, rental.id), issWithheld: true, issRate: 5 }).expect(200)).body;
+    expect(preview.calc.issValue).toBe(0);
+    expect(preview.calc.issWithheld).toBe(false);
+    expect(preview.warnings.join(' ')).toMatch(/locação/i);
+  });
+
+  it('preferências valem para todos os CNPJs', async () => {
+    const { h } = await cenario();
+    await api().put('/fiscal/settings/preferences').set(h).send({ autoSendEmail: true, defaultNotes: 'Obrigado pela preferência.' }).expect(200);
+    const s = (await api().get('/fiscal/settings').set(h).expect(200)).body;
+    expect(s.autoSendEmail).toBe(true);
+    expect(s.defaultNotes).toBe('Obrigado pela preferência.');
+  });
+});

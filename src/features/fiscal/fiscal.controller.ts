@@ -39,6 +39,9 @@ export class FiscalController {
   @Permissions('config_fiscal') @Put('settings')
   updateSettings(@Req() req: Request, @Body() body: Json, @Query('entityId') entityId?: string) { return this.settings.update(actorOf(req), body ?? {}, entityId); }
 
+  @Permissions('config_fiscal') @Put('settings/preferences')
+  updatePreferences(@Req() req: Request, @Body() body: Json) { return this.settings.updatePreferences(actorOf(req), body ?? {}); }
+
   @Permissions('config_fiscal') @Post('settings/certificate') @HttpCode(200)
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 60_000, files: 1 } }))
   certificate(@Req() req: Request, @UploadedFile() file: Express.Multer.File, @Body() body: Json, @Query('entityId') entityId?: string) {

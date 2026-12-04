@@ -5,6 +5,7 @@ import { join } from 'path';
 import { decryptCertificate, encryptCertificate, loadCertificate } from './certificate';
 import { buildCancelEvent, buildDps, dpsIdOf, dpsLayoutFor, DpsInput } from './dps.builder';
 import { ibgeOf, money } from './fiscal.utils';
+import { isNonIssCode, isRentalCode, serviceDefaultsOf } from './invoice.calc';
 import { parseNfseXml } from './nfse-xml';
 import { packXml, parseSefinResponse, unpackXml } from './sefin.client';
 import { makeTestPfx } from './test-certificate';
@@ -193,9 +194,35 @@ describe('fiscal: DPS no leiaute da NT 009 (produção restrita desde 24/11/2026
     if (hasXmllint) expect(validate(signed, 'DPS_v1.01.xsd', NT009_DIR)).toBe('ok');
   });
 
+  it('locação de bens móveis (99.04.01): ISS não incide, sem retenção nem alíquota, válida no XSD', () => {
+    const input = nt();
+    input.service = { ...input.service, nationalCode: '990401' };
+    input.values = { ...input.values, issTaxation: 1, issWithheld: true, issRate: 5 };
+    const { xml } = buildDps(input);
+    expect(xml).toContain('<tribMun><tribISSQN>4</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun>');
+    const signed = signXml(xml, 'infDPS', cert.privateKeyPem, cert.certificatePem);
+    if (hasXmllint) expect(validate(signed, 'DPS_v1.01.xsd', NT009_DIR)).toBe('ok');
+  });
+
   it('o leiaute antigo não passa no XSD novo (garante que o teste enxerga a diferença)', () => {
     const signed = signXml(buildDps(base()).xml, 'infDPS', cert.privateKeyPem, cert.certificatePem);
     if (hasXmllint) expect(validate(signed, 'DPS_v1.01.xsd', NT009_DIR)).not.toBe('ok');
+  });
+});
+
+describe('fiscal: padrões do serviço e códigos sem ISS', () => {
+  it('reconhece locação e os fatos geradores 99.02 a 99.05', () => {
+    expect(isRentalCode('990401')).toBe(true);
+    expect(isNonIssCode('990401')).toBe(true);
+    expect(isNonIssCode('990501')).toBe(true);
+    expect(isNonIssCode('990101')).toBe(false);
+    expect(isNonIssCode('080201')).toBe(false);
+  });
+
+  it('limpa os padrões: só alíquotas positivas, ISS retido booleano e observações aparadas', () => {
+    expect(serviceDefaultsOf({ issWithheld: 1, retentions: { inss: '11', ir: 1.5, csll: 0, pis: 'x', foo: 3 }, notes: '  Pedido {pedido}  ' }))
+      .toEqual({ issWithheld: true, retentions: { inss: 11, ir: 1.5 }, notes: 'Pedido {pedido}' });
+    expect(serviceDefaultsOf(null)).toEqual({});
   });
 });
 

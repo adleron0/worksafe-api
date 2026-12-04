@@ -187,11 +187,13 @@ export function buildDps(input: DpsInput): { id: string; xml: string } {
 
   const discount = v.unconditionalDiscount && v.unconditionalDiscount > 0 ? `<vDescCondIncond>${el('vDescIncond', money(v.unconditionalDiscount))}</vDescCondIncond>` : '';
 
+  // códigos 99.02 a 99.05 (locação etc.): o ISS não incide, sem retenção nem alíquota
+  const nonIss = /^99(0[2-5])\d{2}$/.test(digits(input.service.nationalCode).padStart(6, '0'));
   const tribMun =
     '<tribMun>' +
-    el('tribISSQN', v.issTaxation) +
-    el('tpRetISSQN', v.issWithheld ? 2 : 1) +
-    (typeof v.issRate === 'number' && v.issRate > 0 ? el('pAliq', rate(v.issRate)) : '') +
+    el('tribISSQN', nonIss ? 4 : v.issTaxation) +
+    el('tpRetISSQN', !nonIss && v.issWithheld ? 2 : 1) +
+    (!nonIss && typeof v.issRate === 'number' && v.issRate > 0 ? el('pAliq', rate(v.issRate)) : '') +
     '</tribMun>';
 
   let piscofins = '';

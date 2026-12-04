@@ -6,14 +6,14 @@ import { classificationDefaults } from 'src/features/financial/classification';
 import { RetentionTax, writeRetentions } from 'src/features/financial/retention.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { renderDanfse } from './danfse';
-import { buildCancelEvent, buildDps, DpsInput } from './dps.builder';
+import { buildCancelEvent, buildDps, dpsLayoutFor, DpsInput } from './dps.builder';
 import { cityOfIbge, clean, digits, ibgeOf, isCnpj, isCpf, round2, todayBr, toNumber } from './fiscal.utils';
-import { brl, calcInvoice, CalcResult, FEDERAL_TAXES, FederalTax, fillTemplate, RetentionField } from './invoice.calc';
+import { brl, calcInvoice, CalcResult, FEDERAL_TAXES, FederalTax, fillTemplate, isNonIssCode, isRentalCode, RetentionField, ServiceDefaults, serviceDefaultsOf } from './invoice.calc';
 import { parseEventXml, parseNfseXml } from './nfse-xml';
 import { SefinClient, SefinMessage, SefinResult, SefinTransportError } from './sefin.client';
 import { FiscalActor, FiscalSettingsService } from './settings.service';
 import { signXml } from './xml-signer';
-import { InvoiceOriginService, originOf, ResolvedOrigin } from './invoice.origin';
+import { InvoiceOriginService, originAreaOf, originOf, ResolvedOrigin } from './invoice.origin';
 import { CompanyEntityService } from 'src/features/company-entity/entity.service';
 
 type Tx = Prisma.TransactionClient;
@@ -107,8 +107,9 @@ export class FiscalInvoiceService {
       if (sub?.class?.entityId) return sub.class.entityId;
     }
     if (body.serviceCodeId) {
-      const code = await this.prisma.fiscal_ServiceCode.findFirst({ where: { id: Number(body.serviceCodeId), companyId }, select: { entityId: true } });
-      if (code?.entityId) return code.entityId;
+      // serviço emitido por um CNPJ só: é ele
+      const code = await this.prisma.fiscal_ServiceCode.findFirst({ where: { id: Number(body.serviceCodeId), companyId }, select: { entityIds: true } });
+      if (code?.entityIds.length === 1) return code.entityIds[0];
     }
     return this.entities.resolveId(companyId, undefined, origin?.kind === 'subscriptions' ? 'treinamento' : null);
   }
@@ -181,7 +182,7 @@ export class FiscalInvoiceService {
     return { snapshot, customerId, traineeId };
   }
 
-  private async serviceFrom(companyId: number, body: Record<string, unknown>): Promise<{ snapshot: ServiceSnapshot; defaultDescription: string | null; issRate: number | null }> {
+  private async serviceFrom(companyId: number, body: Record<string, unknown>): Promise<{ snapshot: ServiceSnapshot; defaultDescription: string | null; issRate: number | null; defaults: ServiceDefaults }> {
     const id = Number(body.serviceCodeId) || null;
     if (id) {
       const row = await this.prisma.fiscal_ServiceCode.findFirst({ where: { id, companyId } });
@@ -191,11 +192,12 @@ export class FiscalInvoiceService {
         snapshot: { serviceCodeId: row.id, name: row.name, nationalCode: row.nationalCode, nationalLabel: out.nationalLabel, municipalCode: row.municipalCode, nbsCode: row.nbsCode, issTaxation: row.issTaxation, ibsCbsIndOp: row.ibsCbsIndOp, ibsCbsClassTrib: row.ibsCbsClassTrib },
         defaultDescription: row.description,
         issRate: row.issRate === null ? null : Number(row.issRate),
+        defaults: serviceDefaultsOf(row.defaults),
       };
     }
     const code = digits(body.nationalCode);
     if (!code) throw new BadRequestException('Escolha o serviço fiscal da nota');
-    return { snapshot: { serviceCodeId: null, name: null, nationalCode: code.padStart(6, '0'), nbsCode: digits(body.nbsCode) || null, issTaxation: Number(body.issTaxation) || 1 }, defaultDescription: null, issRate: null };
+    return { snapshot: { serviceCodeId: null, name: null, nationalCode: code.padStart(6, '0'), nbsCode: digits(body.nbsCode) || null, issTaxation: isNonIssCode(code) ? 4 : Number(body.issTaxation) || 1 }, defaultDescription: null, issRate: null, defaults: {} };
   }
 
   // ------------------------------------------------------------------ prévia e validação
@@ -206,10 +208,13 @@ export class FiscalInvoiceService {
     const [settings, emitter] = await Promise.all([this.settings.settingsRow(companyId, entityId), this.settings.emitter(companyId, entityId)]);
     const taker = await this.takerFrom(companyId, body);
     const service = await this.serviceFrom(companyId, body);
-    const retentions = (body.retentions ?? {}) as Partial<Record<FederalTax, RetentionField>>;
-    const issWithheld = !!body.issWithheld;
+    // o que não veio da tela (bots, emissão automática) sai dos padrões do serviço fiscal
+    const fromDefaults = Object.fromEntries(Object.entries(service.defaults.retentions ?? {}).map(([tax, rate]) => [tax, { rate }])) as Partial<Record<FederalTax, RetentionField>>;
+    const retentions = (body.retentions ?? fromDefaults) as Partial<Record<FederalTax, RetentionField>>;
+    const nonIss = isNonIssCode(service.snapshot.nationalCode);
+    const issWithheld = !nonIss && (body.issWithheld === undefined ? !!service.defaults.issWithheld : !!body.issWithheld);
     const typedRate = body.issRate === undefined || body.issRate === '' ? undefined : body.issRate === null ? null : toNumber(body.issRate);
-    const issRate = typedRate !== undefined ? typedRate : service.issRate;
+    const issRate = nonIss ? null : typedRate !== undefined ? typedRate : service.issRate;
     const calc = calcInvoice({ gross: toNumber(body.grossValue), discount: toNumber(body.discountValue), issRate, issWithheld, retentions });
     const competence = dateOnly(body.competence) ?? todayBr();
     // local da prestação: código IBGE, ou cidade e UF digitadas; sem nada, a sede da empresa
@@ -224,7 +229,7 @@ export class FiscalInvoiceService {
     };
     const typedDescription = String(body.description ?? '').trim();
     const description = typedDescription || fillTemplate(service.defaultDescription ?? '', vars);
-    const notesTemplate = body.notes !== undefined ? String(body.notes ?? '') : settings.defaultNotes ?? '';
+    const notesTemplate = body.notes !== undefined ? String(body.notes ?? '') : service.defaults.notes ?? settings.defaultNotes ?? '';
     const notes = fillTemplate(notesTemplate, vars) || null;
 
     const errors = [...calc.errors];
@@ -244,7 +249,12 @@ export class FiscalInvoiceService {
     // ME/EPP com ISS pelo Simples: a alíquota só vai na nota quando o cliente retém (E0625 × E0621)
     if (settings.simplesNacional === 3 && !issWithheld && issRate) warnings.push('No Simples, a alíquota do ISS só vai na nota quando o cliente retém. Ela foi deixada de fora.');
     if (settings.simplesNacional === 3 && issWithheld && issRate !== null && issRate < 2) warnings.push('A alíquota do ISS retido costuma ser de pelo menos 2%. Confira.');
-    if (settings.environment === 'restrita') warnings.push('Ambiente de testes (produção restrita): a nota não tem valor fiscal.');
+    if (isRentalCode(service.snapshot.nationalCode)) {
+      warnings.push('Locação de bens móveis: o ISS não incide (Súmula Vinculante 31 do STF); a nota informa IBS/CBS. Obrigatória a partir de 01/01/2027 (Ato Conjunto RFB/CGIBS nº 7/2026).');
+      if (retentions.inss && (toNumber(retentions.inss.rate) > 0 || toNumber(retentions.inss.value) > 0)) warnings.push('Locação de equipamento sem operador não costuma ter retenção de INSS (não é cessão de mão de obra). Confira com o contador.');
+      if (!settings.ibsCbsEnabled) warnings.push('O grupo IBS/CBS está desligado na configuração. Em 2026 a nota sem ele não é rejeitada; a partir de 2027 ligue-o para a locação.');
+    }
+    if (settings.environment === 'restrita') warnings.push('Ambiente de testes (produção restrita): a nota não tem valor fiscal, não gera conta a receber, não fatura a origem e não é enviada ao cliente.');
     // reforma tributária: o grupo IBS/CBS vai quando ligado na configuração e o serviço tem os códigos
     const sv = service.snapshot;
     if (settings.ibsCbsEnabled) {
@@ -278,8 +288,8 @@ export class FiscalInvoiceService {
       if (contract?.entityId && contract.entityId !== entityId) warnings.push('O contrato desta nota é de outro CNPJ do grupo. Confira o CNPJ emissor.');
     }
     if (service.snapshot.serviceCodeId) {
-      const code = await this.prisma.fiscal_ServiceCode.findFirst({ where: { id: service.snapshot.serviceCodeId }, select: { entityId: true } });
-      if (code?.entityId && code.entityId !== entityId) warnings.push('Este serviço fiscal foi cadastrado para outro CNPJ do grupo.');
+      const code = await this.prisma.fiscal_ServiceCode.findFirst({ where: { id: service.snapshot.serviceCodeId }, select: { entityIds: true } });
+      if (code?.entityIds.length && !code.entityIds.includes(entityId)) warnings.push(`O serviço fiscal não está marcado para ${emitter.tradeName}. Confira se este CNPJ presta o serviço ou marque-o em Fiscal → Serviços fiscais.`);
     }
     const receivable = !origin && receivableIn?.create ? { dueDate: dateOnly(receivableIn.dueDate) ?? competence, description: clean(receivableIn.description, 255) || null, paymentMethod: receivableIn.paymentMethod ?? 'boleto' } : null;
     if (receivable && receivable.dueDate < competence) warnings.push('O vencimento da conta a receber é antes da competência da nota.');
@@ -313,7 +323,7 @@ export class FiscalInvoiceService {
     const place = built.placeOfService ? cityOfIbge(built.placeOfService) : null;
     return {
       ...rest, placeLabel: place ? `${place.name}/${place.uf}` : null, reference: extra.reference, order: extra.order, canEmit: built.errors.length === 0,
-      origin: origin ? { ...origin.origin, amount: origin.amount, label: origin.contract ? `${origin.contract.number} · ${origin.label}` : origin.label } : null,
+      origin: origin ? { ...origin.origin, amount: origin.amount, area: originAreaOf(origin), label: origin.contract ? `${origin.contract.number} · ${origin.label}` : origin.label } : null,
     };
   }
 
@@ -337,7 +347,7 @@ export class FiscalInvoiceService {
       federalRetentions: Object.fromEntries(FEDERAL_TAXES.map((t) => [t, built.calc.federal[t].value])) as Prisma.InputJsonValue,
       netValue: built.calc.net,
       receivable: (built.receivable ?? Prisma.JsonNull) as Prisma.InputJsonValue,
-      origin: (built.origin ? { ...built.origin.origin, label: built.origin.contract ? `${built.origin.contract.number} · ${built.origin.label}` : built.origin.label } : Prisma.JsonNull) as Prisma.InputJsonValue,
+      origin: (built.origin ? { ...built.origin.origin, area: originAreaOf(built.origin), label: built.origin.contract ? `${built.origin.contract.number} · ${built.origin.label}` : built.origin.label } : Prisma.JsonNull) as Prisma.InputJsonValue,
       environment: built.environment,
     };
   }
@@ -516,13 +526,24 @@ export class FiscalInvoiceService {
     });
 
     const input = this.dpsInputOf(reserved, settings, emitter.ibge!, emitter.cnpj, replaces);
-    const dps = buildDps(input);
+    const layout = dpsLayoutFor(settings.environment);
+    const dps = buildDps({ ...input, layout });
     await this.prisma.fiscal_Invoice.update({ where: { id }, data: { dpsId: dps.id } });
     const signed = signXml(dps.xml, 'infDPS', cert.privateKeyPem, cert.certificatePem);
 
     let result: SefinResult;
     try {
       result = await client.emit(signed);
+      // E1235 = XML fora do esquema do ambiente. Na virada de leiaute (NT 009) o ambiente
+      // pode mudar antes da nossa configuração: reenvia a mesma DPS no outro leiaute uma vez.
+      if (!result.ok && result.errors.some((e) => e.code === 'E1235')) {
+        const other = layout === 'nt009' ? 'v101' : 'nt009';
+        const retry = await client.emit(signXml(buildDps({ ...input, layout: other }).xml, 'infDPS', cert.privateKeyPem, cert.certificatePem));
+        if (retry.ok || !retry.errors.some((e) => e.code === 'E1235')) {
+          this.logger.warn(`NFS-e ${id}: o ambiente ${settings.environment} recusou o leiaute ${layout} e aceitou ${other}. Ajuste FISCAL_LAYOUT_${settings.environment === 'producao' ? 'PRODUCAO' : 'RESTRITA'}=${other}.`);
+          result = retry;
+        }
+      }
     } catch (error) {
       const message = error instanceof SefinTransportError ? error.message : 'Falha de conexão';
       await this.prisma.fiscal_InvoiceEvent.create({ data: { invoiceId: id, kind: 'conferida', detail: { erro: message }, userId: actor.userId } });
@@ -585,9 +606,11 @@ export class FiscalInvoiceService {
       if (row.replacesId) await this.applyReplacement(tx, actor, row.replacesId, id);
       await this.createReceivable(tx, actor, id);
     });
-    if (row.origin && !row.originBilledAt && !row.replacesId) await this.billOrigin(actor, id);
+    // nota de teste (produção restrita) não tem valor fiscal: não fatura a origem nem vai ao cliente
+    const test = row.environment === 'restrita';
+    if (!test && row.origin && !row.originBilledAt && !row.replacesId) await this.billOrigin(actor, id);
     const settings = await this.settings.settingsRow(actor.companyId, row.entityId);
-    if (settings.autoSendEmail) {
+    if (!test && settings.autoSendEmail) {
       await this.send(actor, id, {}).catch((error) => this.logger.warn(`E-mail da NFS-e ${id} não enviado: ${error instanceof Error ? error.message : error}`));
     }
     return this.get(actor.companyId, id);
@@ -646,6 +669,11 @@ export class FiscalInvoiceService {
     const row = await tx.fiscal_Invoice.findUnique({ where: { id } });
     const plan = row?.receivable as { dueDate?: string; description?: string | null; paymentMethod?: string } | null;
     if (!row || !plan?.dueDate) return;
+    // nota de teste não vira cobrança de verdade
+    if (row.environment === 'restrita') {
+      await tx.fiscal_Invoice.update({ where: { id }, data: { receivable: Prisma.JsonNull } });
+      return;
+    }
     const extra = ((row.service as unknown as { extra?: ExtraData }).extra ?? {}) as ExtraData;
     const taker = row.taker as unknown as TakerSnapshot;
     const base = round2(Number(row.grossValue) - Number(row.discountValue));

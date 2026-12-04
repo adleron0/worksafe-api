@@ -72,10 +72,10 @@ async function noteBody(ctx: ToolContext, input: Record<string, any>, deps: Tool
   // sem serviço informado, vale o serviço fiscal padrão da empresa
   let serviceCodeId = positiveInt(input.servicoFiscalId);
   if (!serviceCodeId) {
-    const services = (await api(deps).call(ctx, 'GET', 'fiscal/service-codes', { query: positiveInt(input.empresaId) ? { entityId: input.empresaId } : {} })) as Array<{ id: number; isDefault: boolean; entityId: number | null }>;
-    // o padrão do próprio CNPJ vale mais que o padrão de "todos"
-    serviceCodeId = (services.find((sv) => sv.isDefault && sv.entityId) ?? services.find((sv) => sv.isDefault) ?? services[0])?.id ?? null;
-    if (!serviceCodeId) throw new ToolRefusal('Nenhum serviço fiscal cadastrado: cadastre em Fiscal → Configuração');
+    const services = (await api(deps).call(ctx, 'GET', 'fiscal/service-codes', { query: positiveInt(input.empresaId) ? { entityId: input.empresaId } : {} })) as Array<{ id: number; isDefault: boolean }>;
+    // a lista já vem só com os serviços que o CNPJ emite: o padrão, senão o primeiro
+    serviceCodeId = (services.find((sv) => sv.isDefault) ?? services[0])?.id ?? null;
+    if (!serviceCodeId) throw new ToolRefusal('Nenhum serviço fiscal cadastrado para este CNPJ: cadastre em Fiscal → Serviços fiscais');
   }
   return {
     takerKind: 'cliente', customerId: Number(input.clienteId), serviceCodeId,

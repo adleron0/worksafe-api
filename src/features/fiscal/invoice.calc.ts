@@ -11,6 +11,38 @@ export const FEDERAL_TAXES = ['inss', 'ir', 'csll', 'pis', 'cofins'] as const;
 export type FederalTax = (typeof FEDERAL_TAXES)[number];
 export const FEDERAL_LABEL: Record<FederalTax, string> = { inss: 'INSS', ir: 'IR', csll: 'CSLL', pis: 'PIS', cofins: 'COFINS' };
 
+/**
+ * Fatos geradores criados pela reforma (códigos 99.02 a 99.05: locação de bens
+ * móveis, locação e cessão de imóveis, condomínios): o ISS não incide (Súmula
+ * Vinculante 31 do STF para a locação de bens móveis), então a nota vai com
+ * tribISSQN = 4, sem ISS retido e sem alíquota. Só IBS/CBS.
+ */
+export const isNonIssCode = (nationalCode: string) => /^99(0[2-5])\d{2}$/.test(String(nationalCode ?? '').padStart(6, '0'));
+export const isRentalCode = (nationalCode: string) => /^9904\d{2}$/.test(String(nationalCode ?? '').padStart(6, '0'));
+
+/** Padrões gravados no serviço fiscal: a nota nova já nasce com eles. */
+export interface ServiceDefaults {
+  issWithheld?: boolean;
+  retentions?: Partial<Record<FederalTax, number>>; // alíquotas em %
+  notes?: string | null;
+}
+
+export function serviceDefaultsOf(value: unknown): ServiceDefaults {
+  const raw = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+  const out: ServiceDefaults = {};
+  if (raw.issWithheld !== undefined) out.issWithheld = !!raw.issWithheld;
+  const r = (raw.retentions && typeof raw.retentions === 'object' ? raw.retentions : {}) as Record<string, unknown>;
+  const retentions: Partial<Record<FederalTax, number>> = {};
+  for (const tax of FEDERAL_TAXES) {
+    const n = toNumber(r[tax]);
+    if (n > 0) retentions[tax] = Math.min(100, round2(n));
+  }
+  if (Object.keys(retentions).length) out.retentions = retentions;
+  const notes = typeof raw.notes === 'string' ? raw.notes.trim().slice(0, 2000) : '';
+  if (notes) out.notes = notes;
+  return out;
+}
+
 /** Retenção informada: alíquota em % sobre a base e/ou valor (valor vale mais, exceto PIS/COFINS, que vão por alíquota). */
 export type RetentionField = { rate?: number | null; value?: number | null };
 

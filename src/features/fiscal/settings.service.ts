@@ -7,11 +7,14 @@ import { NBS } from './data/nbs';
 import { CORRELACAO_IBSCBS, IND_OP } from './data/ibscbs';
 import { SERVICOS_NACIONAIS } from './data/servicos-nacionais';
 import { clean, digits, normalizeName, toNumber } from './fiscal.utils';
+import { isNonIssCode, isRentalCode, serviceDefaultsOf } from './invoice.calc';
 import { SefinClient, SefinTransportError } from './sefin.client';
 
 export interface FiscalActor { userId: number; companyId: number }
 
 const SETTINGS_FIELDS = ['environment', 'municipalRegistration', 'simplesNacional', 'simplesRegime', 'specialRegime', 'simplesTotalRate', 'pisCofinsCst', 'dpsSeries', 'nextDpsNumber', 'nextDpsNumberTest', 'autoSendEmail', 'autoEmitTraining', 'ibsCbsEnabled', 'rentalNfseFrom', 'defaultNotes'] as const;
+// preferências do grupo: a tela de Fiscal grava em todos os CNPJs de uma vez
+const PREFERENCE_FIELDS = ['autoSendEmail', 'autoEmitTraining', 'ibsCbsEnabled', 'rentalNfseFrom', 'defaultNotes'] as const;
 const CST_VALUES = new Set(['00', '01', '02', '03', '04', '05', '06', '07', '08', '09', '49', '50', '51', '52', '53', '54', '55', '56', '60', '61', '62', '63', '64', '65', '66', '67', '70', '71', '72', '73', '74', '75', '98', '99']);
 
 /** Empresa emissora como a nota precisa dela. */
@@ -35,6 +38,9 @@ export interface Emitter {
  * DPS e o catálogo de serviços fiscais. O certificado nunca sai da API: a tela
  * recebe só titular, CNPJ e validade.
  */
+/** Serviços fiscais que um CNPJ emite: os marcados para ele e os que valem para todos. */
+export const servedBy = (entityId: number): Prisma.Fiscal_ServiceCodeWhereInput => ({ OR: [{ entityIds: { isEmpty: true } }, { entityIds: { has: entityId } }] });
+
 @Injectable()
 export class FiscalSettingsService {
   constructor(private readonly prisma: PrismaService, private readonly entities: CompanyEntityService) {}
@@ -74,7 +80,7 @@ export class FiscalSettingsService {
   /** O que a tela de configuração mostra, com a lista do que falta para emitir. */
   async get(companyId: number, entityId?: number | null) {
     const id = await this.entities.resolveId(companyId, entityId ?? undefined);
-    const serviceWhere = { companyId, inactiveAt: null, OR: [{ entityId: null }, { entityId: id }] };
+    const serviceWhere: Prisma.Fiscal_ServiceCodeWhereInput = { companyId, inactiveAt: null, ...servedBy(id) };
     const [row, emitter, services] = await Promise.all([
       this.settingsRow(companyId, id),
       this.emitter(companyId, id),
@@ -84,7 +90,7 @@ export class FiscalSettingsService {
     const pending: string[] = [];
     if (!process.env.FISCAL_SECRET) pending.push('O servidor ainda não tem a chave FISCAL_SECRET (sem ela o certificado não pode ser guardado).');
     if (!emitter.ibge) pending.push(`Cadastre a cidade do CNPJ ${emitter.tradeName} (Empresas do grupo): o código IBGE sai dela.`);
-    if (!certificateEncrypted) pending.push(`Envie o certificado digital A1 (.pfx) do CNPJ ${emitter.tradeName}.`);
+    if (!certificateEncrypted) pending.push(`Envie o certificado digital A1 (.pfx) de ${emitter.tradeName} (Empresas do grupo → aba Fiscal).`);
     if (row.certificateValidTo && row.certificateValidTo.getTime() < Date.now()) pending.push('O certificado digital venceu. Envie o novo.');
     if (row.certificateDocument && row.certificateDocument.slice(0, 8) !== emitter.cnpj.slice(0, 8)) pending.push(`O certificado é de outro CNPJ. Envie o certificado de ${emitter.tradeName}.`);
     if (row.simplesNacional === 3 && (row.simplesTotalRate === null || Number(row.simplesTotalRate) <= 0)) pending.push('Informe o % aproximado dos tributos no Simples (vai na nota).');
@@ -104,6 +110,18 @@ export class FiscalSettingsService {
       ready: pending.length === 0,
       pending,
     };
+  }
+
+  /**
+   * Preferências que valem para o grupo todo (e-mail automático, observações,
+   * IBS/CBS, data da NFS-e de locação, emissão automática de treinamento):
+   * gravadas em todos os CNPJs, para a tela não precisar escolher um.
+   */
+  async updatePreferences(actor: FiscalActor, body: Record<string, unknown>) {
+    const picked = Object.fromEntries(PREFERENCE_FIELDS.filter((f) => f in body).map((f) => [f, body[f]]));
+    const list = await this.entities.list(actor.companyId);
+    for (const e of list) await this.update(actor, picked, e.id);
+    return this.get(actor.companyId);
   }
 
   async update(actor: FiscalActor, body: Record<string, unknown>, entityId?: unknown) {
@@ -250,12 +268,12 @@ export class FiscalSettingsService {
     const row = await this.settingsRow(companyId, entityId);
     if (!row.certificateEncrypted) {
       const e = await this.emitter(companyId, row.entityId);
-      throw new BadRequestException(`Envie o certificado digital A1 de ${e.tradeName} em Fiscal → Configuração.`);
+      throw new BadRequestException(`Envie o certificado digital A1 de ${e.tradeName} em Empresas do grupo → ${e.tradeName} → aba Fiscal.`);
     }
     try {
       const { pfx, password } = decryptCertificate(row.certificateEncrypted);
       const cert = loadCertificate(pfx, password);
-      if (cert.validTo.getTime() < Date.now()) throw new BadRequestException('O certificado digital venceu. Envie o novo em Fiscal → Configuração.');
+      if (cert.validTo.getTime() < Date.now()) throw new BadRequestException('O certificado digital venceu. Envie o novo em Empresas do grupo, na aba Fiscal do CNPJ.');
       return cert;
     } catch (error) {
       if (error instanceof BadRequestException) throw error;
@@ -270,9 +288,17 @@ export class FiscalSettingsService {
     const cert = await this.certificate(companyId, id);
     const client = new SefinClient(row.environment, cert, 20_000);
     const probe = `DPS${(emitter.ibge ?? '0000000').padStart(7, '0')}2${emitter.cnpj.padStart(14, '0')}${'49999'}${'9'.repeat(15)}`;
+    const where = row.environment === 'producao' ? 'produção' : 'produção restrita';
     try {
-      const exists = await client.dpsExists(probe);
-      return { ok: true, environment: row.environment, message: `Conexão com o ambiente nacional (${row.environment === 'producao' ? 'produção' : 'produção restrita'}) funcionando.`, exists };
+      // A consulta de uma DPS que não existe responde 404 (ou 400 na produção restrita):
+      // qualquer resposta do ambiente nacional que não seja recusa (401/403) prova que o
+      // certificado foi aceito na conexão.
+      const result = await client.getDps(probe);
+      if (result.status === 401 || result.status === 403 || result.status === 495 || result.status === 496) {
+        return { ok: false, environment: row.environment, message: 'O ambiente nacional recusou o certificado.' };
+      }
+      if (result.status >= 500) return { ok: false, environment: row.environment, message: `O ambiente nacional (${where}) está fora do ar agora (HTTP ${result.status}). Tente de novo em alguns minutos.` };
+      return { ok: true, environment: row.environment, message: `Conexão com o ambiente nacional (${where}) funcionando: certificado aceito.`, exists: result.status === 200 };
     } catch (error) {
       const message = error instanceof SefinTransportError ? error.message : error instanceof Error ? error.message : 'Falha na conexão';
       return { ok: false, environment: row.environment, message: /403/.test(message) ? 'O ambiente nacional recusou o certificado.' : message };
@@ -284,7 +310,7 @@ export class FiscalSettingsService {
   /** Serviços fiscais; com `entityId`, só os que valem para aquele CNPJ (os dele e os de todos). */
   async listServiceCodes(companyId: number, includeInactive = false, entityId?: number | null) {
     const rows = await this.prisma.fiscal_ServiceCode.findMany({
-      where: { companyId, ...(includeInactive ? {} : { inactiveAt: null }), ...(entityId ? { OR: [{ entityId: null }, { entityId }] } : {}) },
+      where: { companyId, ...(includeInactive ? {} : { inactiveAt: null }), ...(entityId ? servedBy(entityId) : {}) },
       orderBy: [{ isDefault: 'desc' }, { name: 'asc' }],
     });
     return rows.map((r) => this.serviceCodeOut(r));
@@ -296,6 +322,7 @@ export class FiscalSettingsService {
     const indOp = r.ibsCbsIndOp ? IND_OP.find((i) => i[0] === r.ibsCbsIndOp) : null;
     return {
       ...r, issRate: r.issRate === null ? null : Number(r.issRate), nationalLabel: nat ? `${nat[1]} — ${nat[2]}` : null, nbsLabel: nbs?.[1] ?? null,
+      defaults: serviceDefaultsOf(r.defaults), rental: isRentalCode(r.nationalCode), nonIss: isNonIssCode(r.nationalCode),
       ibsCbsIndOpLabel: indOp?.[1] ?? null, ibsCbsSuggestion: ibsCbsSuggestionOf(r.nationalCode),
     };
   }
@@ -334,7 +361,23 @@ export class FiscalSettingsService {
       data.description = description.slice(0, 2000);
     }
     if ('isDefault' in body) data.isDefault = !!body.isDefault;
-    if ('entityId' in body) data.entityId = body.entityId === null || body.entityId === '' ? null : Number(body.entityId) || null;
+    if ('defaults' in body) {
+      const d = serviceDefaultsOf(body.defaults);
+      data.defaults = Object.keys(d).length ? (d as Prisma.InputJsonValue) : Prisma.JsonNull;
+    }
+    // locação e demais códigos 99.02 a 99.05: o ISS não incide (tribISSQN 4), sem retenção nem alíquota
+    if (typeof data.nationalCode === 'string' && isNonIssCode(data.nationalCode)) {
+      data.issTaxation = 4;
+      data.issRate = null;
+      if (data.defaults && data.defaults !== Prisma.JsonNull) data.defaults = { ...(data.defaults as object), issWithheld: false } as Prisma.InputJsonValue;
+    }
+    // CNPJs que emitem o serviço (vazio = todos); "entityId" das telas antigas vira lista de um
+    if ('entityIds' in body || 'entityId' in body) {
+      const raw = 'entityIds' in body ? body.entityIds : body.entityId === null || body.entityId === '' ? [] : [body.entityId];
+      const list = (Array.isArray(raw) ? raw : [raw]).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+      data.entityIds = [...new Set(list)];
+      data.entityId = null;
+    }
     if ('ibsCbsIndOp' in body) {
       const code = digits(body.ibsCbsIndOp);
       if (code && !IND_OP.some((i) => i[0] === code)) throw new BadRequestException('Indicador da operação não encontrado no Anexo C');
@@ -350,10 +393,10 @@ export class FiscalSettingsService {
 
   async createServiceCode(actor: FiscalActor, body: Record<string, unknown>) {
     const data = this.serviceCodeData(body, false) as Prisma.Fiscal_ServiceCodeUncheckedCreateInput;
-    if (data.entityId) data.entityId = await this.entities.resolveId(actor.companyId, data.entityId);
+    data.entityIds = await this.checkEntities(actor.companyId, data.entityIds as number[] | undefined);
     const created = await this.prisma.$transaction(async (tx) => {
-      // um padrão por CNPJ (e um para "todos")
-      if (data.isDefault) await tx.fiscal_ServiceCode.updateMany({ where: { companyId: actor.companyId, entityId: data.entityId ?? null }, data: { isDefault: false } });
+      // um serviço padrão no grupo (vem escolhido na nota nova quando o CNPJ o emite)
+      if (data.isDefault) await tx.fiscal_ServiceCode.updateMany({ where: { companyId: actor.companyId }, data: { isDefault: false } });
       return tx.fiscal_ServiceCode.create({ data: { ...data, companyId: actor.companyId } });
     });
     return this.serviceCodeOut(created);
@@ -363,14 +406,20 @@ export class FiscalSettingsService {
     const found = await this.prisma.fiscal_ServiceCode.findFirst({ where: { id, companyId: actor.companyId } });
     if (!found) throw new NotFoundException('Serviço fiscal não encontrado');
     const data = this.serviceCodeData(body, true);
-    if (typeof data.entityId === 'number') data.entityId = await this.entities.resolveId(actor.companyId, data.entityId);
+    if (Array.isArray(data.entityIds)) data.entityIds = await this.checkEntities(actor.companyId, data.entityIds as number[]);
     if ('active' in body) data.inactiveAt = body.active ? null : new Date();
-    const scope = data.entityId !== undefined ? (data.entityId as number | null) : found.entityId;
     const updated = await this.prisma.$transaction(async (tx) => {
-      if (data.isDefault) await tx.fiscal_ServiceCode.updateMany({ where: { companyId: actor.companyId, entityId: scope, id: { not: id } }, data: { isDefault: false } });
+      if (data.isDefault) await tx.fiscal_ServiceCode.updateMany({ where: { companyId: actor.companyId, id: { not: id } }, data: { isDefault: false } });
       return tx.fiscal_ServiceCode.update({ where: { id }, data });
     });
     return this.serviceCodeOut(updated);
+  }
+
+  /** Confere se os CNPJs escolhidos são do grupo (e visíveis para o usuário). */
+  private async checkEntities(companyId: number, ids?: number[]): Promise<number[]> {
+    const list = ids ?? [];
+    for (const id of list) await this.entities.resolveId(companyId, id);
+    return list;
   }
 
   // ------------------------------------------------------------------ tabelas oficiais

@@ -23,7 +23,7 @@ describe('Área fiscal — nota da parcela (e2e)', () => {
   const FINANCE = ['list_financeiro', 'create_financeiro', 'update_financeiro', 'inactive_financeiro'];
   const FISCAL = ['view_nfse', 'emitir_nfse', 'cancelar_nfse', 'config_fiscal'];
   const ALL = [...COMMERCIAL, ...FINANCE, ...FISCAL];
-  const SEFIN = SEFIN_URLS.restrita;
+  const SEFIN = SEFIN_URLS.producao;
   const CHAVE = '26116062123456780001950000000000000126110000000001';
   let jwt: JwtService;
   let userId = 0;
@@ -72,6 +72,8 @@ describe('Área fiscal — nota da parcela (e2e)', () => {
     const list = (await api().get('/commercial/contracts').set(h).expect(200)).body;
     const contract = (await api().get(`/commercial/contracts/${list.rows[0].id}`).set(h).expect(200)).body;
     await api().put(`/commercial/contracts/${contract.id}/retention-rates`).set(h).send({ rates: { iss: 5, ir: 1.5 } }).expect(200);
+    // em Testes (restrita) a nota não gera cobrança, faturamento nem e-mail: aqui o fluxo é o de produção
+    await testDb().fiscal_Settings.updateMany({ data: { environment: 'producao' } });
     return { company, customer, contract, h };
   }
 

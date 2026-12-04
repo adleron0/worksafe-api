@@ -89,9 +89,11 @@ model Fiscal_Settings {
 model Fiscal_ServiceCode {
   id          Int     @id @default(autoincrement())
   companyId   Int
-  // CNPJ do grupo (nulo = vale para todos os CNPJs)
+  // legado: um CNPJ só. Desde 12/2026 vale entityIds (o campo fica sempre nulo)
   entityId Int?
   entity   Company_Entity? @relation(fields: [entityId], references: [id])
+  // CNPJs do grupo que emitem este serviço (vazio = todos)
+  entityIds   Int[]   @default([])
   name        String  @db.VarChar(120) // como a equipe chama ("Treinamento NR-35")
   // código de tributação nacional (6 dígitos, Anexo B)
   nationalCode String @db.VarChar(6)
@@ -107,6 +109,8 @@ model Fiscal_ServiceCode {
   ibsCbsClassTrib String? @db.VarChar(6)
   // descrição padrão do serviço (variáveis entre chaves)
   description String  @db.Text
+  // padrões que a nota nova já traz preenchidos: { issWithheld, retentions: { inss, ir, csll, pis, cofins } (alíquotas %), notes }
+  defaults    Json?
   isDefault   Boolean @default(false)
 
   createdAt  DateTime  @default(now())

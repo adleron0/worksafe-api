@@ -7,7 +7,7 @@ import { pendingLines } from 'src/features/stock/rental.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { round2, todayBr } from './fiscal.utils';
 import { coverageUsed } from './fiscal.guards';
-import type { CalcLine } from './invoice.calc';
+import { isRentalCode, type CalcLine } from './invoice.calc';
 
 /**
  * Origem da nota: a parcela da proposta, o boletim de medição de obra ou o que
@@ -34,6 +34,11 @@ export interface InvoiceOrigin {
   paymentMethod?: string | null;
 }
 
+/** Frente da origem: a tela destaca a nota de OS/serviço, de treinamento ou de locação. */
+export type OriginArea = 'servico' | 'treinamento' | 'locacao';
+export const originAreaOf = (resolved: Pick<ResolvedOrigin, 'origin' | 'contract'>): OriginArea | null =>
+  resolved.origin.kind === 'subscriptions' ? 'treinamento' : resolved.origin.kind === 'rental' ? 'locacao' : resolved.contract?.area ?? null;
+
 export interface ResolvedOrigin {
   origin: InvoiceOrigin;
   amount: number; // valor da nota (bruto, antes da caução)
@@ -42,7 +47,7 @@ export interface ResolvedOrigin {
   subscriber?: { name: string; cpf: string; email: string | null; phone: string | null; traineeId: number | null; address: { street: string; number: string; complement: string | null; district: string; cep: string; cityName: string | null; uf: string | null } | null };
   links: Array<{ contractId?: number; installmentId?: number; measurementId?: number; subscriptionId?: number; amount: number }>;
   balance?: number; // saldo a notar do contrato (nota do contrato)
-  contract: { id: number; number: string; title: string; customerOrderNumber: string | null; proposalNumber: string | null; retentionRates: unknown } | null;
+  contract: { id: number; number: string; title: string; customerOrderNumber: string | null; proposalNumber: string | null; area: OriginArea | null; retentionRates: unknown } | null;
 }
 
 interface Actor { userId: number; companyId: number }
@@ -131,8 +136,8 @@ export class InvoiceOriginService {
     });
     if (!contract) throw new NotFoundException('Contrato da nota não encontrado');
     if (contract.status === 'cancelado') throw new ConflictException('Contrato cancelado: não recebe faturamento novo');
-    const proposal = await this.prisma.commercial_Proposal.findUnique({ where: { id: contract.proposalId }, select: { number: true } });
-    const head = { id: contract.id, number: contract.number, title: contract.title, customerOrderNumber: contract.customerOrderNumber, proposalNumber: proposal?.number ?? null, retentionRates: contract.retentionRates };
+    const proposal = await this.prisma.commercial_Proposal.findUnique({ where: { id: contract.proposalId }, select: { number: true, kind: true } });
+    const head = { id: contract.id, number: contract.number, title: contract.title, customerOrderNumber: contract.customerOrderNumber, proposalNumber: proposal?.number ?? null, area: (proposal?.kind ?? null) as OriginArea | null, retentionRates: contract.retentionRates };
     const busy = async (where: { installmentId?: number; measurementId?: number; contractId?: number }) =>
       this.prisma.fiscal_InvoiceLink.findFirst({
         where: { ...where, invoice: { companyId, status: { in: [...ACTIVE] }, ...(ignoreInvoiceId ? { id: { not: ignoreInvoiceId } } : {}), originBilledAt: null } },
@@ -276,8 +281,9 @@ export class InvoiceOriginService {
     if (origin.kind === 'subscriptions') return this.suggestSubscriptions(companyId, resolved);
     const rates = ratesOf(resolved.contract!.retentionRates) as Partial<Record<string, number>>;
     const services = await this.prisma.fiscal_ServiceCode.findMany({ where: { companyId, inactiveAt: null }, orderBy: [{ isDefault: 'desc' }, { id: 'asc' }] });
-    // locação: o serviço fiscal de locação (99.04.01) se existir
-    const service = origin.kind === 'rental' ? services.find((s) => s.nationalCode === '990401') ?? services[0] : services[0];
+    // locação (OL ou contrato de proposta de locação): o serviço fiscal de locação (99.04) se existir
+    const area = originAreaOf(resolved);
+    const service = area === 'locacao' ? services.find((s) => isRentalCode(s.nationalCode)) ?? services[0] : services.find((s) => !isRentalCode(s.nationalCode)) ?? services[0];
     if (origin.kind === 'contract' && origin.mode === 'livre') resolved.amount = resolved.balance ?? resolved.amount;
     const c = resolved.contract!;
     return {
@@ -294,6 +300,7 @@ export class InvoiceOriginService {
       description: `${c.title} — ${resolved.label}.`,
       origin: resolved.origin,
       originLabel: `${c.number} · ${resolved.label}`,
+      originArea: area,
     };
   }
 
@@ -317,6 +324,7 @@ export class InvoiceOriginService {
       description: `Treinamento: ${resolved.label}.`,
       origin: resolved.origin,
       originLabel: resolved.label,
+      originArea: 'treinamento' as const,
     };
   }
 
