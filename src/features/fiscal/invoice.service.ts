@@ -5,7 +5,7 @@ import { EmailService } from 'src/features/email/email.service';
 import { classificationDefaults } from 'src/features/financial/classification';
 import { RetentionTax, writeRetentions } from 'src/features/financial/retention.service';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { renderDanfse } from './danfse';
+import { danfseFromDraft, danfseFromXml, renderDanfse } from './danfse';
 import { buildCancelEvent, buildDps, dpsLayoutFor, DpsInput } from './dps.builder';
 import { cityOfIbge, clean, digits, ibgeOf, isCnpj, isCpf, round2, todayBr, toNumber } from './fiscal.utils';
 import { brl, calcInvoice, CalcResult, FEDERAL_TAXES, FederalTax, fillTemplate, isNonIssCode, isRentalCode, RetentionField, ServiceDefaults, serviceDefaultsOf } from './invoice.calc';
@@ -916,33 +916,40 @@ export class FiscalInvoiceService {
 
   async pdf(companyId: number, id: number): Promise<{ body: Buffer; fileName: string }> {
     const row = await this.row(companyId, id);
+    const fileName = `NFS-e ${row.number ?? `rascunho ${row.id}`}.pdf`;
+    // NT 008: o DANFSe imprime o que está no XML autorizado
+    if (row.xmlKey) {
+      try {
+        const xml = (await this.storage.get(row.xmlKey)).toString('utf8');
+        return { body: await renderDanfse(danfseFromXml(xml, { status: row.status })), fileName };
+      } catch (e) {
+        this.logger.warn(`DANFSe da nota ${row.id}: XML ilegível (${(e as Error).message}); saindo como prévia`);
+      }
+    }
     const [emitter, settings] = await Promise.all([this.settings.emitter(companyId, row.entityId), this.settings.settingsRow(companyId, row.entityId)]);
     const fed = (row.federalRetentions as Record<FederalTax, number> | null) ?? { inss: 0, ir: 0, csll: 0, pis: 0, cofins: 0 };
     const taker = row.taker as unknown as TakerSnapshot;
     const service = row.service as unknown as ServiceSnapshot & { extra?: ExtraData };
-    const body = await renderDanfse({
+    const body = await renderDanfse(danfseFromDraft({
       environment: row.environment,
-      status: row.status,
-      accessKey: row.accessKey,
-      number: row.number,
       dpsSeries: row.dpsSeries,
       dpsNumber: row.dpsNumber,
-      issuedAt: row.issuedAt,
       competence: row.competence,
-      emitter: { name: emitter.name, cnpj: emitter.cnpj, municipalRegistration: settings.municipalRegistration, address: emitter.address, cityName: emitter.cityName, uf: emitter.uf, email: emitter.email, phone: emitter.phone },
-      taker: { document: taker.document, name: taker.name, municipalRegistration: taker.municipalRegistration, email: taker.email, phone: taker.phone, address: taker.address ? { ...taker.address, ibge: taker.address.ibge ?? undefined } : null },
+      emitter: { name: emitter.name, cnpj: emitter.cnpj, municipalRegistration: settings.municipalRegistration, address: emitter.address, cityName: emitter.cityName, uf: emitter.uf, ibge: emitter.ibge, email: emitter.email, phone: emitter.phone },
+      simples: { option: settings.simplesNacional, regime: settings.simplesRegime, specialRegime: settings.specialRegime ?? 0, totalRate: settings.simplesTotalRate === null ? null : Number(settings.simplesTotalRate) },
+      taker: taker ? { document: taker.document, name: taker.name, municipalRegistration: taker.municipalRegistration, email: taker.email, phone: taker.phone, address: taker.address ? { ...taker.address, ibge: taker.address.ibge ?? undefined } : null } : null,
       service: { nationalCode: service.nationalCode, nationalLabel: service.nationalLabel, municipalCode: service.municipalCode, nbsCode: service.nbsCode },
       description: row.description,
       placeOfService: row.placeOfService,
       values: {
-        gross: Number(row.grossValue), discount: Number(row.discountValue), base: round2(Number(row.grossValue) - Number(row.discountValue)),
+        gross: Number(row.grossValue), discount: Number(row.discountValue),
         issRate: row.issRate === null ? null : Number(row.issRate), issValue: Number(row.issValue), issWithheld: row.issWithheld,
         federal: { inss: Number(fed.inss ?? 0), ir: Number(fed.ir ?? 0), csll: Number(fed.csll ?? 0), pis: Number(fed.pis ?? 0), cofins: Number(fed.cofins ?? 0) },
         net: Number(row.netValue),
       },
       notes: service.extra?.notes ?? null,
-    });
-    return { body, fileName: `NFS-e ${row.number ?? `rascunho ${row.id}`}.pdf` };
+    }));
+    return { body, fileName };
   }
 
   /** Envia o PDF e o XML ao contato fiscal do tomador (ou ao e-mail informado). */
