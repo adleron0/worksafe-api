@@ -179,8 +179,10 @@ export class ToolCatalogService {
     const rows = await this.prisma.ai_PendingAction.findMany({
       where: { companyId: ctx.companyId, userId: ctx.userId, ...(conversationId ? { conversationId } : { confirmedAt: null, cancelledAt: null, expiresAt: { gt: new Date() } }) },
       orderBy: { id: 'desc' }, take: 50,
+      include: { toolCall: { select: { botId: true } } },
     });
-    return rows.map((row) => this.presentPending(row));
+    // botId: quem preparou (o escritório põe o papel na mão do bot certo)
+    return rows.map((row) => ({ ...this.presentPending(row), botId: row.toolCall?.botId ?? null }));
   }
 
   presentPending(row: { id: number; tool: string; summary: string; details: Prisma.JsonValue; expiresAt: Date; confirmedAt: Date | null; cancelledAt: Date | null; result: Prisma.JsonValue; error: string | null; conversationId: number | null; createdAt: Date }) {

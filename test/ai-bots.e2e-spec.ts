@@ -202,6 +202,8 @@ describe('Bots de IA (e2e)', () => {
     let { runId } = (await api().post(`/ai/conversations/${conversation.id}/messages`).set(auth(company.id)).send({ text: 'publica' }).expect(201)).body;
     await waitRun(company.id, runId);
     const [first] = (await api().get('/ai/actions').set(auth(company.id)).expect(200)).body;
+    // o escritório virtual põe o papel na mão de quem preparou
+    expect(first.botId).toBe(bot.id);
     await api().post(`/ai/actions/${first.id}/cancel`).set(auth(company.id)).expect(200);
     await api().post(`/ai/actions/${first.id}/confirm`).set(auth(company.id)).expect(409);
 
