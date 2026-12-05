@@ -80,7 +80,7 @@ const USAGE: Array<{ key: string; label: string; model: string }> = [
 ];
 
 /**
- * Empresas do grupo: os CNPJs da WorkSafe dentro do mesmo sistema. Cada
+ * CNPJs da empresa: os CNPJs da WorkSafe dentro do mesmo sistema. Cada
  * registro diz de qual CNPJ é (entityId). Quem não escolhe recebe o CNPJ da
  * frente (treinamento, serviço, locação) ou o padrão: o banco preenche isso
  * sozinho (gatilho ws_entity_fill), e este serviço faz o mesmo na aplicação.
@@ -136,7 +136,7 @@ export class CompanyEntityService {
       await this.ensureFirst(companyId);
       rows = await this.prisma.company_Entity.findMany({ where: { companyId, inactiveAt: null }, orderBy: [{ isDefault: 'desc' }, { id: 'asc' }], select: { id: true, kinds: true } });
     }
-    if (!rows.length) throw new BadRequestException('Cadastre o CNPJ da empresa em Configurações → Empresas do grupo');
+    if (!rows.length) throw new BadRequestException('Cadastre o CNPJ da empresa em Empresa → CNPJs');
     // usuário limitado: escolhe entre os CNPJs dele (o da frente, senão o primeiro)
     const allowed = entityScope.allowed();
     if (allowed) {

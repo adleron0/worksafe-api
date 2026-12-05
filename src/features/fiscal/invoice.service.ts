@@ -245,7 +245,7 @@ export class FiscalInvoiceService {
     if (!description) errors.push('Escreva a discriminação do serviço.');
     if (!placeOfService) errors.push(body.placeCity ? 'Não achei o código IBGE da cidade da prestação. Confira o nome e a UF.' : 'Informe o município onde o serviço foi prestado.');
     if (competence > todayBr()) errors.push('A competência não pode ser depois de hoje.');
-    if (!emitter.ibge) errors.push(`A cidade de ${emitter.tradeName} não está cadastrada em Empresas do grupo (o código IBGE sai dela).`);
+    if (!emitter.ibge) errors.push(`A cidade de ${emitter.tradeName} não está cadastrada em Empresa → CNPJs (o código IBGE sai dela).`);
     // ME/EPP com ISS pelo Simples: a alíquota só vai na nota quando o cliente retém (E0625 × E0621)
     if (settings.simplesNacional === 3 && !issWithheld && issRate) warnings.push('No Simples, a alíquota do ISS só vai na nota quando o cliente retém. Ela foi deixada de fora.');
     if (settings.simplesNacional === 3 && issWithheld && issRate !== null && issRate < 2) warnings.push('A alíquota do ISS retido costuma ser de pelo menos 2%. Confira.');

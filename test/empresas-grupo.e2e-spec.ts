@@ -12,13 +12,13 @@ import { makeCompany, makeSeller } from './setup/factories';
 import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
 
 /**
- * Empresas do grupo: vários CNPJs num sistema só. Cadastro, frente de cada CNPJ,
+ * CNPJs da empresa: vários CNPJs num sistema só. Cadastro, frente de cada CNPJ,
  * preenchimento automático pelo banco (origem ou frente), "distribuir", nota
  * fiscal emitida pelo CNPJ certo com a numeração dele e filtros do financeiro.
  */
 process.env.FISCAL_SECRET = 'chave-fiscal-de-teste-com-32-chars!!';
 
-describe('Empresas do grupo — vários CNPJs (e2e)', () => {
+describe('CNPJs da empresa — vários CNPJs (e2e)', () => {
   const PERMS = ['config_empresas_grupo', 'view_nfse', 'emitir_nfse', 'config_fiscal', 'list_financeiro', 'create_financeiro', 'update_financeiro'];
   const SERVICOS = '12345678000195';
   const TREINAMENTOS = '11222333000181';

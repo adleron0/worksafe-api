@@ -89,8 +89,8 @@ export class FiscalSettingsService {
     const { certificateEncrypted, ...rest } = row;
     const pending: string[] = [];
     if (!process.env.FISCAL_SECRET) pending.push('O servidor ainda não tem a chave FISCAL_SECRET (sem ela o certificado não pode ser guardado).');
-    if (!emitter.ibge) pending.push(`Cadastre a cidade do CNPJ ${emitter.tradeName} (Empresas do grupo): o código IBGE sai dela.`);
-    if (!certificateEncrypted) pending.push(`Envie o certificado digital A1 (.pfx) de ${emitter.tradeName} (Empresas do grupo → aba Fiscal).`);
+    if (!emitter.ibge) pending.push(`Cadastre a cidade do CNPJ ${emitter.tradeName} (Empresa → CNPJs): o código IBGE sai dela.`);
+    if (!certificateEncrypted) pending.push(`Envie o certificado digital A1 (.pfx) de ${emitter.tradeName} (Empresa → CNPJs → aba Fiscal).`);
     if (row.certificateValidTo && row.certificateValidTo.getTime() < Date.now()) pending.push('O certificado digital venceu. Envie o novo.');
     if (row.certificateDocument && row.certificateDocument.slice(0, 8) !== emitter.cnpj.slice(0, 8)) pending.push(`O certificado é de outro CNPJ. Envie o certificado de ${emitter.tradeName}.`);
     if (row.simplesNacional === 3 && (row.simplesTotalRate === null || Number(row.simplesTotalRate) <= 0)) pending.push('Informe o % aproximado dos tributos no Simples (vai na nota).');
@@ -268,12 +268,12 @@ export class FiscalSettingsService {
     const row = await this.settingsRow(companyId, entityId);
     if (!row.certificateEncrypted) {
       const e = await this.emitter(companyId, row.entityId);
-      throw new BadRequestException(`Envie o certificado digital A1 de ${e.tradeName} em Empresas do grupo → ${e.tradeName} → aba Fiscal.`);
+      throw new BadRequestException(`Envie o certificado digital A1 de ${e.tradeName} em Empresa → CNPJs → ${e.tradeName} → aba Fiscal.`);
     }
     try {
       const { pfx, password } = decryptCertificate(row.certificateEncrypted);
       const cert = loadCertificate(pfx, password);
-      if (cert.validTo.getTime() < Date.now()) throw new BadRequestException('O certificado digital venceu. Envie o novo em Empresas do grupo, na aba Fiscal do CNPJ.');
+      if (cert.validTo.getTime() < Date.now()) throw new BadRequestException('O certificado digital venceu. Envie o novo em Empresa → CNPJs, na aba Fiscal do CNPJ.');
       return cert;
     } catch (error) {
       if (error instanceof BadRequestException) throw error;

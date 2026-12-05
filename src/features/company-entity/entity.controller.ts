@@ -9,7 +9,7 @@ const actorOf = (req: Request): EntityActor => {
   return { userId: Number(user?.sub ?? 0), companyId: Number(user?.companyId ?? 0) };
 };
 
-/** Empresas do grupo (CNPJs). A lista é de todos os usuários: as telas mostram o campo "Empresa". */
+/** CNPJs da empresa (CNPJs). A lista é de todos os usuários: as telas mostram o campo "Empresa". */
 @Controller('company-entities')
 export class CompanyEntityController {
   constructor(private readonly entities: CompanyEntityService) {}
