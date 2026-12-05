@@ -1,7 +1,9 @@
-import { Body, Controller, Delete, ForbiddenException, Get, HttpCode, Param, ParseIntPipe, Patch, Post, Put, Query, Req, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, HttpCode, Param, ParseIntPipe, Patch, Post, Put, Query, Req, Res, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { Prisma } from '@prisma/client';
-import { Request } from 'express';
+import { Request, Response } from 'express';
+import { Public } from 'src/auth/decorators/public.decorator';
 import * as multer from 'multer';
 import { Permissions } from 'src/auth/decorators/permissions.decorator';
 import { extractUserPermissions } from 'src/auth/utils/check-permission.util';
@@ -12,6 +14,10 @@ import { UsageService } from './engine/usage.service';
 import { ProviderRegistry } from './providers/provider.registry';
 import { ToolCatalogService } from './tools/tool-catalog.service';
 import { MemoryService } from './memory/memory.service';
+import { AiEventsService } from './engine/ai-events.service';
+import { RouterService } from './engine/router.service';
+import { PresenceService } from './engine/presence.service';
+import { TrustService } from './tools/trust.service';
 
 export const actorOf = (req: Request): BotActor => {
   const user = (req as Request & { user?: { sub?: number; companyId?: number } }).user;
@@ -31,7 +37,65 @@ export class AiController {
     private readonly providers: ProviderRegistry,
     private readonly prisma: PrismaService,
     private readonly memory: MemoryService,
+    private readonly events: AiEventsService,
+    private readonly router: RouterService,
+    private readonly presence: PresenceService,
+    private readonly trust: TrustService,
   ) {}
+
+  // ---------------------------------------------------------------- tempo real (escritório)
+
+  /** Ticket de uso único para abrir o fluxo de eventos (o EventSource não manda o login). */
+  @Permissions('usar_bots') @Post('stream/ticket') @HttpCode(200)
+  streamTicket(@Req() req: Request) { return this.events.ticket(actorOf(req)); }
+
+  @Public() @SkipThrottle() @Get('stream')
+  async stream(@Query('ticket') ticket: string, @Res() res: Response) {
+    const actor = await this.events.redeem(ticket);
+    if (!actor) {
+      res.status(401).json({ statusCode: 401, message: 'Ticket inválido ou vencido' });
+      return;
+    }
+    this.events.open(actor, res);
+  }
+
+  /** Barra de pedidos: para qual bot vai a frase (só entre os que você pode usar). */
+  @Permissions('usar_bots') @Post('route') @HttpCode(200)
+  route(@Req() req: Request, @Body() body: Json) { return this.router.route(actorOf(req), body?.texto ?? body?.text); }
+
+  // ---------------------------------------------------------------- presença
+
+  /** Qualquer tela logada avisa onde está (só a área, sem ids). */
+  @SkipThrottle() @Post('presence') @HttpCode(200)
+  presenceBeat(@Req() req: Request, @Body() body: Json) { return this.presence.beat(actorOf(req), body?.path); }
+
+  @SkipThrottle() @Post('presence/leave') @HttpCode(200)
+  presenceLeave(@Req() req: Request) { return this.presence.leave(actorOf(req)); }
+
+  @Permissions('usar_bots') @Get('presence')
+  presenceList(@Req() req: Request) { return this.presence.list(actorOf(req)); }
+
+  /** "Aparecer como invisível" no escritório. */
+  @Put('presence/visibility')
+  presenceVisibility(@Req() req: Request, @Body() body: Json) { return this.presence.setHidden(actorOf(req), body?.hidden); }
+
+  // ---------------------------------------------------------------- confiança gradual
+
+  @Permissions('update_bots') @Get('trust')
+  trustList(@Req() req: Request) { return this.trust.list(actorOf(req).companyId); }
+
+  @Permissions('update_bots') @Get('trust/options')
+  trustOptions(@Req() req: Request) { return this.trust.options(actorOf(req).companyId); }
+
+  @Permissions('update_bots') @Post('trust')
+  trustCreate(@Req() req: Request, @Body() body: Json) { return this.trust.create(actorOf(req), body); }
+
+  @Permissions('update_bots') @Delete('trust/:id')
+  trustRemove(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.trust.remove(actorOf(req).companyId, id); }
+
+  /** O que os bots fizeram sozinhos hoje, a seu pedido. */
+  @Permissions('usar_bots') @Get('trust/today')
+  trustToday(@Req() req: Request) { return this.trust.today(actorOf(req)); }
 
   /** Para o menu e a tela: ligado?, fornecedores com chave e o gasto do mês (este só para quem audita). */
   @Get('status')
@@ -43,7 +107,7 @@ export class AiController {
       mcpEnabled: process.env.MCP_ENABLED !== 'false',
       providers: this.providers.status(),
       usage: audits ? await this.usage.summary(actor.companyId) : null,
-      pendingActions: (await this.catalog.pending(actor)).length,
+      pendingActions: (await this.catalog.pending({ userId: actor.userId, companyId: actor.companyId })).length,
     };
   }
 
@@ -185,6 +249,13 @@ export class AiController {
     return { ...out.action, message: out.result?.message ?? null, link: out.result?.link ?? null };
   }
 
+  /** "Ajustar": cancela e manda o ajuste na conversa do bot, que refaz. */
+  @Permissions('usar_bots') @Post('actions/:id/adjust') @HttpCode(200)
+  adjust(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) {
+    const actor = actorOf(req);
+    return this.agent.adjust(actor, id, body?.texto ?? body?.text, (actionId) => this.catalog.cancel(actor, actionId));
+  }
+
   @Post('actions/:id/cancel') @HttpCode(200)
   async cancel(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
     const actor = this.assertCanAct(req);
@@ -220,7 +291,7 @@ export class AiController {
       total,
       rows: rows.map((row) => ({
         id: row.id, createdAt: row.createdAt, user: userName.get(row.userId) ?? `#${row.userId}`, origin: row.origin, bot: row.botId ? botName.get(row.botId) ?? null : null,
-        tool: row.tool, title: this.catalog.get(row.tool)?.title ?? row.tool, status: row.status, input: row.input, outputSummary: row.outputSummary, durationMs: row.durationMs,
+        tool: row.tool, title: this.catalog.get(row.tool)?.title ?? row.tool, status: row.status, input: row.input, outputSummary: row.outputSummary, durationMs: row.durationMs, autoApproved: row.autoApproved,
       })),
     };
   }

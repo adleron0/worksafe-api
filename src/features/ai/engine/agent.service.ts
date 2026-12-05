@@ -15,6 +15,7 @@ import { ToolContext, ToolRefusal } from '../tools/tool.types';
 import { ToolOutcome } from '../tools/tool-catalog.service';
 import { TEAM_TOOL_NAMES } from '../tools/team.tools';
 import { ModelTarget, UsageService } from './usage.service';
+import { AiEventsService } from './ai-events.service';
 import { MemoryService } from '../memory/memory.service';
 import { MEMORY_TOOL_NAMES } from '../tools/memory.tools';
 
@@ -70,6 +71,7 @@ export class AgentService implements TeamPort {
     private readonly storage: PrivateStorageService,
     private readonly memory: MemoryService,
     deps: ToolDeps,
+    private readonly events: AiEventsService,
   ) {
     deps.team = this;
   }
@@ -362,6 +364,9 @@ export class AgentService implements TeamPort {
   private async loop(ctx: ToolContext & { runId: number; conversationId: number; botId: number }, bot: Ai_Bot, maxTurns = MAX_TURNS): Promise<void> {
     const steps: RunStep[] = [];
     const saveSteps = () => this.prisma.ai_Run.update({ where: { id: ctx.runId }, data: { steps: steps as unknown as Prisma.InputJsonValue } });
+    // tempo real (escritório): quem pode usar o bot vê que ele está ocupado; o texto do passo, só quem pediu
+    const live = { type: 'run' as const, companyId: ctx.companyId, botId: bot.id, permissionKey: bot.permissionKey, userId: ctx.userId, runId: ctx.runId };
+    this.events.emit({ ...live, phase: 'started' });
     let cost = 0;
     // modo econômico: quantas idas em cada modelo, quanto custou o econômico e quantas escaladas
     const tally = { primarySteps: 0, economySteps: 0, escalations: 0, economyCost: 0 };
@@ -444,6 +449,7 @@ export class AgentService implements TeamPort {
           const step: RunStep = { at: new Date().toISOString(), kind: 'tool', label: (tool?.label ? tool.label(call.input ?? {}) : tool?.title) ?? call.name, tool: call.name, status: 'running' };
           steps.push(step);
           await saveSteps();
+          this.events.emit({ ...live, phase: 'step', label: step.label, tool: call.name });
           const key = tool?.risk === 'read' && allowedNames.includes(call.name) ? `${call.name}:${stableJson(call.input ?? {})}` : null;
           const cached = key ? memo.get(key) : undefined;
           const outcome = cached ?? (await this.catalog.call(ctx, call.name, call.input, allowedNames));
@@ -474,6 +480,8 @@ export class AgentService implements TeamPort {
       await this.prisma.ai_Run.update({ where: { id: ctx.runId }, data: { status: 'error', error: message.slice(0, 1000), endedAt: new Date(), ...runTotals(), steps: steps as unknown as Prisma.InputJsonValue } });
     } finally {
       await this.prisma.ai_Conversation.update({ where: { id: ctx.conversationId }, data: { lastMessageAt: new Date() } }).catch(() => undefined);
+      const final = await this.prisma.ai_Run.findUnique({ where: { id: ctx.runId }, select: { status: true } }).catch(() => null);
+      this.events.emit({ ...live, phase: 'finished', status: final?.status ?? 'done' });
     }
     // depois da resposta (não atrasa a pessoa): resume a conversa se ela cresceu
     await this.summarize(ctx, bot).catch((error) => console.error('[ai] resumo da conversa falhou', error));
@@ -756,6 +764,28 @@ export class AgentService implements TeamPort {
       conversaId: conversation.id, botId: colleague.id, colega: persona,
       instrucao: `Pronto: a conversa com ${persona} já está aberta com o resumo. Diga à pessoa, em uma frase, para continuar por lá pelo botão logo abaixo.`,
     };
+  }
+
+  // ---------------------------------------------------------------- ajustar (escritório)
+
+  /**
+   * "Ajustar" no cartão: cancela a ação e manda o pedido de ajuste na mesma
+   * conversa; o bot refaz o trabalho (e prepara um cartão novo).
+   */
+  async adjust(actor: BotActor, actionId: number, rawText: unknown, cancel: (id: number) => Promise<unknown>) {
+    const text = String(rawText ?? '').trim().slice(0, 2000);
+    if (!text) throw new BadRequestException('Diga o que ajustar');
+    const action = await this.prisma.ai_PendingAction.findFirst({ where: { id: actionId, companyId: actor.companyId, userId: actor.userId } });
+    if (!action) throw new NotFoundException('Ação não encontrada');
+    if (action.confirmedAt || action.cancelledAt) throw new ConflictException('Esta ação já foi resolvida');
+    if (!action.conversationId) throw new ConflictException('Esta ação veio do app de IA: peça o ajuste por lá');
+    const conversation = await this.own(actor, action.conversationId);
+    if (conversation.archivedAt) throw new ConflictException('A conversa desta ação foi arquivada');
+    const running = await this.prisma.ai_Run.findFirst({ where: { conversationId: action.conversationId, status: 'running' }, select: { id: true } });
+    if (running) throw new ConflictException('O bot ainda está trabalhando nesta conversa. Espere ele terminar para pedir o ajuste');
+    await cancel(actionId);
+    const out = await this.send(actor, action.conversationId, `Ajuste na ação "${action.summary.slice(0, 200)}" (cancelei a anterior): ${text}`, [], { label: 'Escritório', path: '/bots/escritorio' });
+    return { ...out, conversationId: action.conversationId };
   }
 
   // ---------------------------------------------------------------- confirmação na conversa

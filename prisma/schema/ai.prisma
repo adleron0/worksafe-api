@@ -153,6 +153,9 @@ model Ai_ToolCall {
   // ok | refused | denied | error | pending
   status        String   @db.VarChar(12)
   durationMs    Int      @default(0)
+  // feito sozinho por uma regra de confiança (Ai_TrustRule), sem o clique
+  autoApproved  Boolean  @default(false)
+  trustRuleId   Int?
   createdAt     DateTime @default(now())
 
   pendingActions Ai_PendingAction[]
@@ -497,4 +500,24 @@ model Ai_Memory {
 
   @@index([companyId, botId, scope, userId])
   @@index([lastUsedAt])
+}
+
+// Confiança gradual: a empresa deixa um bot fazer uma ação sensível sozinho,
+// dentro de limites. Ações da lista bloqueada (TRUST_BLOCKED) nunca entram.
+model Ai_TrustRule {
+  id          Int       @id @default(autoincrement())
+  companyId   Int
+  botId       Int
+  tool        String    @db.VarChar(80)
+  // ask | auto
+  mode        String    @default("auto") @db.VarChar(8)
+  // valor máximo por ação (só vale se a ação diz o valor; sem valor, pergunta)
+  maxAmount   Decimal?  @db.Decimal(14, 2)
+  // quantas vezes por dia, na empresa toda
+  maxPerDay   Int?
+  createdById Int
+  createdAt   DateTime  @default(now())
+  inactiveAt  DateTime?
+
+  @@index([companyId, botId, tool])
 }

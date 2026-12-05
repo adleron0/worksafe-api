@@ -14,6 +14,8 @@ model User {
   externalUntil    DateTime?
   /// CNPJs do grupo que o usuário vê (vazio = todos)
   entityIds        Int[]                    @default([])
+  /// escritório dos bots: não aparece para os colegas
+  presenceHidden   Boolean                  @default(false)
   birthDate        DateTime?
   companyId        Int?
   company          Company?                 @relation(fields: [companyId], references: [id])

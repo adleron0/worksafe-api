@@ -49,6 +49,8 @@ export interface PreparedAction {
    * payload e o mesmo execute do clique. Decidido a cada chamada pelo prepare.
    */
   auto?: boolean;
+  /** Valor em reais da ação, quando ela tem um (a confiança gradual confere o limite por valor). */
+  amount?: number;
 }
 
 export interface ActionResult {

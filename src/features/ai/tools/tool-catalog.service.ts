@@ -23,6 +23,11 @@ import { NFSE_TOOLS } from './nfse.tools';
 import { CHAT_MCP_TOOLS, CHAT_TOOLS } from './chat.tools';
 import { CONVERSAS_TOOLS, PUBLIC_TOOLS } from './public.tools';
 import { currentPermissions } from './current-permissions';
+import { AiEventsService } from '../engine/ai-events.service';
+import { TRUST_SUGGEST_AFTER, trustEligible } from './trust';
+
+/** Início do dia no horário de Brasília (o limite por dia da confiança). */
+const dayStartBr = () => new Date(`${new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)}T03:00:00.000Z`);
 
 /** Resultado de uma chamada, como volta para o modelo. */
 export interface ToolOutcome {
@@ -72,7 +77,7 @@ function compact(value: unknown): string {
 export class ToolCatalogService {
   private readonly tools = new Map<string, ToolDefinition>();
 
-  constructor(private readonly prisma: PrismaService, private readonly deps: ToolDeps) {
+  constructor(private readonly prisma: PrismaService, private readonly deps: ToolDeps, private readonly events: AiEventsService) {
     for (const tool of [...READ_TOOLS, ...WRITE_TOOLS, ...IMAGE_TOOLS, ...INSTAGRAM_TOOLS, ...FINANCE_TOOLS, ...STATEMENT_TOOLS, ...SCHEDULE_TOOLS, ...RDO_TOOLS, ...TRAINING_TOOLS, ...HR_TOOLS, ...STOCK_TOOLS, ...TRAINING_EXTRA_TOOLS, ...WORKS_TOOLS, ...NFSE_TOOLS, ...TEAM_TOOLS, ...MEMORY_TOOLS, ...CHAT_TOOLS, ...CHAT_MCP_TOOLS, ...PUBLIC_TOOLS]) this.tools.set(tool.name, tool);
   }
 
@@ -139,6 +144,9 @@ export class ToolCatalogService {
           const row = await audit('ok', `[automático] ${prepared.summary} → ${result.message}`);
           return { status: 'ok', content, isError: false, toolCallId: row.id };
         }
+        // confiança gradual: a empresa deixou este bot fazer isto sozinho, dentro do limite
+        const trusted = await this.trusted(ctx, tool, prepared);
+        if (trusted) return trusted;
         const row = await audit('pending', prepared.summary);
         const pending = await this.prisma.ai_PendingAction.create({
           data: {
@@ -148,6 +156,7 @@ export class ToolCatalogService {
             expiresAt: new Date(Date.now() + (ctx.origin === 'schedule' ? 24 * 60 : PENDING_MINUTES) * 60000),
           },
         });
+        this.events.emit({ type: 'action', companyId: ctx.companyId, userId: ctx.userId, botId: ctx.botId ?? null, id: pending.id, phase: 'created' });
         return {
           status: 'pending', isError: false, toolCallId: row.id, pendingActionId: pending.id,
           content: JSON.stringify({
@@ -175,14 +184,85 @@ export class ToolCatalogService {
 
   // ---------------------------------------------------------------- ações pendentes
 
-  async pending(ctx: { userId: number; companyId: number }, conversationId?: number) {
+  async pending(ctx: { userId: number; companyId: number; permissions?: string[] }, conversationId?: number) {
     const rows = await this.prisma.ai_PendingAction.findMany({
       where: { companyId: ctx.companyId, userId: ctx.userId, ...(conversationId ? { conversationId } : { confirmedAt: null, cancelledAt: null, expiresAt: { gt: new Date() } }) },
       orderBy: { id: 'desc' }, take: 50,
       include: { toolCall: { select: { botId: true } } },
     });
+    const suggest = ctx.permissions?.includes('update_bots') ? await this.trustSuggestions(ctx.companyId, rows) : new Set<string>();
     // botId: quem preparou (o escritório põe o papel na mão do bot certo)
-    return rows.map((row) => ({ ...this.presentPending(row), botId: row.toolCall?.botId ?? null }));
+    return rows.map((row) => {
+      const botId = row.toolCall?.botId ?? null;
+      return { ...this.presentPending(row), botId, trustSuggest: suggest.has(`${botId}:${row.tool}`) };
+    });
+  }
+
+  // ---------------------------------------------------------------- confiança gradual
+
+  /**
+   * Regra de confiança que libera esta chamada, se houver: só para bot (não
+   * MCP), nunca no atendimento de cliente, só ferramenta elegível, dentro do
+   * valor (sem valor informado, pergunta) e do limite do dia.
+   */
+  private async ruleFor(ctx: ToolContext, tool: ToolDefinition, prepared: { amount?: number }) {
+    if (!ctx.botId || ctx.origin === 'conversas' || ctx.origin === 'mcp' || ctx.delegated || !trustEligible(tool)) return null;
+    const rule = await this.prisma.ai_TrustRule.findFirst({ where: { companyId: ctx.companyId, botId: ctx.botId, tool: tool.name, mode: 'auto', inactiveAt: null }, orderBy: { id: 'desc' } });
+    if (!rule) return null;
+    if (rule.maxAmount !== null) {
+      if (typeof prepared.amount !== 'number' || !Number.isFinite(prepared.amount) || prepared.amount > Number(rule.maxAmount)) return null;
+    }
+    if (rule.maxPerDay !== null) {
+      const today = await this.prisma.ai_ToolCall.count({ where: { companyId: ctx.companyId, trustRuleId: rule.id, autoApproved: true, createdAt: { gte: dayStartBr() } } });
+      if (today >= rule.maxPerDay) return null;
+    }
+    return rule;
+  }
+
+  /** Executa sozinho pela regra, relendo as permissões do banco (como o clique). Sem regra que valha: null (vira cartão). */
+  private async trusted(ctx: ToolContext, tool: ToolDefinition, prepared: { summary: string; payload: Record<string, unknown>; amount?: number }): Promise<ToolOutcome | null> {
+    const rule = await this.ruleFor(ctx, tool, prepared);
+    if (!rule) return null;
+    const permissions = await currentPermissions(this.prisma, ctx.userId, ctx.companyId);
+    if (!permissions || !this.allowed(tool, permissions)) return null;
+    const started = Date.now();
+    const result = await tool.execute!({ ...ctx, permissions }, prepared.payload as Record<string, any>, this.deps);
+    const row = await this.prisma.ai_ToolCall.create({
+      data: {
+        companyId: ctx.companyId, userId: ctx.userId, origin: ctx.origin, botId: ctx.botId ?? null, runId: ctx.runId ?? null,
+        tool: tool.name, input: mask(prepared.payload) as Prisma.InputJsonValue, outputSummary: `[sozinho] ${prepared.summary} → ${result.message}`.slice(0, 1000),
+        status: 'ok', durationMs: Date.now() - started, autoApproved: true, trustRuleId: rule.id,
+      },
+    });
+    this.events.emit({ type: 'action', companyId: ctx.companyId, userId: ctx.userId, botId: ctx.botId ?? null, id: null, phase: 'auto', summary: prepared.summary.slice(0, 200) });
+    return {
+      status: 'ok', isError: false, toolCallId: row.id,
+      content: compact({ situacao: 'feito_sozinho_por_confianca', resumo: prepared.summary, resultado: result.message, link: result.link ?? null, dados: result.data ?? null, instrucao: 'A empresa deixou você fazer isto sozinho. Diga em uma frase o que foi feito.' }),
+    };
+  }
+
+  /**
+   * "Deixar fazer sozinho?": ferramenta elegível, sem regra ativa, cujas últimas
+   * TRUST_SUGGEST_AFTER decisões (da empresa, com este bot) foram todas
+   * confirmações que deram certo.
+   */
+  private async trustSuggestions(companyId: number, rows: { tool: string; toolCall: { botId: number | null } | null }[]) {
+    const out = new Set<string>();
+    const pairs = new Map<string, { tool: string; botId: number }>();
+    for (const row of rows) {
+      const botId = row.toolCall?.botId;
+      if (botId && trustEligible(this.tools.get(row.tool))) pairs.set(`${botId}:${row.tool}`, { tool: row.tool, botId });
+    }
+    for (const [key, { tool, botId }] of pairs) {
+      const rule = await this.prisma.ai_TrustRule.findFirst({ where: { companyId, botId, tool, inactiveAt: null }, select: { id: true } });
+      if (rule) continue;
+      const decided = await this.prisma.ai_PendingAction.findMany({
+        where: { companyId, tool, toolCall: { botId }, OR: [{ confirmedAt: { not: null } }, { cancelledAt: { not: null } }] },
+        orderBy: { id: 'desc' }, take: TRUST_SUGGEST_AFTER, select: { confirmedAt: true, cancelledAt: true, error: true },
+      });
+      if (decided.length === TRUST_SUGGEST_AFTER && decided.every((d) => d.confirmedAt && !d.cancelledAt && !d.error)) out.add(key);
+    }
+    return out;
   }
 
   presentPending(row: { id: number; tool: string; summary: string; details: Prisma.JsonValue; expiresAt: Date; confirmedAt: Date | null; cancelledAt: Date | null; result: Prisma.JsonValue; error: string | null; conversationId: number | null; createdAt: Date }) {
@@ -219,12 +299,14 @@ export class ToolCatalogService {
     try {
       const result = await tool.execute(toolCtx, row.payload as Record<string, any>, this.deps);
       const updated = await this.prisma.ai_PendingAction.update({ where: { id }, data: { result: mask(result) as Prisma.InputJsonValue } });
+      this.events.emit({ type: 'action', companyId: ctx.companyId, userId: ctx.userId, botId: toolCall?.botId ?? null, id, phase: 'decided', decision: 'confirmed' });
       await this.prisma.ai_ToolCall.create({ data: { companyId: ctx.companyId, userId: ctx.userId, origin: toolCtx.origin, botId: toolCall?.botId ?? null, tool: row.tool, input: { confirmacao: id } as Prisma.InputJsonValue, outputSummary: result.message.slice(0, 1000), status: 'ok', durationMs: Date.now() - started } });
       return { action: this.presentPending(updated), result };
     } catch (error) {
       const message = error instanceof ToolRefusal ? error.message : 'Falha ao executar a ação';
       if (!(error instanceof ToolRefusal)) console.error(`[ai] confirmação ${id} falhou`, error);
       const updated = await this.prisma.ai_PendingAction.update({ where: { id }, data: { error: message.slice(0, 1000) } });
+      this.events.emit({ type: 'action', companyId: ctx.companyId, userId: ctx.userId, botId: toolCall?.botId ?? null, id, phase: 'decided', decision: 'failed' });
       await this.prisma.ai_ToolCall.create({ data: { companyId: ctx.companyId, userId: ctx.userId, origin: toolCtx.origin, botId: toolCall?.botId ?? null, tool: row.tool, input: { confirmacao: id } as Prisma.InputJsonValue, outputSummary: message.slice(0, 1000), status: error instanceof ToolRefusal ? 'refused' : 'error', durationMs: Date.now() - started } });
       return { action: this.presentPending(updated), result: null };
     }
@@ -234,6 +316,8 @@ export class ToolCatalogService {
     const row = await this.prisma.ai_PendingAction.findFirst({ where: { id, companyId: ctx.companyId, userId: ctx.userId } });
     if (!row) throw new NotFoundException('Ação não encontrada');
     if (row.confirmedAt || row.cancelledAt) throw new ConflictException('Esta ação já foi resolvida');
-    return this.presentPending(await this.prisma.ai_PendingAction.update({ where: { id }, data: { cancelledAt: new Date() } }));
+    const updated = await this.prisma.ai_PendingAction.update({ where: { id }, data: { cancelledAt: new Date() }, include: { toolCall: { select: { botId: true } } } });
+    this.events.emit({ type: 'action', companyId: ctx.companyId, userId: ctx.userId, botId: updated.toolCall?.botId ?? null, id, phase: 'decided', decision: 'cancelled' });
+    return this.presentPending(updated);
   }
 }

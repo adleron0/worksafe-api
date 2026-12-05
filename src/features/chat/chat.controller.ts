@@ -68,6 +68,10 @@ export class ChatController {
   @Get('meta')
   meta(@Req() req: Request) { return this.channels.meta(this.seeing(req).companyId); }
 
+  /** Escritório dos bots: clientes esperando resposta (recepção). */
+  @Get('visitors')
+  visitors(@Req() req: Request) { return this.conversations.visitors(this.seeing(req)); }
+
   // ---------------------------------------------------------------- números (canais)
 
   @Get('channels')

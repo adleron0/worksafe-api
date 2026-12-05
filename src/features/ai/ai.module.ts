@@ -22,11 +22,15 @@ import { InternalApiService } from './tools/internal-api.service';
 import { InstagramService } from './connectors/instagram.service';
 import { InstagramMessagesService } from './connectors/instagram-messages.service';
 import { MemoryService } from './memory/memory.service';
+import { AiEventsService } from './engine/ai-events.service';
+import { RouterService } from './engine/router.service';
+import { PresenceService } from './engine/presence.service';
+import { TrustService } from './tools/trust.service';
 
 /** Bots de IA: catálogo de ferramentas, motor, fornecedores e gasto. */
 @Module({
   imports: [ScheduleModule.forRoot(), EmailModule, UploadModule, CommercialModule, OperationsModule, HrModule, FinancialModule, PrivateStorageModule],
-  providers: [ProviderKeyStore, ProviderRegistry, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService],
-  exports: [ProviderRegistry, ProviderKeyStore, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService],
+  providers: [ProviderKeyStore, ProviderRegistry, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService, AiEventsService, RouterService, PresenceService, TrustService],
+  exports: [ProviderRegistry, ProviderKeyStore, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService, AiEventsService, RouterService, PresenceService, TrustService],
 })
 export class BotsAiModule {}

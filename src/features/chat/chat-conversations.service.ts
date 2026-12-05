@@ -103,6 +103,30 @@ export class ChatConversationsService {
     return { ...base, OR: [{ channel: { members: { some: { userId: actor.userId } } } }, { assignedUserId: actor.userId }] };
   }
 
+  /**
+   * Escritório dos bots: clientes esperando resposta (última mensagem é dele e a
+   * conversa não foi resolvida), só das conversas que a pessoa vê. Só o
+   * primeiro nome do contato; quem atende é o bot da conversa ou o do número.
+   */
+  async visitors(actor: ChatActor) {
+    const where: Prisma.Chat_ConversationWhereInput = { AND: [this.scope(actor), { status: { not: 'resolvida' } }, { lastDirection: 'in' }] };
+    const [total, rows] = await Promise.all([
+      this.prisma.chat_Conversation.count({ where }),
+      this.prisma.chat_Conversation.findMany({
+        where, orderBy: { lastMessageAt: 'asc' }, take: 8,
+        select: { id: true, channelId: true, botId: true, lastMessageAt: true, contact: { select: { name: true, pushName: true } }, channel: { select: { name: true, type: true, defaultBotId: true } } },
+      }),
+    ]);
+    const first = (value?: string | null) => (value ?? '').trim().split(/\s+/)[0]?.slice(0, 20) || 'Cliente';
+    return {
+      total,
+      visitors: rows.map((row) => ({
+        conversationId: row.id, channelId: row.channelId, channel: row.channel.name, type: row.channel.type,
+        name: first(row.contact.name || row.contact.pushName), botId: row.botId ?? row.channel.defaultBotId ?? null, since: row.lastMessageAt,
+      })),
+    };
+  }
+
   async list(actor: ChatActor, query: Record<string, string | undefined>) {
     const where: Prisma.Chat_ConversationWhereInput = { AND: [this.scope(actor)] };
     const and = where.AND as Prisma.Chat_ConversationWhereInput[];
