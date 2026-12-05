@@ -10,7 +10,7 @@ import { FakeProvider } from 'src/features/ai/providers/fake.provider';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
 import { ToolContext } from 'src/features/ai/tools/tool.types';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
 
 /**
@@ -291,6 +291,7 @@ describe('Instagram: limites, Direct e comentários (e2e)', () => {
     expect(pending.status).toBe('pending');
     expect(await db.ai_SocialMessage.count({ where: { direction: 'out' } })).toBe(0);
     nock(FB).post('/1784/messages').query(true).reply(200, { recipient_id: '555', message_id: 'out7' });
+    await setUserPermissions(userId, PERMS);
     const done = (await api().post(`/ai/actions/${pending.pendingActionId}/confirm`).set(auth(company.id)).expect(200)).body;
     expect(done).toMatchObject({ status: 'confirmada', message: 'Resposta enviada no Direct.' });
     expect(await db.ai_SocialMessage.findUniqueOrThrow({ where: { externalId: 'out7' } })).toMatchObject({ direction: 'out', text: 'Temos sim, dia 10/12.' });
@@ -342,6 +343,7 @@ describe('Instagram: limites, Direct e comentários (e2e)', () => {
     expect(pending.status).toBe('pending');
     const replies: any[] = [];
     nock(FB).post('/17870913679156914/replies').query((q) => { replies.push(q); return true; }).reply(200, { id: '17999' });
+    await setUserPermissions(userId, PERMS);
     await api().post(`/ai/actions/${pending.pendingActionId}/confirm`).set(auth(company.id)).expect(200);
     expect(replies[0]).toMatchObject({ message: 'Tem sim! Te chamamos no Direct.', access_token: 'chave-do-sistema' });
     expect(await db.ai_SocialMessage.findUniqueOrThrow({ where: { externalId: 'comment:17999' } })).toMatchObject({ channel: 'comment', direction: 'out', conversationId: '1801', parentId: '17870913679156914', origin: 'system' });

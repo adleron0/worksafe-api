@@ -1,6 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { createHash, randomBytes, randomUUID } from 'crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
 import type { Response } from 'express';
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
 import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprotocol/sdk/server/auth/provider.js';
@@ -8,6 +8,7 @@ import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { currentPermissions } from '../tools/current-permissions';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const token = (prefix: string) => `${prefix}_${randomBytes(32).toString('base64url')}`;
@@ -39,7 +40,11 @@ export class McpOAuthService implements OAuthServerProvider {
     return {
       getClient: async (clientId: string) => {
         const row = await this.prisma.mcp_Client.findUnique({ where: { clientId } });
-        return row ? (row.metadata as unknown as OAuthClientInformationFull) : undefined;
+        if (!row) return undefined;
+        // nunca devolve o segredo: o SDK só o compara em texto; quem confere é
+        // clientSecretValid (pelo hash), antes do /token e do /revoke
+        const { client_secret: _legacy, ...client } = row.metadata as unknown as OAuthClientInformationFull;
+        return client as OAuthClientInformationFull;
       },
       registerClient: async (client) => {
         const clientId = `mcp_${randomUUID().replace(/-/g, '')}`;
@@ -48,14 +53,29 @@ export class McpOAuthService implements OAuthServerProvider {
           ...client, client_id: clientId, client_id_issued_at: Math.floor(Date.now() / 1000),
           ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
         };
-        // o segredo é devolvido uma vez ao cliente; no banco, a informação do registro fica sem ele
+        // o segredo é devolvido uma vez ao cliente; no banco fica só o hash
         const { client_secret: _secret, ...stored } = full;
         await this.prisma.mcp_Client.create({
-          data: { clientId, clientSecretHash: secret ? hash(secret) : null, name: String(client.client_name ?? '').slice(0, 200) || null, metadata: { ...stored, ...(secret ? { client_secret: secret } : {}) } as unknown as Prisma.InputJsonValue },
+          data: { clientId, clientSecretHash: secret ? hash(secret) : null, name: String(client.client_name ?? '').slice(0, 200) || null, metadata: stored as unknown as Prisma.InputJsonValue },
         });
         return full;
       },
     };
+  }
+
+  /**
+   * Confere o segredo do cliente (client_secret_post) pelo hash guardado. Cliente
+   * público (sem segredo no registro) passa; cliente inexistente fica para o SDK
+   * responder. Chamado antes das rotas /token e /revoke do SDK.
+   */
+  async clientSecretValid(clientId: unknown, secret: unknown): Promise<boolean> {
+    if (typeof clientId !== 'string' || !clientId || clientId.length > 80) return true;
+    const row = await this.prisma.mcp_Client.findUnique({ where: { clientId }, select: { clientSecretHash: true } });
+    if (!row?.clientSecretHash) return true;
+    if (typeof secret !== 'string' || !secret) return false;
+    const given = Buffer.from(hash(secret), 'hex');
+    const stored = Buffer.from(row.clientSecretHash, 'hex');
+    return given.length === stored.length && timingSafeEqual(given, stored);
   }
 
   // ---------------------------------------------------------------- autorização
@@ -185,15 +205,7 @@ export class McpOAuthService implements OAuthServerProvider {
 
   /** Permissões atuais da pessoa (perfil + individuais), lidas a cada chamada do MCP. */
   async permissionsOf(userId: number, companyId: number): Promise<string[] | null> {
-    const user = await this.prisma.user.findFirst({
-      where: { id: userId, companyId, inactiveAt: null, active: true },
-      select: {
-        permissions: { where: { inactiveAt: null }, select: { permission: { select: { name: true } } } },
-        profile: { select: { permissions: { where: { inactiveAt: null }, select: { permission: { select: { name: true } } } } } },
-      },
-    });
-    if (!user) return null;
-    return [...new Set([...user.permissions.map((item) => item.permission.name), ...(user.profile?.permissions ?? []).map((item) => item.permission.name)])];
+    return currentPermissions(this.prisma, userId, companyId);
   }
 
   assertKey(key: unknown): string {

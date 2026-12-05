@@ -12,7 +12,7 @@ import { createHmac } from 'crypto';
 import { ChatTranscribeService } from 'src/features/chat/chat-transcribe.service';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
 
 /**
@@ -163,6 +163,7 @@ describe('Conversas fase 7: extras (e2e)', () => {
     expect(prepared.status).toBe('pending');
     expect(await db.chat_Message.count({ where: { conversationId: conv.id, direction: 'out' } })).toBe(0);
     nock(EVO).post(/\/message\/sendText\/.*/).reply(201, { key: { id: 'MCOUT' } });
+    await setUserPermissions(userId, ctx.permissions);
     const done = await catalog.confirm({ userId, companyId: company.id, permissions: ctx.permissions }, prepared.pendingActionId!);
     expect(done.result?.message).toMatch(/fila/);
     await sendQueue();

@@ -1,3 +1,4 @@
+import { allowedEntitiesOf, entityScope } from 'src/features/company-entity/entity-scope';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Ai_Schedule, Prisma } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
@@ -337,8 +338,9 @@ export class ReportService {
             ? `\n\nO que aconteceu (gatilho "${EVENT_DETECTORS[schedule.eventType ?? '']?.label ?? schedule.eventType}"):\n${events.map((item) => `- ${item.text}`).join('\n')}`
             : '';
           try {
-            const out = await this.agent.sendAndWait(ctx, bot, conversation.id,
-              `${schedule.prompt}${context}\n\n(Tarefa agendada, sem ninguém acompanhando agora: faça o que der com as ferramentas, não faça perguntas, e termine com um resumo curto em markdown do que foi feito e do que ficou esperando confirmação.)`);
+            // trava de CNPJ do dono (fora de requisição o Prisma não teria limite)
+            const out = await entityScope.run(await allowedEntitiesOf(this.prisma, owner.id), () => this.agent.sendAndWait(ctx, bot, conversation.id,
+              `${schedule.prompt}${context}\n\n(Tarefa agendada, sem ninguém acompanhando agora: faça o que der com as ferramentas, não faça perguntas, e termine com um resumo curto em markdown do que foi feito e do que ficou esperando confirmação.)`));
             body = out.text || 'O assistente não devolveu texto.';
             cost = out.costUsd;
             pendingCount = await this.prisma.ai_PendingAction.count({ where: { conversationId: conversation.id, confirmedAt: null, cancelledAt: null } });
@@ -349,7 +351,7 @@ export class ReportService {
           }
         }
       } else {
-        body = await this.dataReport(ctx, schedule.report ?? '');
+        body = await entityScope.run(await allowedEntitiesOf(this.prisma, owner.id), () => this.dataReport(ctx, schedule.report ?? ''));
       }
     }
     const report = await this.prisma.ai_Report.create({ data: { companyId: schedule.companyId, scheduleId: schedule.id, title, body, costUsd: cost } });

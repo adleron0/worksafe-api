@@ -1,4 +1,8 @@
+import { createHash } from 'crypto';
 import { brl, isDate, positiveInt, text } from './actors';
+
+/** Impressão do que o cartão mostrou: se o rascunho mudar depois (nova sugestão), o clique não lança outra coisa. */
+const fingerprint = (draft: any) => createHash('sha256').update(JSON.stringify(((draft?.items ?? []) as any[]).map((item) => [item.line ?? item.fitId ?? null, item.amount ?? null, item.proposed ?? null]))).digest('hex');
 import { ToolDefinition, ToolRefusal } from './tool.types';
 
 /**
@@ -199,9 +203,13 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
       ];
       if (draft.totals?.reconciled) details.push({ label: 'Já conciliadas', value: `${draft.totals.reconciled} (não mexe)` });
       if (noCategory) details.push({ label: 'Atenção', value: `${noCategory} lançamento(s) novo(s) sem categoria` });
-      return { summary: `Lançar ${count} linha(s) do extrato de ${draft.bankAccount?.name}?`, details, payload: { id } };
+      return { summary: `Lançar ${count} linha(s) do extrato de ${draft.bankAccount?.name}?`, details, payload: { id, fingerprint: fingerprint(draft) } };
     },
     execute: async (ctx, payload, deps) => {
+      if (payload.fingerprint) {
+        const current = await deps.api.call(ctx, 'GET', `financial/statement-drafts/${payload.id}`);
+        if (fingerprint(current) !== payload.fingerprint) throw new ToolRefusal('O rascunho do extrato mudou depois do cartão (nova classificação): peça um cartão novo para conferir antes de lançar.');
+      }
       const out = await deps.api.call(ctx, 'POST', `financial/statement-drafts/${payload.id}/apply`, { body: {} });
       const errors = (out.errors ?? []) as Array<{ reason: string }>;
       return {

@@ -241,6 +241,8 @@ export const WRITE_TOOLS: ToolDefinition[] = [
         { label: 'Cliente', value: row.customer?.name ?? '—' },
         { label: 'Total', value: brl(row.total) },
         { label: 'E-mail', value: email ?? 'sem e-mail de contato: só o link será gerado' },
+        // o texto vai no e-mail ao cliente: a pessoa precisa ver o que confirma (injeção tipo "pague no PIX X")
+        ...(email && text(input.mensagem, 1000) ? [{ label: 'Mensagem no e-mail', value: text(input.mensagem, 1000) }] : []),
       ];
       return {
         summary: `Enviar a proposta ${proposalLine(row)} (${brl(row.total)})${email ? ` para ${email}` : ''}?`,

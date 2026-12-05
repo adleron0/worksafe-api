@@ -10,7 +10,15 @@ import type { ToolDeps } from './tool.deps';
  */
 export type ToolRisk = 'read' | 'draft' | 'sensitive';
 
-export type ToolOrigin = 'bots' | 'mcp' | 'schedule';
+/**
+ * De onde veio a chamada (gravada na auditoria):
+ * - bots: a pessoa conversando na área de Bots;
+ * - mcp: app de IA externo pelo MCP;
+ * - schedule: tarefa agendada (a confirmação vale 24 h);
+ * - conversas: atendimento automático das Conversas (WhatsApp/Direct), falando
+ *   com cliente de fora — só a lista fechada de public.tools.
+ */
+export type ToolOrigin = 'bots' | 'mcp' | 'schedule' | 'conversas';
 
 export interface ToolContext {
   userId: number;

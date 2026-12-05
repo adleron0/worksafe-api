@@ -4,7 +4,7 @@ import { JwtService } from '@nestjs/jwt';
 import * as request from 'supertest';
 import { encryptPayload } from 'src/utils/crypto';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
 import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
@@ -139,6 +139,7 @@ describe('Bots — diário de obra (RDO) (e2e)', () => {
     const devolver = await bruno('devolver_rdo', { rdoId: fechado.id, motivo: 'Inclua as fotos do dia e descreva o que foi jateado' });
     expect(devolver.status).toBe('pending');
     expect((await db.service_DailyReport.findUnique({ where: { id: fechado.id } }))!.status).toBe('fechado');
+    await setUserPermissions(userId, ALL);
     const done = (await api().post(`/ai/actions/${devolver.pendingActionId}/confirm`).set(auth(company.id)).expect(200)).body;
     expect(done.result.message).toContain('devolvido para correção');
     expect(emails).toHaveLength(1);

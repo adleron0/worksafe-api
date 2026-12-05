@@ -21,6 +21,8 @@ import { TRAINING_EXTRA_TOOLS } from './training-extra.tools';
 import { WORKS_TOOLS } from './works.tools';
 import { NFSE_TOOLS } from './nfse.tools';
 import { CHAT_MCP_TOOLS, CHAT_TOOLS } from './chat.tools';
+import { CONVERSAS_TOOLS, PUBLIC_TOOLS } from './public.tools';
+import { currentPermissions } from './current-permissions';
 
 /** Resultado de uma chamada, como volta para o modelo. */
 export interface ToolOutcome {
@@ -71,7 +73,7 @@ export class ToolCatalogService {
   private readonly tools = new Map<string, ToolDefinition>();
 
   constructor(private readonly prisma: PrismaService, private readonly deps: ToolDeps) {
-    for (const tool of [...READ_TOOLS, ...WRITE_TOOLS, ...IMAGE_TOOLS, ...INSTAGRAM_TOOLS, ...FINANCE_TOOLS, ...STATEMENT_TOOLS, ...SCHEDULE_TOOLS, ...RDO_TOOLS, ...TRAINING_TOOLS, ...HR_TOOLS, ...STOCK_TOOLS, ...TRAINING_EXTRA_TOOLS, ...WORKS_TOOLS, ...NFSE_TOOLS, ...TEAM_TOOLS, ...MEMORY_TOOLS, ...CHAT_TOOLS, ...CHAT_MCP_TOOLS]) this.tools.set(tool.name, tool);
+    for (const tool of [...READ_TOOLS, ...WRITE_TOOLS, ...IMAGE_TOOLS, ...INSTAGRAM_TOOLS, ...FINANCE_TOOLS, ...STATEMENT_TOOLS, ...SCHEDULE_TOOLS, ...RDO_TOOLS, ...TRAINING_TOOLS, ...HR_TOOLS, ...STOCK_TOOLS, ...TRAINING_EXTRA_TOOLS, ...WORKS_TOOLS, ...NFSE_TOOLS, ...TEAM_TOOLS, ...MEMORY_TOOLS, ...CHAT_TOOLS, ...CHAT_MCP_TOOLS, ...PUBLIC_TOOLS]) this.tools.set(tool.name, tool);
   }
 
   all(): ToolDefinition[] {
@@ -88,10 +90,11 @@ export class ToolCatalogService {
   }
 
   /** As ferramentas que a pessoa pode usar, dentro de uma lista (a do bot). O modelo nem vê as outras. */
-  visible(names: string[] | null, permissions: string[]): ToolDefinition[] {
+  visible(names: string[] | null, permissions: string[], origin?: ToolContext['origin']): ToolDefinition[] {
     // sem lista = MCP: as ferramentas só da área de Bots ficam de fora
     const list = names ? names.map((name) => this.tools.get(name)).filter((tool): tool is ToolDefinition => !!tool) : this.all().filter((tool) => !tool.botsOnly);
-    return list.filter((tool) => this.allowed(tool, permissions));
+    // atendimento de cliente de fora: só a lista fechada, seja qual for a lista do bot
+    return list.filter((tool) => (origin !== 'conversas' || CONVERSAS_TOOLS.includes(tool.name)) && this.allowed(tool, permissions));
   }
 
   definitions(tools: ToolDefinition[]): ChatToolDef[] {
@@ -117,7 +120,7 @@ export class ToolCatalogService {
         },
       });
 
-    if (!tool || (allowedNames && !allowedNames.includes(name))) {
+    if (!tool || (allowedNames && !allowedNames.includes(name)) || (ctx.origin === 'conversas' && !CONVERSAS_TOOLS.includes(name))) {
       const row = await audit('denied', 'Ferramenta fora da lista deste bot');
       return { status: 'denied', content: JSON.stringify({ erro: `A ferramenta "${name}" não existe para este bot.` }), isError: true, toolCallId: row.id };
     }
@@ -190,16 +193,20 @@ export class ToolCatalogService {
   }
 
   /**
-   * O clique da pessoa. Confere dono, validade e a permissão ATUAL (do token
-   * de quem clica), executa e registra. O modelo não tem rota para isto.
+   * O clique da pessoa. Confere dono, validade e a permissão ATUAL — relida do
+   * banco, não do JWT (que guarda as do login): permissão retirada vale na
+   * hora. Executa e registra. O modelo não tem rota para isto.
    */
-  async confirm(ctx: { userId: number; companyId: number; permissions: string[] }, id: number): Promise<{ action: ReturnType<ToolCatalogService['presentPending']>; result: ActionResult | null }> {
-    const row = await this.prisma.ai_PendingAction.findFirst({ where: { id, companyId: ctx.companyId, userId: ctx.userId } });
+  async confirm(actor: { userId: number; companyId: number; permissions?: string[] }, id: number): Promise<{ action: ReturnType<ToolCatalogService['presentPending']>; result: ActionResult | null }> {
+    const row = await this.prisma.ai_PendingAction.findFirst({ where: { id, companyId: actor.companyId, userId: actor.userId } });
     if (!row) throw new NotFoundException('Ação não encontrada');
     if (row.confirmedAt || row.cancelledAt) throw new ConflictException('Esta ação já foi resolvida');
     if (row.expiresAt <= new Date()) throw new ConflictException('A ação expirou: peça de novo ao bot');
     const tool = this.tools.get(row.tool);
     if (!tool?.execute) throw new NotFoundException('Ação desconhecida');
+    const permissions = await currentPermissions(this.prisma, actor.userId, actor.companyId);
+    if (!permissions) throw new ForbiddenException('Seu usuário não está mais ativo');
+    const ctx = { userId: actor.userId, companyId: actor.companyId, permissions };
     if (!this.allowed(tool, ctx.permissions)) throw new ForbiddenException('Você não tem mais permissão para esta ação');
     // marca antes de executar: dois cliques não executam duas vezes
     const claimed = await this.prisma.ai_PendingAction.updateMany({ where: { id, confirmedAt: null, cancelledAt: null }, data: { confirmedAt: new Date() } });

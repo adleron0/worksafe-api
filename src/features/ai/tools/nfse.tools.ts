@@ -1,6 +1,10 @@
+import { createHash } from 'crypto';
 import { brl, positiveInt, text } from './actors';
 import { ToolContext, ToolDefinition, ToolRefusal } from './tool.types';
 import type { ToolDeps } from './tool.deps';
+
+/** Impressão do rascunho mostrado no cartão (tomador, valores, serviço, ambiente, descrição). */
+const invoiceFingerprint = (inv: any) => createHash('sha256').update(JSON.stringify([inv?.taker?.document ?? null, inv?.taker?.name ?? null, Number(inv?.grossValue ?? 0), Number(inv?.netValue ?? 0), inv?.service?.nationalCode ?? null, inv?.environment ?? null, inv?.description ?? null])).digest('hex');
 
 /**
  * Notas fiscais de serviço (NFS-e Nacional) pelo assistente: consultar, ver o
@@ -231,7 +235,7 @@ export const NFSE_TOOLS: ToolDefinition[] = [
             { label: 'Líquido', value: brl(inv.netValue) }, { label: 'Serviço', value: inv.service?.name ?? inv.service?.nationalCode ?? '—' },
             { label: 'Ambiente', value: inv.environment === 'producao' ? 'Produção (vale de verdade)' : 'Testes (sem valor fiscal)' },
           ],
-          payload: { draftId },
+          payload: { draftId, fingerprint: invoiceFingerprint(inv) },
         };
       }
       if (!input.origem) throw new ToolRefusal('Informe a origem da nota ou o rascunhoId');
@@ -244,6 +248,11 @@ export const NFSE_TOOLS: ToolDefinition[] = [
       return { summary: `Emitir a NFS-e de ${preview.taker?.name} no valor de ${brl(preview.calc?.gross ?? 0)}?`, details, payload: { body: { ...body, description: preview.description } }, auto: false };
     },
     execute: async (ctx, payload, deps) => {
+      if (payload.draftId && payload.fingerprint) {
+        // o rascunho pode ter sido editado entre o cartão e o clique: emite só o que a pessoa viu
+        const current = (await api(deps).call(ctx, 'GET', `fiscal/invoices/${payload.draftId}`)) as any;
+        if (invoiceFingerprint(current) !== payload.fingerprint) throw new ToolRefusal('O rascunho da nota mudou depois do cartão: peça um cartão novo para conferir antes de emitir.');
+      }
       const inv = (payload.draftId
         ? await api(deps).call(ctx, 'POST', `fiscal/invoices/${payload.draftId}/emit`)
         : await api(deps).call(ctx, 'POST', 'fiscal/invoices', { body: { ...payload.body, emit: true } })) as any;

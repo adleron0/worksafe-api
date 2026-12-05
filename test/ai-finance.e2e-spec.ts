@@ -6,7 +6,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
 import { ToolContext } from 'src/features/ai/tools/tool.types';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
 
 /**
@@ -133,6 +133,7 @@ describe('Financeiro pelo assistente (e2e)', () => {
     expect(pending.status).toBe('pending');
     expect(pending.data.resumo).toContain('PAGAMENTO');
     expect((await db.financial_Payable.findUniqueOrThrow({ where: { id: payable.id } })).status).toBe('aberta');
+    await setUserPermissions(userId, ALL);
     await request(httpServer()).post(`/ai/actions/${pending.pendingActionId}/confirm`).set(auth(company.id)).expect(200);
     expect(await db.financial_Payable.findUniqueOrThrow({ where: { id: payable.id } })).toMatchObject({ status: 'paga', bankAccountId: banco.data.id });
     // já paga: não prepara de novo

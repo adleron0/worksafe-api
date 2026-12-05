@@ -9,7 +9,7 @@ import { InstagramService } from 'src/features/ai/connectors/instagram.service';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
 import { ToolContext } from 'src/features/ai/tools/tool.types';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
 
 /**
@@ -269,6 +269,7 @@ describe('Instagram (e2e)', () => {
     const pending = await call('instagram_agendar_post', { tipo: 'carrossel', imagens: ['https://imagens.teste.local/a.png', 'https://imagens.teste.local/b.png'], legenda: 'Bastidores do curso', quando: `${day}T18:30` });
     expect(pending.status).toBe('pending');
     expect(await db.ai_SocialPost.count()).toBe(0);
+    await setUserPermissions(userId, PERMS);
     await api().post(`/ai/actions/${pending.pendingActionId}/confirm`).set(auth(company.id)).expect(200);
     const post = await db.ai_SocialPost.findFirstOrThrow();
     expect(post).toMatchObject({ kind: 'carousel', caption: 'Bastidores do curso', status: 'scheduled' });

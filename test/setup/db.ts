@@ -38,3 +38,19 @@ export async function closeDb(): Promise<void> {
     client = null;
   }
 }
+
+/**
+ * Deixa as permissões individuais do usuário no banco exatamente como a lista
+ * (as outras ficam inativas). A confirmação de ação pendente dos bots relê as
+ * permissões do banco (não do JWT), então os testes precisam gravá-las.
+ */
+export async function setUserPermissions(userId: number, names: string[]): Promise<void> {
+  const db = testDb();
+  const ids: number[] = [];
+  for (const name of names) {
+    const permission = await db.permission.upsert({ where: { name }, create: { name, group: 'teste' }, update: {} });
+    ids.push(permission.id);
+    await db.userPermission.upsert({ where: { userId_permissionId: { userId, permissionId: permission.id } }, create: { userId, permissionId: permission.id }, update: { inactiveAt: null } });
+  }
+  await db.userPermission.updateMany({ where: { userId, permissionId: { notIn: ids }, inactiveAt: null }, data: { inactiveAt: new Date() } });
+}

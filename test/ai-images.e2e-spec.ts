@@ -8,7 +8,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
 import { ToolContext } from 'src/features/ai/tools/tool.types';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeCourse, makeCourseClass, makeSeller } from './setup/factories';
 
 /**
@@ -118,6 +118,7 @@ describe('Imagens pelos bots e MCP (e2e)', () => {
     expect(pending.status).toBe('pending');
     expect((await db.courseClass.findUnique({ where: { id: turma.id } }))!.imageUrl).toBeNull();
     expect((await call('definir_imagem', { alvo: 'turma', id: turma.id, imagemUrl: 'https://outro.site/x.png' })).status).toBe('refused');
+    await setUserPermissions(userId, PERMS);
     await api().post(`/ai/actions/${pending.pendingActionId}/confirm`).set(auth(company.id)).expect(200);
     expect((await db.courseClass.findUnique({ where: { id: turma.id } }))!.imageUrl).toBe(image.url);
   });

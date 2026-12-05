@@ -7,7 +7,7 @@ import { BOT_DEFAULTS } from 'src/features/ai/bots/bot.defaults';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
 import { ToolContext } from 'src/features/ai/tools/tool.types';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeCourse, makeCourseClass, makeSeller } from './setup/factories';
 
 /**
@@ -53,7 +53,7 @@ describe('Lia: alunos e inscrições (e2e)', () => {
       const out = await catalog.call(ctx, tool, input, null);
       return { ...out, data: JSON.parse(out.content) };
     };
-    const confirm = (id: number) => request(httpServer()).post(`/ai/actions/${id}/confirm`).set(auth(company.id, permissions)).expect(200);
+    const confirm = async (id: number) => { await setUserPermissions(userId, permissions); return request(httpServer()).post(`/ai/actions/${id}/confirm`).set(auth(company.id, permissions)).expect(200); };
     return { company, turma, call, confirm, db: testDb() };
   }
   async function makeCustomer(companyId: number) {

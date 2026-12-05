@@ -7,7 +7,7 @@ import { FakeProvider } from 'src/features/ai/providers/fake.provider';
 import { BOT_DEFAULTS } from 'src/features/ai/bots/bot.defaults';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeCourse, makeCourseClass, makeSeller } from './setup/factories';
 
 /**
@@ -172,12 +172,14 @@ describe('Bots de IA (e2e)', () => {
     expect(action).toMatchObject({ tool: 'publicar_turma', status: 'pendente' });
     expect(action.summary).toContain('NR-35 Janeiro');
 
-    // outra pessoa não confirma; sem a permissão também não
+    // outra pessoa não confirma; sem a permissão também não (a ATUAL, do banco — o JWT ainda tem tudo)
     const other = await makeSeller(company.id);
     await api().post(`/ai/actions/${action.id}/confirm`).set(auth(company.id, ALL, other.id)).expect(404);
-    await api().post(`/ai/actions/${action.id}/confirm`).set(auth(company.id, ['usar_bots'])).expect(403);
+    await setUserPermissions(userId, ['usar_bots']);
+    await api().post(`/ai/actions/${action.id}/confirm`).set(auth(company.id)).expect(403);
     expect((await db.courseClass.findUnique({ where: { id: newId } }))!.openClass).toBe(false);
 
+    await setUserPermissions(userId, ALL);
     const done = (await api().post(`/ai/actions/${action.id}/confirm`).set(auth(company.id)).expect(200)).body;
     expect(done).toMatchObject({ status: 'confirmada', message: 'Turma "NR-35 Janeiro" publicada e com inscrições abertas.' });
     expect(await db.courseClass.findUnique({ where: { id: newId } })).toMatchObject({ active: true, openClass: true });

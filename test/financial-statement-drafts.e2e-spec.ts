@@ -6,7 +6,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import { ToolCatalogService } from 'src/features/ai/tools/tool-catalog.service';
 import { ToolContext } from 'src/features/ai/tools/tool.types';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
 
 /**
@@ -103,6 +103,16 @@ describe('Financeiro — extrato lido pelo assistente (e2e)', () => {
     });
     expect(sugerido.status).toBe('ok');
     expect(sugerido.data.alteradas).toBe(3);
+
+    // o cartão vale para o que mostrou: reclassificar depois dele (ex.: texto injetado) invalida o clique
+    const antigo = await call('fin_lancar_extrato', { rascunhoId: certo.data.rascunhoId });
+    expect(antigo.status).toBe('pending');
+    await call('fin_sugerir_classificacao_extrato', { rascunhoId: certo.data.rascunhoId, linhas: [{ linha: 5, acao: 'criar', contaDoPlanoId: despesa.id, descricao: 'Outra coisa' }] });
+    await setUserPermissions(userId, ALL);
+    const recusado = (await api().post(`/ai/actions/${antigo.pendingActionId}/confirm`).set(auth(company.id)).expect(200)).body;
+    expect(recusado).toMatchObject({ status: 'falhou', error: expect.stringContaining('mudou depois do cartão') });
+    expect(await db.financialRecords.count({ where: { companyId: company.id, description: 'Outra coisa' } })).toBe(0);
+    await call('fin_sugerir_classificacao_extrato', { rascunhoId: certo.data.rascunhoId, linhas: [{ linha: 5, acao: 'criar', contaDoPlanoId: receita.id, descricao: 'Recebimento cliente X' }] });
 
     const pending = await call('fin_lancar_extrato', { rascunhoId: certo.data.rascunhoId });
     expect(pending.status).toBe('pending');

@@ -2,7 +2,9 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { Prisma } from '@prisma/client';
 import axios from 'axios';
 import { createHash, randomBytes, randomUUID } from 'crypto';
+import { lookup as dnsLookup, LookupAddress } from 'dns';
 import { lookup } from 'dns/promises';
+import { Agent as HttpsAgent } from 'https';
 import { isIP } from 'net';
 import * as sharp from 'sharp';
 import { UploadOptimizationService } from 'src/features/upload/upload-optimization.service';
@@ -16,16 +18,40 @@ const LINK_MINUTES = 30;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 
 /** Endereço privado/reservado: o download por URL nunca vai para a rede interna (SSRF). */
-function privateAddress(ip: string): boolean {
+export function privateAddress(raw: string): boolean {
+  const ip = String(raw ?? '').replace(/^\[|\]$/g, '').replace(/%.*$/, '').toLowerCase();
   if (isIP(ip) === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')) return true;
-    const mapped = /::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
-    return mapped ? privateAddress(mapped[1]) : false;
+    if (ip === '::1' || ip === '::' || ip.startsWith('fc') || ip.startsWith('fd') || /^fe[89ab]/.test(ip) || ip.startsWith('ff')) return true;
+    // IPv4 dentro do IPv6: mapeado (::ffff:a.b.c.d ou ::ffff:7f00:1), compatível (::a.b.c.d) e NAT64 (64:ff9b::)
+    const dotted = /^(?:::ffff:|::|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+    if (dotted) return privateAddress(dotted[1]);
+    const hex = /^(?:::ffff:|::|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
+    if (hex) {
+      const hi = parseInt(hex[1], 16);
+      const lo = parseInt(hex[2], 16);
+      return privateAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    return false;
   }
+  if (isIP(ip) !== 4) return true; // não é IP: na dúvida, não
   const [a, b] = ip.split('.').map(Number);
-  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
 }
+
+/**
+ * Resolve o nome NA HORA DE CONECTAR e recusa endereço privado: fecha o DNS
+ * rebinding (o nome resolver para um IP público na checagem e para um interno
+ * na conexão).
+ */
+function safeLookup(hostname: string, options: any, callback: (error: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void) {
+  dnsLookup(hostname, options, (error: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => {
+    if (error) return callback(error, address, family);
+    const list = Array.isArray(address) ? address.map((item) => item.address) : [address];
+    if (!list.length || list.some(privateAddress)) return callback(Object.assign(new Error('Endereço não permitido'), { code: 'EPRIVATE' }), address, family);
+    callback(null, address, family);
+  });
+}
+const safeAgent = new HttpsAgent({ lookup: safeLookup as any, keepAlive: false });
 
 /**
  * Imagens que chegam pelos bots e pelo MCP: por link de envio (a pessoa
@@ -42,7 +68,18 @@ export class ImageIntakeService {
     const value = String(url ?? '');
     const bucket = process.env.AWS_S3_BUCKET;
     if (process.env.PUBLIC_IMAGES_DRIVER === 'memory') return value.startsWith('https://imagens.teste.local/');
-    return !!bucket && /^https:\/\//.test(value) && (value.startsWith(`https://${bucket}.s3.`) || value.startsWith(`https://s3.${process.env.AWS_REGION}.amazonaws.com/${bucket}/`));
+    if (!bucket) return false;
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false;
+    // host exato (o começo da URL não basta: "bucket.s3.atacante.com") e caminho já normalizado
+    const name = bucket.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`^${name}\\.s3([.-][a-z0-9-]+)?\\.amazonaws\\.com$`).test(parsed.hostname)) return parsed.pathname.length > 1;
+    return /^s3([.-][a-z0-9-]+)?\.amazonaws\.com$/.test(parsed.hostname) && parsed.pathname.startsWith(`/${bucket}/`) && !/%2e|%2f/i.test(parsed.pathname);
   }
 
   async fromBuffer(ctx: { companyId: number }, buffer: Buffer, name: string, folder = 'ia-imagens'): Promise<StoredImage> {
@@ -81,7 +118,7 @@ export class ImageIntakeService {
     if (!addresses.length) throw new BadRequestException('Não consegui encontrar esse endereço');
     if (addresses.some(privateAddress)) throw new BadRequestException('Endereço não permitido');
     const response = await axios.get<ArrayBuffer>(url.toString(), {
-      responseType: 'arraybuffer', timeout: 15000, maxRedirects: 0, maxContentLength: MAX_BYTES, validateStatus: () => true,
+      responseType: 'arraybuffer', timeout: 15000, signal: AbortSignal.timeout(30000), httpsAgent: safeAgent, maxRedirects: 0, maxContentLength: MAX_BYTES, validateStatus: () => true,
       headers: { 'User-Agent': 'WorkSafe-Imagens/1.0', Accept: 'image/*' },
     }).catch(() => null);
     if (!response || response.status !== 200) throw new BadRequestException(`Não consegui baixar a imagem${response ? ` (resposta ${response.status})` : ''}`);

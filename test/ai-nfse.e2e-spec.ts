@@ -9,7 +9,7 @@ import { ToolContext } from 'src/features/ai/tools/tool.types';
 import { makeTestPfx } from 'src/features/fiscal/test-certificate';
 import { packXml, SEFIN_URLS } from 'src/features/fiscal/sefin.client';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
-import { resetDb, testDb } from './setup/db';
+import { resetDb, testDb, setUserPermissions } from './setup/db';
 import { makeCompany, makeCourse, makeCourseClass, makeSeller } from './setup/factories';
 import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
 
@@ -82,6 +82,7 @@ describe('Ferramentas de NFS-e (bots e MCP) (e2e)', () => {
     expect(card.data.resumo).toContain('Emitir a NFS-e de João da Silva');
     expect(await testDb().fiscal_Invoice.count()).toBe(0);
     nock(SEFIN).post('/nfse').reply(201, { chaveAcesso: CHAVE, nfseXmlGZipB64: packXml(`<NFSe xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.01"><infNFSe Id="NFS${CHAVE}"><nNFSe>77</nNFSe><cStat>100</cStat><dhProc>2026-11-25T12:00:01-03:00</dhProc><valores><vLiq>500.00</vLiq></valores><DPS/></infNFSe></NFSe>`) });
+    await setUserPermissions(userId, ALL);
     const confirmed = (await api().post(`/ai/actions/${card.pendingActionId}/confirm`).set(auth(company.id)).expect(200)).body;
     expect(confirmed.result.message).toContain('nº 77 autorizada');
     const inv = await testDb().fiscal_Invoice.findFirstOrThrow({ where: { companyId: company.id } });
