@@ -1,0 +1,19 @@
+/// Cotação de preços montada por um bot (busca na internet) ou pelo MCP. Cada
+/// oferta (JSON) guarda loja, preço, frete, link e se o preço foi conferido na
+/// página. Fica junto do item do estoque quando houver (itemId).
+model Stock_PriceQuote {
+  id          Int      @id @default(autoincrement())
+  companyId   Int
+  itemId      Int?
+  description String   @db.VarChar(255)
+  quantity    Decimal? @db.Decimal(14, 3)
+  offers      Json
+  bestPrice   Decimal? @db.Decimal(14, 2)
+  lastCost    Decimal? @db.Decimal(14, 2)
+  userId      Int?
+  botId       Int?
+  origin      String   @db.VarChar(10)
+  createdAt   DateTime @default(now())
+
+  @@index([companyId, itemId])
+}

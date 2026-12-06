@@ -105,6 +105,22 @@ export const PROVIDER_LABELS: Record<string, string> = {
   deepseek: 'DeepSeek (hospedado fora da China)',
 };
 
+/** Chaves que não são de IA, na mesma tela: serviço de busca na internet dos bots. */
+export const SEARCH_LABELS: Record<string, string> = {
+  tavily: 'Tavily (busca na internet)',
+};
+const SEARCH_NOTES: Record<string, string> = {
+  tavily: 'Usada por buscar_na_internet (Diego e quem mais tiver a ferramenta). Plano grátis: 1.000 buscas por mês, sem cartão, em tavily.com.',
+};
+const KEY_LABELS: Record<string, string> = { ...PROVIDER_LABELS, ...SEARCH_LABELS };
+
+/** Testa a chave da Tavily pela consulta de uso (não gasta busca). */
+async function verifyTavilyKey(key: string): Promise<void> {
+  const response = await fetch('https://api.tavily.com/usage', { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(15000) });
+  if (response.status === 401 || response.status === 403) throw new Error('chave inválida');
+  if (response.status >= 500) throw new Error(`a Tavily respondeu ${response.status}`);
+}
+
 @Injectable()
 export class ProviderRegistry {
   private readonly providers = new Map<string, ChatProvider>();
@@ -155,21 +171,25 @@ export class ProviderRegistry {
   /** Chaves por fornecedor: de onde vem (tela/servidor) e o final da cadastrada na tela. */
   async keyList() {
     const rows = await this.keys.list();
-    return rows.filter((row) => PROVIDER_LABELS[row.provider]).map((row) => ({ ...row, label: PROVIDER_LABELS[row.provider], unavailableReason: row.provider === 'deepseek' && !process.env.DEEPSEEK_BASE_URL ? 'Falta DEEPSEEK_BASE_URL no servidor' : null }));
+    return rows.filter((row) => KEY_LABELS[row.provider]).map((row) => ({
+      ...row, label: KEY_LABELS[row.provider], kind: SEARCH_LABELS[row.provider] ? 'busca' as const : 'ia' as const, note: SEARCH_NOTES[row.provider] ?? null,
+      unavailableReason: row.provider === 'deepseek' && !process.env.DEEPSEEK_BASE_URL ? 'Falta DEEPSEEK_BASE_URL no servidor' : null,
+    }));
   }
 
   /** Testa a chave no fornecedor (sem gastar tokens) e guarda criptografada. */
   async saveKey(id: string, rawKey: unknown, userId: number | null) {
     const key = typeof rawKey === 'string' ? rawKey.trim() : '';
-    if (!PROVIDER_LABELS[id]) throw new BadRequestException('Fornecedor de IA inválido');
+    if (!KEY_LABELS[id]) throw new BadRequestException('Fornecedor de IA inválido');
     if (key.length < 10 || key.length > 400 || /\s/.test(key)) throw new BadRequestException('Cole a chave inteira, sem espaços');
     const provider = this.providers.get(id);
-    if (provider?.verify && process.env.NODE_ENV !== 'test') {
+    const verify = id === 'tavily' ? (value: string) => verifyTavilyKey(value) : provider?.verify?.bind(provider);
+    if (verify && process.env.NODE_ENV !== 'test') {
       try {
-        await provider.verify(key);
+        await verify(key);
       } catch (error) {
         const detail = String((error as Error)?.message ?? error).split(key).join('***').slice(0, 200);
-        throw new BadRequestException(`A chave não funcionou no ${PROVIDER_LABELS[id]}: ${detail}`);
+        throw new BadRequestException(`A chave não funcionou no ${KEY_LABELS[id]}: ${detail}`);
       }
     }
     await this.keys.set(id, key, userId);
@@ -177,7 +197,7 @@ export class ProviderRegistry {
   }
 
   async removeKey(id: string) {
-    if (!PROVIDER_LABELS[id]) throw new BadRequestException('Fornecedor de IA inválido');
+    if (!KEY_LABELS[id]) throw new BadRequestException('Fornecedor de IA inválido');
     await this.keys.remove(id);
     return (await this.keyList()).find((row) => row.provider === id);
   }

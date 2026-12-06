@@ -43,7 +43,7 @@ export function privateAddress(raw: string): boolean {
  * rebinding (o nome resolver para um IP público na checagem e para um interno
  * na conexão).
  */
-function safeLookup(hostname: string, options: any, callback: (error: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void) {
+export function safeLookup(hostname: string, options: any, callback: (error: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void) {
   dnsLookup(hostname, options, (error: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => {
     if (error) return callback(error, address, family);
     const list = Array.isArray(address) ? address.map((item) => item.address) : [address];

@@ -16,6 +16,7 @@ import { NotifyService } from '../reports/notify.service';
 import { InternalApiService } from './internal-api.service';
 import { InstagramService } from '../connectors/instagram.service';
 import { InstagramMessagesService } from '../connectors/instagram-messages.service';
+import { WebSearchService } from '../web/web-search.service';
 
 /**
  * Os serviços de domínio que as ferramentas usam. As ferramentas não
@@ -63,5 +64,6 @@ export class ToolDeps {
     readonly notify: NotifyService,
     readonly instagram: InstagramService,
     readonly instagramMessages: InstagramMessagesService,
+    readonly web: WebSearchService,
   ) {}
 }

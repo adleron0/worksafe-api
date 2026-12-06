@@ -10,6 +10,8 @@ export const PROVIDER_ENV_KEYS: Record<string, string> = {
   openrouter: 'OPENROUTER_API_KEY',
   groq: 'GROQ_API_KEY',
   deepseek: 'DEEPSEEK_API_KEY',
+  // não é IA: busca na internet dos bots (buscar_na_internet)
+  tavily: 'TAVILY_API_KEY',
 };
 
 export type KeySource = 'tela' | 'servidor' | null;

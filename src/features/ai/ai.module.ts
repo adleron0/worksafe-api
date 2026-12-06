@@ -9,6 +9,7 @@ import { AgentService } from './engine/agent.service';
 import { UsageService } from './engine/usage.service';
 import { ProviderRegistry } from './providers/provider.registry';
 import { ProviderKeyStore } from './providers/provider-keys.service';
+import { WebSearchService } from './web/web-search.service';
 import { ToolCatalogService } from './tools/tool-catalog.service';
 import { ToolDeps } from './tools/tool.deps';
 import { McpOAuthService } from './mcp/mcp-oauth.service';
@@ -30,7 +31,7 @@ import { TrustService } from './tools/trust.service';
 /** Bots de IA: catálogo de ferramentas, motor, fornecedores e gasto. */
 @Module({
   imports: [ScheduleModule.forRoot(), EmailModule, UploadModule, CommercialModule, OperationsModule, HrModule, FinancialModule, PrivateStorageModule],
-  providers: [ProviderKeyStore, ProviderRegistry, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService, AiEventsService, RouterService, PresenceService, TrustService],
-  exports: [ProviderRegistry, ProviderKeyStore, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService, AiEventsService, RouterService, PresenceService, TrustService],
+  providers: [ProviderKeyStore, ProviderRegistry, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService, AiEventsService, RouterService, PresenceService, TrustService, WebSearchService],
+  exports: [ProviderRegistry, ProviderKeyStore, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService, AiEventsService, RouterService, PresenceService, TrustService, WebSearchService],
 })
 export class BotsAiModule {}

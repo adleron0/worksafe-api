@@ -5,6 +5,7 @@ import { permissionsOf } from 'src/features/commercial/proposal.controller';
 import { StockCatalogService } from './catalog.service';
 import { StockMovementService } from './movement.service';
 import { StockActor, requireAny } from './stock.rules';
+import { PrismaService } from 'src/prisma/prisma.service';
 
 export const stockActorOf = (req: Request): StockActor => {
   const user = (req as Request & { user?: { sub?: number; companyId?: number; permissions?: unknown } }).user;
@@ -17,7 +18,7 @@ const PICKERS = ['list_itens_estoque', 'movimentar_estoque', 'create_pedidos_de_
 /** Estoque: catálogo, locais, saldos e movimentações. */
 @Controller('stock')
 export class StockController {
-  constructor(private readonly catalog: StockCatalogService, private readonly movements: StockMovementService) {}
+  constructor(private readonly catalog: StockCatalogService, private readonly movements: StockMovementService, private readonly prisma: PrismaService) {}
 
   /** Opções dos formulários: também para quem só movimenta, compra, entrega EPI ou aluga. */
   @Get('options')
@@ -116,6 +117,17 @@ export class StockController {
   kardex(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Query() q: Q) { return this.catalog.kardex(stockActorOf(req), id, q ?? {}); }
   @Permissions('list_itens_estoque') @Get('items/:id/purchases')
   itemPurchases(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.catalog.purchases(stockActorOf(req), id); }
+  /** Cotações de preço montadas pelos bots (busca na internet) para o item. */
+  @Permissions('list_itens_estoque') @Get('items/:id/price-quotes')
+  async itemPriceQuotes(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
+    const actor = stockActorOf(req);
+    const rows = await this.prisma.stock_PriceQuote.findMany({ where: { companyId: actor.companyId, itemId: id }, orderBy: { id: 'desc' }, take: 10 });
+    const costs = actor.permissions.includes('custos_estoque');
+    return rows.map((row) => ({
+      id: row.id, description: row.description, quantity: row.quantity === null ? null : Number(row.quantity), offers: row.offers, origin: row.origin, createdAt: row.createdAt,
+      bestPrice: row.bestPrice === null ? null : Number(row.bestPrice), lastCost: costs && row.lastCost !== null ? Number(row.lastCost) : null,
+    }));
+  }
   @Permissions('create_itens_estoque') @Post('items')
   createItem(@Req() req: Request, @Body() body: Json) { return this.catalog.createItem(stockActorOf(req), body ?? {}); }
   @Permissions('update_itens_estoque') @Put('items/:id')
