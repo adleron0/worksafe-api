@@ -73,7 +73,7 @@ describe('Bots — equipe conversando (e2e)', () => {
     expect(run.status).toBe('done');
     expect(run.steps.map((step: any) => step.label)).toEqual(['Perguntando ao colega (treinamentos)']);
 
-    // Helena vê a equipe; o colega não vê as ferramentas da equipe nem as que alteram
+    // Geraldo vê a equipe; o colega não vê as ferramentas da equipe nem as que alteram
     expect(FakeProvider.requests[0].system).toContain('## Sua equipe');
     expect(FakeProvider.requests[0].system).toMatch(/- treinamentos: Lia/);
     expect(toolNames(0)).toEqual(expect.arrayContaining(['pedir_ao_colega', 'passar_para_colega']));
@@ -82,7 +82,7 @@ describe('Bots — equipe conversando (e2e)', () => {
     expect(toolNames(1)).toContain('listar_turmas');
     expect(toolNames(1)).not.toContain('nova_turma_rascunho');
     expect(toolNames(1)).not.toContain('pedir_ao_colega');
-    expect((FakeProvider.requests[1].messages[0] as any).text).toContain('[Helena pergunta]');
+    expect((FakeProvider.requests[1].messages[0] as any).text).toContain('[Geraldo pergunta]');
     const back = JSON.stringify(FakeProvider.requests[3].messages.at(-1));
     expect(back).toContain('NR-35 Dezembro');
     expect(back).toContain('Lia');
@@ -112,7 +112,7 @@ describe('Bots — equipe conversando (e2e)', () => {
     expect(opened).toMatchObject({ botId: nina.id, title: 'Post da NR-35' });
     expect(opened.messages).toHaveLength(1);
     expect(opened.messages[0]).toMatchObject({ role: 'notice' });
-    expect(opened.messages[0].text).toContain('Helena passou esta conversa para Nina');
+    expect(opened.messages[0].text).toContain('Geraldo passou esta conversa para Nina');
     expect((await api().get(`/ai/bots/${nina.id}/conversations`).set(auth(company.id)).expect(200)).body.map((item: any) => item.id)).toContain(handoff.conversationId);
 
     // na primeira mensagem, a Nina já recebe o resumo

@@ -324,4 +324,228 @@ export const NFSE_TOOLS: ToolDefinition[] = [
       return { message: `Nota enviada para ${payload.to}.`, link: link(payload.id) };
     },
   },
+  // ------------------------------------------------------------ situação e cadastros
+
+  {
+    name: 'situacao_fiscal',
+    title: 'Vendo a situação fiscal',
+    description: 'Como está a área fiscal de cada CNPJ do grupo: ambiente (Testes ou Produção), certificado digital (se tem e quantos dias faltam para vencer), se já pode emitir e o que falta configurar. Use antes de emitir ou quando algo der erro de configuração.',
+    inputSchema: obj({}),
+    permissions: VIEW, risk: 'read',
+    run: async (ctx, _input, deps) => {
+      const rows = (await api(deps).call(ctx, 'GET', 'fiscal/settings/overview')) as any[];
+      return {
+        cnpjs: rows.map((r) => ({
+          empresaId: r.entityId, nome: r.tradeName, cnpj: r.cnpj,
+          ambiente: r.environment === 'producao' ? 'Produção (notas valem de verdade)' : 'Testes (sem valor fiscal)',
+          certificado: !r.hasCertificate ? 'não enviado' : r.certificateDaysLeft == null ? 'enviado' : r.certificateDaysLeft < 0 ? 'VENCIDO' : `vence em ${r.certificateDaysLeft} dia(s)`,
+          prontoParaEmitir: r.ready, falta: r.pending,
+        })),
+        configurar: '/financeiro/fiscal',
+      };
+    },
+  },
+  {
+    name: 'servicos_fiscais',
+    title: 'Vendo os serviços fiscais',
+    description: 'Serviços fiscais cadastrados (código de tributação nacional, alíquota do ISS, retenções padrão e qual é o padrão). Use para escolher o servicoFiscalId de uma nota avulsa. Com empresaId, só os que aquele CNPJ emite.',
+    inputSchema: obj({ empresaId: int('CNPJ do grupo (empresas_do_grupo)') }),
+    permissions: VIEW, risk: 'read',
+    run: async (ctx, input, deps) => {
+      const rows = (await api(deps).call(ctx, 'GET', 'fiscal/service-codes', { query: positiveInt(input.empresaId) ? { entityId: input.empresaId } : {} })) as any[];
+      return rows.map((r) => ({
+        servicoFiscalId: r.id, nome: r.name, codigoNacional: r.nationalCode, descricaoDoCodigo: r.nationalLabel, padrao: r.isDefault,
+        aliquotaIss: r.issRate ?? 'a do município', locacao: !!r.rental, retencoesPadrao: r.defaults?.retentions ?? null, issRetidoPadrao: !!r.defaults?.issWithheld,
+      }));
+    },
+  },
+  {
+    name: 'conferir_nota_fiscal',
+    title: 'Conferindo a nota no ambiente nacional',
+    description: 'Consulta no ambiente nacional uma nota que ficou "enviando" (sem resposta) ou rejeitada por falha de comunicação: se foi autorizada, completa número e chave; se não chegou lá, volta para rascunho para enviar de novo. Não emite nada novo.',
+    inputSchema: obj({ id: int('Id da nota') }, ['id']),
+    permissions: EMIT, risk: 'draft',
+    run: async (ctx, input, deps) => {
+      const id = positiveInt(input.id);
+      if (!id) throw new ToolRefusal('Informe a nota');
+      const inv = (await api(deps).call(ctx, 'POST', `fiscal/invoices/${id}/check`)) as any;
+      return { ...slimInvoice(inv), mensagens: inv.messages ?? [] };
+    },
+  },
+  {
+    name: 'excluir_rascunho_nota',
+    title: 'Preparando a exclusão do rascunho',
+    description: 'Prepara a exclusão de um rascunho de nota (ou de nota rejeitada) que não vai mais ser emitido. Nota autorizada não se exclui: cancele ou substitua. Só exclui quando a pessoa confirma.',
+    inputSchema: obj({ id: int('Id do rascunho') }, ['id']),
+    permissions: EMIT, risk: 'sensitive',
+    prepare: async (ctx, input, deps) => {
+      const id = positiveInt(input.id);
+      if (!id) throw new ToolRefusal('Informe o rascunho');
+      const inv = (await api(deps).call(ctx, 'GET', `fiscal/invoices/${id}`)) as any;
+      if (!['rascunho', 'rejeitada'].includes(inv.status)) throw new ToolRefusal(`A nota está ${inv.status}: só rascunho ou rejeitada pode ser excluída`);
+      return {
+        summary: `Excluir o rascunho de nota de ${inv.taker?.name ?? 'tomador'} (${brl(inv.grossValue)})?`,
+        details: [{ label: 'Tomador', value: inv.taker?.name ?? '—' }, { label: 'Valor', value: brl(inv.grossValue) }, ...(inv.origin?.label ? [{ label: 'Origem', value: `${inv.origin.label} (volta a ficar sem nota)` }] : [])],
+        payload: { id },
+      };
+    },
+    execute: async (ctx, payload, deps) => {
+      await api(deps).call(ctx, 'DELETE', `fiscal/invoices/${payload.id}`);
+      return { message: 'Rascunho de nota excluído.', link: '/financeiro/notas' };
+    },
+  },
+  {
+    name: 'registrar_nota_emitida_fora',
+    title: 'Preparando o registro da nota emitida fora',
+    description: 'Registra uma nota que já foi emitida FORA do sistema (portal nacional, sistema antigo): número, data e, se houver, a chave de acesso. Entra nas notas, no saldo do contrato e gera a conta a receber; se for de parcela ou boletim, fatura a origem. Não manda nada ao ambiente nacional. Precisa da confirmação no cartão.',
+    inputSchema: obj({
+      numero: str('Número da nota'), emitidaEm: str('Data de emissão (AAAA-MM-DD; padrão hoje)'),
+      chave: str('Chave de acesso (50 dígitos), se tiver'), url: str('Link da nota no portal, se tiver'),
+      ...NOTE_INPUT,
+    }, ['numero', 'origem']),
+    permissions: EMIT, risk: 'sensitive',
+    prepare: async (ctx, input, deps) => {
+      const number = text(input.numero, 20);
+      if (!number) throw new ToolRefusal('Informe o número da nota');
+      const body = await noteBody(ctx, input, deps);
+      const preview = (await api(deps).call(ctx, 'POST', 'fiscal/invoices/preview', { body })) as any;
+      const details = previewLines(preview).filter((line) => line.label !== 'Ambiente');
+      details.unshift({ label: 'Número', value: number });
+      if (input.emitidaEm) details.push({ label: 'Emitida em', value: String(input.emitidaEm).split('-').reverse().join('/') });
+      return {
+        summary: `Registrar a nota nº ${number} de ${preview.taker?.name ?? 'tomador'} (${brl(preview.calc?.gross ?? 0)}), emitida fora do sistema?`,
+        details,
+        payload: { body: { ...body, description: preview.description, number, issuedAt: input.emitidaEm || undefined, accessKey: input.chave || undefined, externalUrl: input.url || undefined } },
+      };
+    },
+    execute: async (ctx, payload, deps) => {
+      const inv = (await api(deps).call(ctx, 'POST', 'fiscal/invoices/external', { body: payload.body })) as any;
+      return { message: `Nota nº ${inv.number} registrada.`, link: link(inv.id), data: slimInvoice(inv) };
+    },
+  },
+
+  // ------------------------------------------------------------ notas recebidas (serviços que a empresa tomou)
+
+  {
+    name: 'notas_recebidas',
+    title: 'Consultando notas recebidas',
+    description: 'Notas fiscais de serviço que fornecedores emitiram CONTRA a empresa (baixadas do ambiente nacional): emitente, número, valor, líquido, retenções e a situação (nova = ainda não tratada, lancada = virou conta a pagar, ignorada, cancelada). Diz também quando foi a última busca.',
+    inputSchema: obj({
+      situacao: str('Situação', { enum: ['nova', 'lancada', 'ignorada', 'cancelada'] }), busca: str('Emitente, CNPJ ou número'),
+      empresaId: int('Só as tomadas por este CNPJ do grupo'),
+    }),
+    permissions: VIEW, risk: 'read',
+    run: async (ctx, input, deps) => {
+      const res = (await api(deps).call(ctx, 'GET', 'fiscal/received', { query: { status: input.situacao, q: input.busca, entityId: input.empresaId } })) as any;
+      const rows = (res.data ?? []) as any[];
+      return {
+        porSituacao: res.byStatus, ultimaBusca: res.syncedAt, total: rows.length,
+        notas: rows.slice(0, 40).map((r) => ({
+          id: r.id, tomador: r.entity?.tradeName ?? null, emitente: r.issuerName, cnpjEmitente: r.issuerDocument, numero: r.number, emitidaEm: r.issuedAt, competencia: r.competence,
+          valor: r.grossValue, liquido: r.netValue, issRetido: r.issWithheld ? r.issValue : 0, situacao: r.status, contaAPagarId: r.payableId,
+        })),
+        link: '/financeiro/notas/recebidas',
+      };
+    },
+  },
+  {
+    name: 'buscar_notas_recebidas',
+    title: 'Buscando notas recebidas no ambiente nacional',
+    description: 'Busca no ambiente nacional as notas novas emitidas contra os CNPJs do grupo (usa o certificado de cada um) e guarda no sistema como "nova". Não lança nada no financeiro. Depois use notas_recebidas.',
+    inputSchema: obj({ empresaId: int('Só este CNPJ do grupo (vazio = todos com certificado)') }),
+    permissions: VIEW, risk: 'draft',
+    run: async (ctx, input, deps) => {
+      const res = (await api(deps).call(ctx, 'POST', 'fiscal/received/sync', { body: positiveInt(input.empresaId) ? { entityId: Number(input.empresaId) } : {} })) as any;
+      return { novas: res.created, lidas: res.seen, erros: res.errors ?? [], link: '/financeiro/notas/recebidas' };
+    },
+  },
+  {
+    name: 'lancar_nota_recebida',
+    title: 'Preparando a conta a pagar da nota recebida',
+    description: 'Prepara o lançamento de uma nota recebida como conta a pagar: fornecedor (o cadastrado pelo CNPJ ou um novo), valor líquido (padrão; retenções ficam para a guia), vencimento, e opcionalmente conta do plano e centro de custo (fin_plano_de_contas, fin_cadastros). Só lança quando a pessoa confirma.',
+    inputSchema: obj({
+      id: int('Id da nota recebida (notas_recebidas)'), vencimento: str('Vencimento (AAAA-MM-DD)'), valor: num('Valor a pagar (vazio = líquido da nota)'),
+      fornecedorId: int('Fornecedor já cadastrado (vazio = acha pelo CNPJ ou cadastra)'), contaDoPlanoId: int('Conta do plano de contas (despesa)'),
+      centroDeCustoId: int('Centro de custo'), formaPagamento: str('Forma de pagamento (pix, boleto, transferencia...)'), descricao: str('Descrição (padrão: NFS-e nº · emitente)'),
+    }, ['id', 'vencimento']),
+    permissions: ['view_nfse', 'create_financeiro'], risk: 'sensitive',
+    prepare: async (ctx, input, deps) => {
+      const id = positiveInt(input.id);
+      if (!id) throw new ToolRefusal('Informe a nota recebida');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(input.vencimento ?? ''))) throw new ToolRefusal('Informe o vencimento (AAAA-MM-DD)');
+      const row = (await api(deps).call(ctx, 'GET', `fiscal/received/${id}`)) as any;
+      if (row.status === 'lancada') throw new ToolRefusal('Esta nota já virou conta a pagar');
+      if (row.status === 'cancelada') throw new ToolRefusal('Esta nota foi cancelada pelo emitente: não lance');
+      const value = Number(input.valor) > 0 ? Number(input.valor) : Number(row.netValue);
+      const details = [
+        { label: 'Emitente', value: `${row.issuerName} (${row.issuerDocument})` }, { label: 'Nota', value: `nº ${row.number ?? '—'}` },
+        { label: 'Valor da nota', value: brl(row.grossValue) }, { label: 'A pagar', value: brl(value) },
+        { label: 'Vencimento', value: String(input.vencimento).split('-').reverse().join('/') },
+        ...(row.entity?.tradeName ? [{ label: 'Tomador', value: row.entity.tradeName }] : []),
+      ];
+      if (Number(row.grossValue) !== value) details.push({ label: 'Atenção', value: 'a diferença (retenções) é recolhida na guia' });
+      return {
+        summary: `Lançar a nota nº ${row.number ?? id} de ${row.issuerName} como conta a pagar de ${brl(value)}?`,
+        details,
+        payload: {
+          id, body: {
+            dueDate: input.vencimento, value, supplierId: positiveInt(input.fornecedorId) || undefined, chartAccountId: positiveInt(input.contaDoPlanoId) || undefined,
+            costCenterId: positiveInt(input.centroDeCustoId) || undefined, paymentMethod: input.formaPagamento ? text(input.formaPagamento, 30) : undefined,
+            description: input.descricao ? text(input.descricao, 255) : undefined,
+          },
+        },
+      };
+    },
+    execute: async (ctx, payload, deps) => {
+      const res = (await api(deps).call(ctx, 'POST', `fiscal/received/${payload.id}/payable`, { body: payload.body })) as any;
+      return { message: 'Conta a pagar lançada a partir da nota recebida.', link: "/financeiro/pagar", data: { contaAPagarId: res.payableId } };
+    },
+  },
+  {
+    name: 'ignorar_nota_recebida',
+    title: 'Marcando a nota recebida',
+    description: 'Marca uma nota recebida como ignorada (não vira conta a pagar: já paga por outro caminho, duplicada, não é da empresa) ou desfaz (volta para nova).',
+    inputSchema: obj({ id: int('Id da nota recebida'), desfazer: { type: 'boolean', description: 'true = volta para nova' } }, ['id']),
+    permissions: VIEW, risk: 'draft',
+    run: async (ctx, input, deps) => {
+      const id = positiveInt(input.id);
+      if (!id) throw new ToolRefusal('Informe a nota recebida');
+      await api(deps).call(ctx, 'POST', `fiscal/received/${id}/ignore`, { body: input.desfazer ? { undo: true } : {} });
+      return { ok: true, situacao: input.desfazer ? 'nova' : 'ignorada', link: '/financeiro/notas/recebidas' };
+    },
+  },
+
+  // ------------------------------------------------------------ contador
+
+  {
+    name: 'pacote_do_contador',
+    title: 'Montando o resumo do mês para o contador',
+    description: 'Resumo fiscal de um mês para mandar ao contador: notas emitidas em produção (autorizadas, canceladas, substituídas, com totais) e notas recebidas no mês, por CNPJ. O ZIP com XML e PDF sai na tela de notas (menu ⋯ → Pacote do contador): devolve o link.',
+    inputSchema: obj({ mes: str('Mês (AAAA-MM; padrão: o mês passado)'), empresaId: int('Só este CNPJ do grupo') }),
+    permissions: VIEW, risk: 'read',
+    run: async (ctx, input, deps) => {
+      const now = new Date();
+      const fallback = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+      const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(input.mes ?? '')) ? String(input.mes) : fallback;
+      const [y, m] = month.split('-').map(Number);
+      const from = `${month}-01`;
+      const to = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+      const entityId = positiveInt(input.empresaId) || undefined;
+      const issued = (await api(deps).call(ctx, 'GET', 'fiscal/invoices', { query: { from, to, entityId, environment: 'producao', limit: 1 } })) as any;
+      const summary = issued.summary ?? {};
+      const count = (status: string) => Number(summary.byStatus?.[status] ?? 0);
+      const sum = (rows: any[], field: string) => Math.round(rows.reduce((acc, r) => acc + Number(r[field] ?? 0), 0) * 100) / 100;
+      const received = (await api(deps).call(ctx, 'GET', 'fiscal/received', { query: { entityId } })) as any;
+      const inMonth = ((received.data ?? []) as any[]).filter((r) => String(r.competence ?? r.issuedAt ?? '').slice(0, 7) === month);
+      return {
+        mes: month,
+        emitidas: {
+          autorizadas: count('autorizada'), valorAutorizado: Number(summary.gross ?? 0), liquidoAutorizado: Number(summary.net ?? 0), issAutorizado: Number(summary.iss ?? 0),
+          canceladas: count('cancelada'), substituidas: count('substituida'), rascunhosOuRejeitadasNoMes: count('rascunho') + count('rejeitada'),
+        },
+        recebidas: { quantidade: inMonth.length, valor: sum(inMonth, 'grossValue'), aindaNaoTratadas: inMonth.filter((r) => r.status === 'nova').length },
+        baixarZip: '/financeiro/notas (menu ⋯ → Pacote do contador)', link: '/financeiro/notas',
+      };
+    },
+  },
 ];

@@ -102,6 +102,9 @@ export class FiscalController {
   @Permissions('view_nfse') @Post('received/:id/ignore') @HttpCode(200)
   ignoreReceived(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.received_.setStatus(actorOf(req), id, body?.undo ? 'nova' : 'ignorada'); }
 
+  @Permissions('view_nfse') @Get('received/:id')
+  receivedOne(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.received_.get(actorOf(req).companyId, id); }
+
   @Permissions('view_nfse') @Get('received/:id/xml')
   async receivedXml(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Res() res: Response) {
     const { body, fileName } = await this.received_.xml(actorOf(req).companyId, id);

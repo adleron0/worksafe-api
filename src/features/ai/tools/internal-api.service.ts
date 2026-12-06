@@ -29,7 +29,7 @@ export class InternalApiService {
     return this.jwt.sign({ data: encryptPayload(payload) }, { secret: process.env.JWT_ACCESS_SECRET, expiresIn: '2m' });
   }
 
-  async call<T = any>(ctx: ToolContext, method: 'GET' | 'POST' | 'PUT' | 'PATCH', path: string, options: { query?: Record<string, unknown>; body?: unknown } = {}): Promise<T> {
+  async call<T = any>(ctx: ToolContext, method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, options: { query?: Record<string, unknown>; body?: unknown } = {}): Promise<T> {
     const params: Record<string, string> = {};
     for (const [key, value] of Object.entries(options.query ?? {})) {
       if (value === undefined || value === null || value === '') continue;

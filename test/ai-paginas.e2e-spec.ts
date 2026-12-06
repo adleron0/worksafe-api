@@ -63,7 +63,8 @@ describe('Bots — nas páginas (e2e)', () => {
   it('rostinhos das páginas: todos os bots aparecem, os sem permissão como bloqueados (sem dados internos)', async () => {
     const { company, ana } = await cenario();
     const rows = (await api().get('/ai/bots/pages').set(auth(company.id, ana, ['usar_bots', 'usar_bot_comercial'])).expect(200)).body as any[];
-    expect(rows.length).toBe(8);
+    expect(rows.length).toBe(9);
+    expect(rows.find((bot) => bot.key === 'fiscal')).toMatchObject({ persona: 'Helena', pages: ['fiscal'], allowed: false, permission: 'usar_bot_fiscal' });
     const rafael = rows.find((bot) => bot.key === 'comercial');
     expect(rafael).toEqual({ id: expect.any(Number), key: 'comercial', persona: expect.any(String), role: expect.any(String), avatar: expect.any(String), pages: ['comercial', 'clientes'], allowed: true, permission: 'usar_bot_comercial' });
     expect(rows.find((bot) => bot.key === 'financeiro')).toMatchObject({ allowed: false, permission: 'usar_bot_financeiro', pages: ['financeiro'] });

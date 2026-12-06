@@ -69,9 +69,9 @@ describe('Bots de IA (e2e)', () => {
     const bots = (await api().get('/ai/bots').set(auth(company.id)).expect(200)).body;
     expect(bots.map((bot: any) => bot.key).sort()).toEqual(['gestao', 'marketing', 'treinamentos']);
     expect(bots.find((bot: any) => bot.key === 'treinamentos')).toMatchObject({ provider: 'fake', providerReady: true });
-    expect(await db.ai_Bot.count({ where: { companyId: company.id } })).toBe(8);
+    expect(await db.ai_Bot.count({ where: { companyId: company.id } })).toBe(9);
     await api().get('/ai/bots').set(auth(company.id)).expect(200);
-    expect(await db.ai_Bot.count({ where: { companyId: company.id } })).toBe(8);
+    expect(await db.ai_Bot.count({ where: { companyId: company.id } })).toBe(9);
     await api().get('/ai/bots').set(auth(company.id, ['list_classes'])).expect(403);
     // sem a permissão do bot, não conversa com ele
     const treino = bots.find((bot: any) => bot.key === 'treinamentos');
@@ -237,7 +237,7 @@ describe('Bots de IA (e2e)', () => {
     const before = (await api().get('/ai/team').set(auth(company.id)).expect(200)).body;
     const lia = before.members.find((member: any) => member.key === 'treinamentos');
     expect(lia).toMatchObject({ persona: 'Lia', role: 'Coordenadora de Treinamentos', avatar: 'treinamentos', status: 'disponivel', pendingForMe: 0, today: { conversations: 0, actions: 0 } });
-    expect(before.members.map((member: any) => member.persona).sort()).toEqual(['Helena', 'Lia', 'Nina']);
+    expect(before.members.map((member: any) => member.persona).sort()).toEqual(['Geraldo', 'Lia', 'Nina']);
 
     const conversation = (await api().post(`/ai/bots/${lia.id}/conversations`).set(auth(company.id)).expect(201)).body;
     FakeProvider.script([() => ({ toolCalls: [{ name: 'publicar_turma', input: { turmaId: turma.id } }] }), () => ({ text: 'Deixei o cartão para você confirmar.' })]);

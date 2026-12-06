@@ -149,6 +149,13 @@ export class FiscalReceivedService {
     return row;
   }
 
+  /** Uma nota recebida (para o assistente conferir antes de lançar). */
+  async get(companyId: number, id: number) {
+    const r = await this.row(companyId, id);
+    const entity = r.entityId ? await this.prisma.company_Entity.findFirst({ where: { id: r.entityId, companyId }, select: { tradeName: true, cnpj: true } }) : null;
+    return { ...r, grossValue: Number(r.grossValue), netValue: Number(r.netValue), issValue: Number(r.issValue), entity };
+  }
+
   async xml(companyId: number, id: number) {
     const row = await this.row(companyId, id);
     if (!row.xmlKey) throw new NotFoundException('XML não guardado');

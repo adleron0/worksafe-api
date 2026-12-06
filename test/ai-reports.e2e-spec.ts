@@ -178,7 +178,7 @@ describe('Relatórios agendados (e2e)', () => {
     const ctx = { userId: comum, companyId: company.id, permissions: BIA, origin: 'bots' as const, botId: gestao.id };
     const out = await catalog.call(ctx, 'agendar_tarefa', { nome: 'Funil toda segunda', oQueFazer: 'Mande o funil comercial da semana.', quando: 'semanal', diasDaSemana: [1], hora: '08:00' }, null);
     expect(out.status).toBe('pending');
-    expect(JSON.parse(out.content).resumo).toContain('Helena');
+    expect(JSON.parse(out.content).resumo).toContain('Geraldo');
     await setUserPermissions(comum, BIA);
     await api().post(`/ai/actions/${out.pendingActionId}/confirm`).set(asBia()).expect(200);
     const created = await db.ai_Schedule.findFirstOrThrow({ where: { name: 'Funil toda segunda' } });

@@ -8,7 +8,7 @@ export const PAGE_KEYS = [
   'comercial', 'propostas', 'negociacoes', 'contratos', 'clientes',
   'servicos',
   'treinamentos', 'turmas', 'divulgacao',
-  'financeiro', 'faturar',
+  'financeiro', 'faturar', 'fiscal',
   'rh', 'alocacao',
   'estoque', 'compras', 'equipamentos', 'locacoes',
   'blog', 'site', 'arquivos',
@@ -24,6 +24,7 @@ export const DEFAULT_PAGES: Record<string, string[]> = {
   treinamentos: ['treinamentos'],
   marketing: ['blog', 'site', 'divulgacao'],
   financeiro: ['financeiro'],
+  fiscal: ['fiscal'],
 };
 
 export const defaultPagesFor = (key: string): string[] => DEFAULT_PAGES[key] ?? [];

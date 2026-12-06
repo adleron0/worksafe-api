@@ -18,7 +18,8 @@ import { UsageService } from './usage.service';
 const KEYWORDS: Record<string, string[]> = {
   gestao: ['resumo', 'dashboard', 'painel', 'meta', 'metas', 'indicador', 'indicadores', 'desempenho', 'visao geral', 'semana', 'mes', 'relatorio geral', 'equipe', 'empresa'],
   comercial: ['proposta', 'propostas', 'cliente', 'clientes', 'orcamento', 'orcamentos', 'negociacao', 'venda', 'vendas', 'lead', 'leads', 'contrato', 'contratos', 'comercial', 'desconto', 'cotacao', 'conversa', 'whatsapp'],
-  financeiro: ['financeiro', 'pagar', 'receber', 'conta', 'contas', 'boleto', 'despesa', 'despesas', 'receita', 'caixa', 'fluxo', 'dre', 'extrato', 'banco', 'nota fiscal', 'nfs', 'nfse', 'nota', 'notas', 'fiscal', 'imposto', 'impostos', 'faturar', 'faturamento', 'cobranca', 'pagamento', 'lancamento'],
+  financeiro: ['financeiro', 'pagar', 'receber', 'conta', 'contas', 'boleto', 'despesa', 'despesas', 'receita', 'caixa', 'fluxo', 'dre', 'extrato', 'banco', 'faturar', 'faturamento', 'cobranca', 'pagamento', 'lancamento'],
+  fiscal: ['nota fiscal', 'notas fiscais', 'nfs', 'nfse', 'nfs-e', 'nota', 'notas', 'fiscal', 'imposto', 'impostos', 'iss', 'retencao', 'retencoes', 'contador', 'certificado digital', 'danfse', 'tomador', 'cancelar nota', 'nota recebida', 'notas recebidas'],
   rh: ['funcionario', 'funcionarios', 'colaborador', 'colaboradores', 'ferias', 'ausencia', 'falta', 'atestado', 'admissao', 'demissao', 'documento', 'documentos', 'aso', 'epi', 'epis', 'rh', 'dp', 'folha', 'contratacao'],
   operacao: ['os', 'ordem de servico', 'obra', 'obras', 'rdo', 'diario', 'esteira', 'servico', 'servicos', 'campo', 'medicao', 'cronograma', 'locacao', 'locacoes', 'avanco', 'equipe da obra'],
   suprimentos: ['estoque', 'compra', 'compras', 'pedido de compra', 'fornecedor', 'fornecedores', 'material', 'materiais', 'item', 'itens', 'repor', 'reposicao', 'almoxarifado', 'equipamento', 'equipamentos', 'inspecao', 'movimentacao'],
