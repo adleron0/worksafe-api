@@ -75,11 +75,12 @@ const PAYABLE_FIELDS = {
   formaPagamento: str('Forma de pagamento', { enum: PAYABLE_METHODS }), documento: str('Número do documento (NF, boleto)'),
   observacoes: str('Observações'), osId: int('Ordem de serviço ligada'),
   empresaId: int('CNPJ do grupo que paga (empresas_do_grupo); vazio = o da OS ou o padrão'),
+  guiaImposto: str('Se a conta é uma guia de imposto: das, iss, inss, irpj, csll, pis ou cofins (a competência = período de apuração da guia)', { enum: ['das', 'iss', 'inss', 'irpj', 'csll', 'pis', 'cofins'] }),
 };
 const PAYABLE_MAP = {
   descricao: 'description', valor: 'value', vencimento: 'dueDate', competencia: 'accrualDate', fornecedorId: 'supplierId', contaId: 'chartAccountId',
   centroId: 'costCenterId', formaPagamento: 'paymentMethod', documento: 'documentNumber', observacoes: 'observations', osId: 'serviceOrderId',
-  empresaId: 'entityId',
+  empresaId: 'entityId', guiaImposto: 'taxKind',
 };
 const RECEIVABLE_FIELDS = {
   descricao: str('Descrição'), valor: num('Valor em reais'), vencimento: date('Vencimento'), competencia: str('Competência (AAAA-MM)'),

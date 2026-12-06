@@ -273,3 +273,56 @@ model Fiscal_ReceivedInvoice {
   @@unique([companyId, accessKey])
   @@index([companyId, status])
 }
+
+// Faturamento (receita bruta) de cada mês por CNPJ: a base do RBT12 do Simples
+// Nacional (alíquota efetiva do DAS e % do ISS que o cliente retém). Digitado na
+// tela Fiscal ou salvo pela Helena; sem linha, vale a soma das notas autorizadas.
+model Fiscal_MonthlyRevenue {
+  id        Int     @id @default(autoincrement())
+  companyId Int
+  entityId  Int
+  // AAAA-MM
+  month     String  @db.VarChar(7)
+  value     Decimal @db.Decimal(15, 2)
+  // parte do faturamento em notas com ISS retido pelo cliente (nula = sai das notas e retenções do sistema)
+  issWithheldValue Decimal? @db.Decimal(15, 2)
+  // manual (tela) | bot (Helena) | importado
+  source    String  @default("manual") @db.VarChar(12)
+  notes     String? @db.VarChar(255)
+  updatedByUserId Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@unique([entityId, month])
+  @@index([companyId])
+}
+
+// Conferência de uma guia de imposto (DAS, ISS, INSS, DARF) contra as notas do
+// mês: o que a guia cobra, o que deveria cobrar e o veredito. Histórico para a
+// Crise (Financeiro) ver antes de pagar.
+model Fiscal_GuideCheck {
+  id            Int      @id @default(autoincrement())
+  companyId     Int
+  entityId      Int
+  // das | iss | inss | darf
+  kind          String   @db.VarChar(10)
+  // competência (período de apuração) AAAA-MM
+  month         String   @db.VarChar(7)
+  guideValue    Decimal  @db.Decimal(15, 2)
+  expectedValue Decimal? @db.Decimal(15, 2)
+  difference    Decimal? @db.Decimal(15, 2)
+  // ok | divergente | retencao_nao_declarada | duplicada | incompleta | informativa
+  verdict       String   @db.VarChar(30)
+  summary       String   @db.VarChar(600)
+  details       Json
+  // conta a pagar da guia, quando já lançada
+  payableId     Int?
+  userId        Int?
+  botId         Int?
+
+  createdAt DateTime @default(now())
+
+  @@index([companyId, month])
+  @@index([entityId, kind, month])
+}

@@ -6,6 +6,7 @@ import { FiscalInvoiceService } from './invoice.service';
 import { InvoiceOriginService } from './invoice.origin';
 import { FiscalReceivedService } from './received.service';
 import { FiscalActor, FiscalSettingsService, ibsCbsSuggestionOf } from './settings.service';
+import { FiscalTaxCheckService } from './tax-check.service';
 
 type Json = Record<string, unknown>;
 const actorOf = (req: Request): FiscalActor => {
@@ -23,7 +24,7 @@ const sendFile = (res: Response, body: Buffer, fileName: string, type: string, d
 /** Área fiscal: configuração (certificado, série, serviços fiscais) e notas fiscais de serviço. */
 @Controller('fiscal')
 export class FiscalController {
-  constructor(private readonly settings: FiscalSettingsService, private readonly invoices: FiscalInvoiceService, private readonly origins: InvoiceOriginService, private readonly received_: FiscalReceivedService) {}
+  constructor(private readonly settings: FiscalSettingsService, private readonly invoices: FiscalInvoiceService, private readonly origins: InvoiceOriginService, private readonly received_: FiscalReceivedService, private readonly taxes: FiscalTaxCheckService) {}
 
   // configuração
   // configuração: uma por CNPJ do grupo (?entityId=; sem ele, o CNPJ padrão)
@@ -88,6 +89,22 @@ export class FiscalController {
 
   @Permissions('emitir_nfse') @Get('invoices/from-origin')
   fromOrigin(@Req() req: Request, @Query() query: Json) { return this.origins.suggest(actorOf(req).companyId, query ?? {}); }
+
+  // faturamento mensal (RBT12 do Simples), impostos do mês e conferência de guias
+  @Permissions('view_nfse') @Get('revenue')
+  revenue(@Req() req: Request, @Query() query: Json) { return this.taxes.revenue(actorOf(req).companyId, query ?? {}); }
+
+  @Permissions('emitir_nfse') @Put('revenue')
+  saveRevenue(@Req() req: Request, @Body() body: Json) { return this.taxes.saveRevenue(actorOf(req), body ?? {}, body?.source === 'bot' ? 'bot' : 'manual'); }
+
+  @Permissions('view_nfse') @Get('tax-month')
+  taxMonth(@Req() req: Request, @Query() query: Json) { return this.taxes.month(actorOf(req).companyId, query ?? {}); }
+
+  @Permissions('view_nfse') @Get('guide-checks')
+  guideChecks(@Req() req: Request, @Query() query: Json) { return this.taxes.list(actorOf(req).companyId, query ?? {}); }
+
+  @Permissions('view_nfse') @Post('guide-checks')
+  checkGuide(@Req() req: Request, @Body() body: Json) { return this.taxes.check({ ...actorOf(req), botId: Number(body?.botId) > 0 ? Number(body.botId) : null }, body ?? {}); }
 
   // notas recebidas (fornecedores) e pacote do contador
   @Permissions('view_nfse') @Get('received')

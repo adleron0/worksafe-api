@@ -9,6 +9,8 @@ import type { ToolDefinition } from './tool.types';
 export const TRUST_BLOCKED = new Set<string>([
   // fiscal
   'emitir_nota_fiscal', 'cancelar_nota_fiscal', 'reenviar_nota_fiscal', 'registrar_nota_emitida_fora', 'excluir_rascunho_nota',
+  // marcar retenção como informada esconde o alerta de imposto pago em dobro
+  'marcar_retencoes_informadas',
   // cliente e fora da empresa
   'enviar_proposta', 'conversas_enviar_mensagem', 'informar_pedido_do_cliente', 'reenviar_certificado', 'emitir_certificados', 'cancelar_inscricao',
   'instagram_agendar_post', 'instagram_cancelar_post', 'instagram_ocultar_comentario', 'instagram_responder_comentario', 'instagram_responder_mensagem',

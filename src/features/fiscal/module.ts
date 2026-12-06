@@ -8,12 +8,13 @@ import { FiscalReceivedService } from './received.service';
 import { FiscalController } from './fiscal.controller';
 import { FiscalInvoiceService } from './invoice.service';
 import { FiscalSettingsService } from './settings.service';
+import { FiscalTaxCheckService } from './tax-check.service';
 
 /** Área fiscal: NFS-e pelo padrão nacional (worksafe/nfse-planejamento). */
 @Module({
   imports: [PrivateStorageModule, EmailModule, CommercialModule],
   controllers: [FiscalController],
-  providers: [FiscalSettingsService, FiscalInvoiceService, InvoiceOriginService, FiscalTrainingJob, FiscalReceivedService],
+  providers: [FiscalSettingsService, FiscalInvoiceService, InvoiceOriginService, FiscalTrainingJob, FiscalReceivedService, FiscalTaxCheckService],
   exports: [FiscalSettingsService, FiscalInvoiceService, FiscalTrainingJob, FiscalReceivedService],
 })
 export class FiscalModule {}
