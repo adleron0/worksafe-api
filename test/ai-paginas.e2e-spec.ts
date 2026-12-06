@@ -66,7 +66,7 @@ describe('Bots — nas páginas (e2e)', () => {
     expect(rows.length).toBe(9);
     expect(rows.find((bot) => bot.key === 'fiscal')).toMatchObject({ persona: 'Helena', pages: ['fiscal'], allowed: false, permission: 'usar_bot_fiscal' });
     const rafael = rows.find((bot) => bot.key === 'comercial');
-    expect(rafael).toEqual({ id: expect.any(Number), key: 'comercial', persona: expect.any(String), role: expect.any(String), avatar: expect.any(String), pages: ['comercial', 'clientes'], allowed: true, permission: 'usar_bot_comercial' });
+    expect(rafael).toEqual({ id: expect.any(Number), key: 'comercial', persona: expect.any(String), role: expect.any(String), avatar: expect.any(String), pages: ['comercial', 'clientes'], allowed: true, permission: 'usar_bot_comercial', office: { room: 'propria', name: null } });
     expect(rows.find((bot) => bot.key === 'financeiro')).toMatchObject({ allowed: false, permission: 'usar_bot_financeiro', pages: ['financeiro'] });
     expect(Object.keys(rafael)).not.toContain('instructions');
     // sem usar_bots: tudo bloqueado e a permissão a pedir é a geral

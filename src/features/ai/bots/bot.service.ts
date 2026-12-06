@@ -14,6 +14,19 @@ const clean = (value: unknown, max: number) => String(value ?? '').trim().slice(
 
 /** Chave de um modelo de rosto ("gestao") ou combinação do editor ("r:forma.cor.acessorio.olhos.jeito[.corDoAcessorio]"). */
 const AVATAR_RE = /^(?:[a-z0-9_-]{2,40}|r:[a-z0-9_]{1,16}(?:\.[a-z0-9_]{1,16}){4,5})$/;
+/** Sala no escritório: própria (nova, no anexo) ou na sala de reunião; nome da sala opcional. */
+export type BotOffice = { room: 'propria' | 'reuniao'; name: string | null };
+export function officeOf(value: unknown): BotOffice {
+  const raw = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+  return { room: raw.room === 'reuniao' ? 'reuniao' : 'propria', name: clean(raw.name, 40) || null };
+}
+function cleanOffice(value: unknown): BotOffice {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BadRequestException('Sala do escritório inválida');
+  const room = (value as Record<string, unknown>).room;
+  if (room !== 'propria' && room !== 'reuniao') throw new BadRequestException('Escolha a sala própria ou a sala de reunião');
+  return officeOf(value);
+}
+
 export const validAvatar = (value: unknown) => (AVATAR_RE.test(String(value ?? '')) ? String(value) : null);
 
 /** "Ana Júlia" -> "ana_julia": vira a chave e a permissão (usar_bot_ana_julia). */
@@ -66,6 +79,7 @@ export class BotService {
       .map((bot) => ({
         id: bot.id, key: bot.key, persona: bot.persona ?? bot.name, role: bot.role ?? bot.name, avatar: bot.avatar ?? bot.key,
         pages: (bot.pages as string[] | null) ?? defaultPagesFor(bot.key),
+        office: officeOf(bot.office),
         allowed: canBots && actor.permissions.includes(bot.permissionKey),
         // para o aviso de quem não pode: qual permissão pedir
         permission: canBots ? bot.permissionKey : 'usar_bots',
@@ -103,6 +117,8 @@ export class BotService {
       shortcuts: (bot.shortcuts as { label: string; prompt: string }[] | null) ?? [],
       // onde aparece no topo das páginas (sem nada gravado: os padrões da área)
       pages: (bot.pages as string[] | null) ?? defaultPagesFor(bot.key),
+      // escritório virtual (só vale para os criados na tela: os padrão têm sala fixa)
+      office: officeOf(bot.office),
       provider: bot.provider, providerLabel: PROVIDER_LABELS[bot.provider] ?? bot.provider, model: bot.model,
       providerReady: !!this.providers.get(bot.provider)?.available(),
       // o que esta pessoa pode fazer com o bot (as outras ferramentas ficam escondidas)
@@ -140,6 +156,7 @@ export class BotService {
       if (!Array.isArray(body.shortcuts)) throw new BadRequestException('Atalhos inválidos');
       data.shortcuts = body.shortcuts.slice(0, 8).map((item: any) => ({ label: clean(item?.label, 40), prompt: clean(item?.prompt, 500) })).filter((item) => item.label && item.prompt);
     }
+    if ('office' in body) data.office = cleanOffice(body.office);
     if ('pages' in body) {
       const pages = cleanPages(body.pages);
       if (!pages) throw new BadRequestException('Páginas inválidas');
@@ -241,6 +258,7 @@ export class BotService {
         data: {
           companyId: actor.companyId, key, name, persona, role, description, avatar: validAvatar(body.avatar) ?? 'dados', instructions,
           tools, provider, model, permissionKey, shortcuts: [], icon: 'bot',
+          ...(body.office ? { office: cleanOffice(body.office) } : {}),
           versions: { create: { version: 1, instructions, tools, provider, model, userId: actor.userId || null } },
         },
       });

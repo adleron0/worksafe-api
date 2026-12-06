@@ -38,6 +38,9 @@ model Ai_Bot {
   // páginas do sistema onde o bot aparece (rostinhos no topo + janela rápida):
   // chaves de src/features/ai/bots/bot.pages.ts. Nasce pelos padrões da área.
   pages        Json?
+  // lugar no escritório virtual dos bots criados na tela: { room: 'propria' | 'reuniao', name? }
+  // (nulo = sala própria no anexo, com o nome da área). Os padrão têm sala fixa.
+  office       Json?
   active       Boolean @default(true)
   version      Int     @default(1)
 

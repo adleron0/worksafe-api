@@ -449,7 +449,9 @@ export class AgentService implements TeamPort {
           const step: RunStep = { at: new Date().toISOString(), kind: 'tool', label: (tool?.label ? tool.label(call.input ?? {}) : tool?.title) ?? call.name, tool: call.name, status: 'running' };
           steps.push(step);
           await saveSteps();
-          this.events.emit({ ...live, phase: 'step', label: step.label, tool: call.name });
+          // conversa com um colega: o escritório leva o bot até a sala dele (só a área, nada do pedido)
+          const colleague = call.name === 'pedir_ao_colega' || call.name === 'passar_para_colega' ? String(call.input?.colega ?? '').trim().toLowerCase().slice(0, 40) || undefined : undefined;
+          this.events.emit({ ...live, phase: 'step', label: step.label, tool: call.name, colleague });
           const key = tool?.risk === 'read' && allowedNames.includes(call.name) ? `${call.name}:${stableJson(call.input ?? {})}` : null;
           const cached = key ? memo.get(key) : undefined;
           const outcome = cached ?? (await this.catalog.call(ctx, call.name, call.input, allowedNames));

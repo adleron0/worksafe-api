@@ -128,7 +128,7 @@ describe('Escritório virtual dos bots (e2e)', () => {
 
     const myRun = ai(me).filter((e) => e.type === 'run');
     expect(myRun.map((e) => e.phase)).toEqual(['started', 'step', 'finished']);
-    expect(myRun[1]).toMatchObject({ botId: bot.id, runId, mine: true, tool: 'publicar_turma', label: expect.any(String) });
+    expect(myRun[1]).toMatchObject({ botId: bot.id, runId, mine: true, tool: 'publicar_turma', label: expect.any(String), colleague: null });
     expect(myRun[2]).toMatchObject({ status: 'done' });
     const action = ai(me).find((e) => e.type === 'action');
     expect(action).toMatchObject({ phase: 'created', botId: bot.id, id: expect.any(Number) });

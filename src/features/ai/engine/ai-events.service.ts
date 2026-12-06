@@ -23,7 +23,7 @@ import { CacheService } from 'src/common/cache/cache.service';
  */
 
 export type AiEvent =
-  | { type: 'run'; companyId: number; botId: number; permissionKey: string; userId: number; runId: number; phase: 'started' | 'step' | 'finished'; label?: string; tool?: string; status?: string }
+  | { type: 'run'; companyId: number; botId: number; permissionKey: string; userId: number; runId: number; phase: 'started' | 'step' | 'finished'; label?: string; tool?: string; status?: string; colleague?: string }
   | { type: 'action'; companyId: number; userId: number; botId: number | null; id: number | null; phase: 'created' | 'decided' | 'auto'; decision?: 'confirmed' | 'cancelled' | 'failed'; summary?: string }
   | { type: 'presence'; companyId: number; userId: number };
 
@@ -122,7 +122,7 @@ export class AiEventsService implements OnModuleInit, OnModuleDestroy {
     if (event.type === 'run') {
       if (!client.permissions.includes(event.permissionKey)) return null;
       const mine = client.userId === event.userId;
-      return { type: 'run', botId: event.botId, runId: event.runId, phase: event.phase, mine, tool: event.tool ?? null, ...(mine ? { label: event.label ?? null, status: event.status ?? null } : {}) };
+      return { type: 'run', botId: event.botId, runId: event.runId, phase: event.phase, mine, tool: event.tool ?? null, colleague: event.colleague ?? null, ...(mine ? { label: event.label ?? null, status: event.status ?? null } : {}) };
     }
     if (event.type === 'action') {
       if (client.userId !== event.userId) return null;

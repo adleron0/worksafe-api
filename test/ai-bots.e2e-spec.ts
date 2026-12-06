@@ -332,6 +332,18 @@ describe('Bots de IA (e2e)', () => {
     expect(second.key).toBe('ana_julia_2');
     const gestaoClone = (await api().post('/ai/bots').set(auth(company.id)).send({ ...body, persona: 'Gestão' }).expect(201)).body;
     expect(gestaoClone.key).toBe('gestao_2');
+    // sala no escritório: nasce própria; pode ir para a reunião; sala desconhecida é recusada; nome cortado em 40
+    expect(created.office).toEqual({ room: 'propria', name: null });
+    await api().put(`/ai/bots/${created.id}`).set(auth(company.id)).send({ office: { room: 'reuniao' } }).expect(200);
+    expect((await db.ai_Bot.findUniqueOrThrow({ where: { id: created.id } })).office).toEqual({ room: 'reuniao', name: null });
+    await api().put(`/ai/bots/${created.id}`).set(auth(company.id)).send({ office: { room: 'cozinha' } }).expect(400);
+    await api().put(`/ai/bots/${created.id}`).set(auth(company.id)).send({ office: 'reuniao' }).expect(400);
+    await api().put(`/ai/bots/${created.id}`).set(auth(company.id)).send({ office: { room: 'propria', name: '  Compras e suprimentos '.repeat(3) } }).expect(200);
+    const sala = (await db.ai_Bot.findUniqueOrThrow({ where: { id: created.id } })).office as any;
+    expect(sala.room).toBe('propria');
+    expect(sala.name.length).toBeLessThanOrEqual(40);
+    const withRoom = (await api().post('/ai/bots').set(auth(company.id)).send({ ...body, persona: 'Rui', office: { room: 'propria', name: 'Jurídico' } }).expect(201)).body;
+    expect(withRoom.office).toEqual({ room: 'propria', name: 'Jurídico' });
     // rosto inválido cai no padrão; rosto montado pode ser trocado
     await api().put(`/ai/bots/${created.id}`).set(auth(company.id)).send({ avatar: 'r:<script>' }).expect(200);
     expect((await db.ai_Bot.findUniqueOrThrow({ where: { id: created.id } })).avatar).toBeNull();
