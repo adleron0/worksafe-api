@@ -10,6 +10,7 @@ import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/ap
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
 import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
+import { EmailService } from 'src/features/email/email.service';
 
 /**
  * Área fiscal (NFS-e Nacional): configuração, nota avulsa, emissão pela Sefin
@@ -212,6 +213,47 @@ describe('Área fiscal — NFS-e nacional (e2e)', () => {
     expect(old.receivables).toHaveLength(0);
   });
 
+  it('e-mail: nada sai sozinho ao autorizar; o envio manual leva PDF, XML e a logo da empresa', async () => {
+    const { company, customer, service, h } = await cenario();
+    const sendSpy = jest.spyOn(EmailService.prototype, 'sendEmail').mockResolvedValue(undefined);
+    jest.spyOn(EmailService.prototype, 'initialize').mockImplementation(() => undefined);
+    const env = { EMAIL_HOST: process.env.EMAIL_HOST, EMAIL_USER: process.env.EMAIL_USER, EMAIL_PASSWORD: process.env.EMAIL_PASSWORD };
+    Object.assign(process.env, { EMAIL_HOST: 'smtp.teste.local', EMAIL_USER: 'nf@teste.local', EMAIL_PASSWORD: 'x' });
+    try {
+      // mesmo com a configuração antiga ligada no banco, a nota não vai por e-mail sozinha
+      await testDb().fiscal_Settings.updateMany({ where: { companyId: company.id }, data: { autoSendEmail: true } });
+      await testDb().company.update({ where: { id: company.id }, data: { logoUrl: 'https://cdn.teste.local/logo.png' } });
+      nock(SEFIN).post('/nfse').reply(201, { chaveAcesso: CHAVE, nfseXmlGZipB64: packXml(nfseXml(CHAVE, '30')) });
+      const inv = (await api().post('/fiscal/invoices').set(h).send({ ...draftBody(customer.id, service.id), emit: true }).expect(201)).body;
+      expect(inv.status).toBe('autorizada');
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(inv.emailSentAt).toBeNull();
+
+      // prévia que a tela mostra antes de enviar
+      const png = await require('sharp')({ create: { width: 200, height: 60, channels: 3, background: '#149E5E' } }).png().toBuffer();
+      // a logo é baixada com fetch nativo, que o nock 13 não intercepta
+      const realFetch = global.fetch;
+      jest.spyOn(global, 'fetch').mockImplementation((input: any, init?: any) => (String(input?.url ?? input).startsWith('https://cdn.teste.local/')
+        ? Promise.resolve(new Response(png, { status: 200, headers: { 'Content-Type': 'image/png' } }))
+        : realFetch(input, init)));
+      const preview = (await api().get(`/fiscal/invoices/${inv.id}/email-preview`).set(h).expect(200)).body;
+      expect(preview.to).toBe('nf@alfa.local');
+      expect(preview.subject).toMatch(/nº 30/);
+      expect(preview.html).toContain('data:image/png;base64,');
+
+      // envio por escolha do usuário: PDF + XML + logo embutida
+      await api().post(`/fiscal/invoices/${inv.id}/send`).set(h).send({}).expect(200);
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      const mail = sendSpy.mock.calls[0][0];
+      expect(mail.html).toContain('cid:logo-nfse@worksafe');
+      expect(mail.attachments?.map((a) => a.contentType)).toEqual(['application/pdf', 'application/xml', 'image/png']);
+      expect(mail.attachments?.[2].cid).toBe('logo-nfse@worksafe');
+    } finally {
+      Object.assign(process.env, env);
+      jest.restoreAllMocks();
+    }
+  });
+
   it('nota emitida fora do sistema e permissões', async () => {
     const { company, customer, service, h } = await cenario();
     const ext = (await api().post('/fiscal/invoices/external').set(h).send({ ...draftBody(customer.id, service.id), number: '1234', issuedAt: '2026-11-20' }).expect(201)).body;
@@ -294,9 +336,10 @@ describe('Área fiscal — NFS-e nacional (e2e)', () => {
 
   it('preferências valem para todos os CNPJs', async () => {
     const { h } = await cenario();
-    await api().put('/fiscal/settings/preferences').set(h).send({ autoSendEmail: true, defaultNotes: 'Obrigado pela preferência.' }).expect(200);
+    await api().put('/fiscal/settings/preferences').set(h).send({ autoEmitTraining: true, autoSendEmail: true, defaultNotes: 'Obrigado pela preferência.' }).expect(200);
     const s = (await api().get('/fiscal/settings').set(h).expect(200)).body;
-    expect(s.autoSendEmail).toBe(true);
+    expect(s.autoEmitTraining).toBe(true);
+    expect(s.autoSendEmail).toBe(false); // envio automático não existe mais: a tela antiga é ignorada
     expect(s.defaultNotes).toBe('Obrigado pela preferência.');
   });
 });

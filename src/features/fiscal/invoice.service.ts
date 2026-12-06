@@ -15,6 +15,8 @@ import { FiscalActor, FiscalSettingsService } from './settings.service';
 import { signXml } from './xml-signer';
 import { InvoiceOriginService, originAreaOf, originOf, ResolvedOrigin } from './invoice.origin';
 import { CompanyEntityService } from 'src/features/company-entity/entity.service';
+import { DocumentService } from 'src/features/commercial/document.service';
+import { invoiceEmailHtml, invoiceEmailSubject, InvoiceEmailData, LOGO_CID, logoForEmail } from './invoice.email';
 
 type Tx = Prisma.TransactionClient;
 type InvoiceRow = Prisma.Fiscal_InvoiceGetPayload<{ include: { links: true; events: true } }>;
@@ -84,6 +86,7 @@ export class FiscalInvoiceService {
     private readonly email: EmailService,
     private readonly origins: InvoiceOriginService,
     private readonly entities: CompanyEntityService,
+    private readonly documents: DocumentService,
   ) {}
 
   /**
@@ -609,10 +612,7 @@ export class FiscalInvoiceService {
     // nota de teste (produção restrita) não tem valor fiscal: não fatura a origem nem vai ao cliente
     const test = row.environment === 'restrita';
     if (!test && row.origin && !row.originBilledAt && !row.replacesId) await this.billOrigin(actor, id);
-    const settings = await this.settings.settingsRow(actor.companyId, row.entityId);
-    if (!test && settings.autoSendEmail) {
-      await this.send(actor, id, {}).catch((error) => this.logger.warn(`E-mail da NFS-e ${id} não enviado: ${error instanceof Error ? error.message : error}`));
-    }
+    // a nota NÃO vai por e-mail sozinha: enviar é escolha de quem está na tela (botão "Enviar por e-mail")
     return this.get(actor.companyId, id);
   }
 
@@ -952,6 +952,29 @@ export class FiscalInvoiceService {
     return { body, fileName };
   }
 
+  /** Assunto e corpo do e-mail da nota, com a logo e a cor do CNPJ emissor (identidade visual). */
+  private async emailContent(companyId: number, row: Awaited<ReturnType<FiscalInvoiceService['row']>>) {
+    const [emitter, brand] = await Promise.all([this.settings.emitter(companyId, row.entityId), this.documents.brand(companyId, row.entityId)]);
+    const logo = await logoForEmail(brand.logoUrl ?? emitter.logoUrl);
+    const taker = row.taker as unknown as TakerSnapshot | null;
+    const data: InvoiceEmailData = {
+      number: row.number, accessKey: row.accessKey, competence: row.competence ? row.competence.toISOString().slice(0, 10) : null,
+      gross: Number(row.grossValue), net: Number(row.netValue),
+      emitter: { tradeName: emitter.tradeName, name: emitter.name, cnpj: emitter.cnpj, email: brand.email || emitter.email, phone: brand.phone || emitter.phone, website: brand.website || null },
+      taker: taker ? { name: taker.name ?? null, document: taker.document ?? null } : null,
+      brand: { color: brand.color, hasLogo: !!logo },
+    };
+    return { subject: invoiceEmailSubject(data), html: invoiceEmailHtml(data), logo };
+  }
+
+  /** Como o e-mail vai chegar (a tela mostra antes de enviar); a logo vem em data URL. */
+  async emailPreview(companyId: number, id: number) {
+    const row = await this.row(companyId, id);
+    const { subject, html, logo } = await this.emailContent(companyId, row);
+    const taker = row.taker as unknown as TakerSnapshot | null;
+    return { subject, to: taker?.email ?? null, html: logo ? html.replace(`cid:${LOGO_CID}`, `data:image/png;base64,${logo.toString('base64')}`) : html };
+  }
+
   /** Envia o PDF e o XML ao contato fiscal do tomador (ou ao e-mail informado). */
   async send(actor: FiscalActor, id: number, body: Record<string, unknown>) {
     const row = await this.row(actor.companyId, id);
@@ -960,16 +983,15 @@ export class FiscalInvoiceService {
     const to = String(body.to ?? taker.email ?? '').split(/[;,\s]+/).map((s) => s.trim()).filter((s) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(s));
     if (!to.length) throw new BadRequestException('O tomador não tem e-mail. Informe para quem enviar.');
     if (!process.env.EMAIL_HOST || !process.env.EMAIL_USER || !process.env.EMAIL_PASSWORD) throw new BadRequestException('O envio de e-mail não está configurado no servidor. Baixe o PDF e envie por outro canal.');
-    const emitter = await this.settings.emitter(actor.companyId, row.entityId);
     const pdf = await this.pdf(actor.companyId, id);
-    const attachments: Array<{ filename: string; content: Buffer; contentType: string }> = [{ filename: pdf.fileName, content: pdf.body, contentType: 'application/pdf' }];
+    const { subject, html, logo } = await this.emailContent(actor.companyId, row);
+    const attachments: Array<{ filename: string; content: Buffer; contentType: string; cid?: string }> = [{ filename: pdf.fileName, content: pdf.body, contentType: 'application/pdf' }];
     if (row.xmlKey) attachments.push({ filename: `NFS-e ${row.number ?? row.id}.xml`, content: await this.storage.get(row.xmlKey), contentType: 'application/xml' });
+    if (logo) attachments.push({ filename: 'logo.png', content: logo, contentType: 'image/png', cid: LOGO_CID });
     this.email.initialize({
       host: process.env.EMAIL_HOST, port: parseInt(process.env.EMAIL_PORT || '587', 10), secure: process.env.EMAIL_SECURE === 'true',
       auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASSWORD }, from: process.env.EMAIL_FROM || process.env.EMAIL_USER,
     });
-    const subject = `Nota fiscal de serviço nº ${row.number ?? ''} — ${emitter.name}`;
-    const html = `<p>Olá,</p><p>Segue a nota fiscal de serviço <b>nº ${row.number ?? ''}</b> emitida por <b>${emitter.name}</b>, no valor de <b>${brl(Number(row.grossValue))}</b>${Number(row.netValue) !== Number(row.grossValue) ? ` (líquido a pagar ${brl(Number(row.netValue))})` : ''}.</p>${row.accessKey ? `<p>Chave de acesso: ${row.accessKey}</p>` : ''}<p>O PDF e o XML estão anexos.</p>`;
     try {
       await this.email.sendEmail({ to, subject, html, attachments });
     } catch {

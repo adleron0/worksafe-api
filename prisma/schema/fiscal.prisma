@@ -63,7 +63,7 @@ model Fiscal_Settings {
   certificateValidTo  DateTime?
   certificateUpdatedAt DateTime?
   // envia o PDF e o XML ao contato fiscal do cliente quando a nota é autorizada
-  autoSendEmail       Boolean           @default(true)
+  autoSendEmail       Boolean           @default(false) // desativado: a nota só vai por e-mail quando alguém clica em enviar
   // informa o grupo IBS/CBS (reforma tributária) na nota: CST, cClassTrib e indicador da operação de cada serviço fiscal
   ibsCbsEnabled       Boolean           @default(false)
   // a partir de quando a locação de bens móveis tem NFS-e (código 99.04.01); nulo = ainda opcional

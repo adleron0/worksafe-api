@@ -167,6 +167,9 @@ export class FiscalController {
   @Permissions('cancelar_nfse', 'emitir_nfse') @Post('invoices/:id/replace') @HttpCode(200)
   replace(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.invoices.startReplacement(actorOf(req), id); }
 
+  @Permissions('emitir_nfse') @Get('invoices/:id/email-preview')
+  emailPreview(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.invoices.emailPreview(actorOf(req).companyId, id); }
+
   @Permissions('emitir_nfse') @Post('invoices/:id/send') @HttpCode(200)
   send(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.invoices.send(actorOf(req), id, body ?? {}); }
 
