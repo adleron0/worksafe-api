@@ -3,7 +3,8 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { FEDERAL_TAXES, FederalTax } from './invoice.calc';
 import { FiscalActor, FiscalSettingsService } from './settings.service';
-import { DasExpectation, SIMPLES_TRIBUTES, SimplesRates, SimplesTribute, TRIBUTE_LABEL, expectedDas, issRetentionRate, pct, simplesRates } from './simples';
+import { DasExpectation, IBS_CBS, SimplesRates, TRIBUTE_LABEL, annexFor, expectedDas, issRetentionRate, pct, pisCofinsRetentionEnded, semesterOf, simplesRates } from './simples';
+import { parsePgdas, pdfText } from './pgdas';
 import { round2, toNumber } from './fiscal.utils';
 
 /**
@@ -31,13 +32,21 @@ const monthBr = (month: string) => month.split('-').reverse().join('/');
 const pctBr = (n: number) => `${String(n).replace('.', ',')}%`;
 const dec = (value: unknown) => (value === null || value === undefined ? null : Number(value));
 
+/** De onde veio o número do mês: digitado/extrato valem mais; depois as notas (do sistema + emitidas fora); sem nada, falta. */
+export type RevenueSource = 'extrato' | 'digitado' | 'notas' | 'falta';
+export const REVENUE_ORIGIN_LABEL: Record<string, string> = { notas_sistema: 'notas do sistema', emitidas_fora: 'emitidas fora (ambiente nacional)', extrato: 'extrato do PGDAS-D', digitado: 'digitado' };
+
 export interface MonthRevenue {
   month: string;
   value: number | null; // o que vale para o cálculo (nulo = falta)
   issWithheldValue: number; // parte com ISS retido
-  source: 'salvo' | 'notas' | 'falta';
+  source: RevenueSource;
+  // o que compõe o valor: notas_sistema, emitidas_fora, extrato, digitado
+  origins: string[];
   saved: { value: number; issWithheldValue: number | null; source: string; notes: string | null; updatedAt: Date } | null;
-  invoices: { count: number; value: number; issWithheldValue: number };
+  invoices: { count: number; value: number; issWithheldValue: number }; // notas do sistema (autorizadas, produção)
+  elsewhere: { count: number; value: number; issWithheldValue: number }; // emitidas fora, lidas do ambiente nacional
+  notesValue: number | null; // notas do sistema + emitidas fora (nulo = nenhuma nota)
   outsideRetentions: number; // receita com ISS retido em contas a receber sem nota do sistema
 }
 
@@ -57,14 +66,23 @@ export class FiscalTaxCheckService {
     return month;
   }
 
-  /** Receita de cada mês: o salvo vale; sem ele, a soma das notas autorizadas de produção; sem notas, falta. */
+  /**
+   * Receita de cada mês, nesta ordem: o digitado ou o extrato do PGDAS-D (salvos);
+   * sem eles, as notas autorizadas de produção do sistema mais as emitidas fora
+   * (lidas do ambiente nacional); sem nada, falta. Cada mês guarda a origem.
+   */
   async revenueOf(companyId: number, entityId: number, months: string[]): Promise<Map<string, MonthRevenue>> {
     const first = months[0];
     const last = months[months.length - 1];
-    const [saved, invoices, outside] = await Promise.all([
+    const range = { gte: new Date(`${first}-01T00:00:00Z`), lt: new Date(`${shiftMonth(last, 1)}-01T00:00:00Z`) };
+    const [saved, invoices, elsewhere, outside] = await Promise.all([
       this.prisma.fiscal_MonthlyRevenue.findMany({ where: { companyId, entityId, month: { in: months } } }),
       this.prisma.fiscal_Invoice.findMany({
-        where: { companyId, entityId, environment: 'producao', status: 'autorizada', competence: { gte: new Date(`${first}-01T00:00:00Z`), lt: new Date(`${shiftMonth(last, 1)}-01T00:00:00Z`) } },
+        where: { companyId, entityId, environment: 'producao', status: 'autorizada', competence: range },
+        select: { competence: true, grossValue: true, discountValue: true, issWithheld: true },
+      }),
+      this.prisma.fiscal_IssuedElsewhere.findMany({
+        where: { companyId, entityId, status: 'autorizada', competence: range },
         select: { competence: true, grossValue: true, discountValue: true, issWithheld: true },
       }),
       // ISS retido informado no financeiro em contas a receber sem nota emitida pelo sistema (notas de outro emissor)
@@ -73,21 +91,30 @@ export class FiscalTaxCheckService {
         select: { accrualDate: true, base: true },
       }),
     ]);
+    type Row = { competence: Date; grossValue: Prisma.Decimal; discountValue: Prisma.Decimal; issWithheld: boolean };
+    const totals = (rows: Row[], month: string) => {
+      const ofMonth = rows.filter((i) => i.competence.toISOString().slice(0, 7) === month);
+      const net = (i: Row) => Number(i.grossValue) - Number(i.discountValue);
+      return { count: ofMonth.length, value: round2(ofMonth.reduce((s, i) => s + net(i), 0)), issWithheldValue: round2(ofMonth.filter((i) => i.issWithheld).reduce((s, i) => s + net(i), 0)) };
+    };
     const out = new Map<string, MonthRevenue>();
     for (const month of months) {
       const row = saved.find((s) => s.month === month) ?? null;
-      const ofMonth = invoices.filter((i) => i.competence.toISOString().slice(0, 7) === month);
-      const invValue = round2(ofMonth.reduce((s, i) => s + Number(i.grossValue) - Number(i.discountValue), 0));
-      const invWithheld = round2(ofMonth.filter((i) => i.issWithheld).reduce((s, i) => s + Number(i.grossValue) - Number(i.discountValue), 0));
+      const inv = totals(invoices, month);
+      const fora = totals(elsewhere, month);
       const outsideRetentions = round2(outside.filter((o) => o.accrualDate === month).reduce((s, o) => s + Number(o.base), 0));
-      const computedWithheld = round2(invWithheld + outsideRetentions);
-      const value = row ? Number(row.value) : ofMonth.length ? invValue : null;
+      const hasNotes = inv.count + fora.count > 0;
+      const notesValue = hasNotes ? round2(inv.value + fora.value) : null;
+      // a retenção do financeiro sem nota do sistema costuma ser da mesma nota emitida fora: vale a maior das duas
+      const computedWithheld = round2(inv.issWithheldValue + Math.max(fora.issWithheldValue, outsideRetentions));
+      const value = row ? Number(row.value) : notesValue;
+      const source: RevenueSource = row ? (row.source === 'pgdas' ? 'extrato' : 'digitado') : hasNotes ? 'notas' : 'falta';
+      const origins = row ? [row.source === 'pgdas' ? 'extrato' : 'digitado'] : [...(inv.count ? ['notas_sistema'] : []), ...(fora.count ? ['emitidas_fora'] : [])];
       out.set(month, {
-        month, value,
+        month, value, source, origins,
         issWithheldValue: row?.issWithheldValue !== null && row?.issWithheldValue !== undefined ? Number(row.issWithheldValue) : value === null ? 0 : Math.min(computedWithheld, value),
-        source: row ? 'salvo' : ofMonth.length ? 'notas' : 'falta',
         saved: row ? { value: Number(row.value), issWithheldValue: dec(row.issWithheldValue), source: row.source, notes: row.notes, updatedAt: row.updatedAt } : null,
-        invoices: { count: ofMonth.length, value: invValue, issWithheldValue: invWithheld },
+        invoices: inv, elsewhere: fora, notesValue,
         outsideRetentions,
       });
     }
@@ -101,7 +128,7 @@ export class FiscalTaxCheckService {
     const rows = months.map((m) => data.get(m)!);
     const missing = rows.filter((r) => r.value === null).map((r) => r.month);
     const rbt12 = round2(rows.reduce((s, r) => s + (r.value ?? 0), 0));
-    return { month, rbt12, missing, rows, rates: simplesRates(rbt12) };
+    return { month, rbt12, missing, rows, rates: simplesRates(rbt12, month) };
   }
 
   private async entityInfo(companyId: number, entityId: unknown) {
@@ -113,8 +140,9 @@ export class FiscalTaxCheckService {
   private ratesView(rates: SimplesRates | null) {
     if (!rates) return null;
     return {
+      tabela: annexFor(rates.table === 'lc214-2027' ? '2027-01' : '2026-12')?.label ?? rates.table,
       faixa: rates.faixa, aliquotaNominal: pct(rates.nominal), parcelaADeduzir: rates.deduction, aliquotaEfetiva: pct(rates.effective), issEfetivo: pct(rates.issEffective),
-      porTributo: Object.fromEntries(SIMPLES_TRIBUTES.map((t) => [t, pct(rates.byTribute[t])])), issNoTeto: rates.issCapped, issForaDoDas: rates.issOutside, foraDoSimples: rates.outOfSimples,
+      porTributo: Object.fromEntries(rates.tributes.map((t) => [t, pct(rates.byTribute[t] ?? 0)])), issNoTeto: rates.issCapped, issForaDoDas: rates.issOutside, foraDoSimples: rates.outOfSimples,
     };
   }
 
@@ -136,8 +164,8 @@ export class FiscalTaxCheckService {
     const rbt12Prev = sum(prev);
     const missing = base.filter((r) => r.value === null).map((r) => r.month);
     const missingPrev = prev.filter((r) => r.value === null).map((r) => r.month);
-    const rates = simplesRates(rbt12);
-    const ratesPrev = simplesRates(rbt12Prev);
+    const rates = simplesRates(rbt12, month);
+    const ratesPrev = simplesRates(rbt12Prev, shiftMonth(month, -1));
     return {
       entity: { id: entity.id, tradeName: entity.tradeName, cnpj: entity.cnpj, simples: entity.simples },
       month, months: rows,
@@ -151,7 +179,7 @@ export class FiscalTaxCheckService {
   }
 
   /** Grava o faturamento de um ou mais meses (vazio = apaga e volta a valer a soma das notas). */
-  async saveRevenue(actor: FiscalActor, body: Record<string, unknown>, source: 'manual' | 'bot' = 'manual') {
+  async saveRevenue(actor: FiscalActor, body: Record<string, unknown>, source: 'manual' | 'bot' | 'pgdas' = 'manual') {
     const entity = await this.entityInfo(actor.companyId, body.entityId);
     const list = Array.isArray(body.months) ? (body.months as Array<Record<string, unknown>>) : [];
     if (!list.length) throw new BadRequestException('Informe pelo menos um mês');
@@ -223,30 +251,37 @@ export class FiscalTaxCheckService {
   async month(companyId: number, query: Record<string, unknown>, override: { revenue?: number | null; issWithheldRevenue?: number | null } = {}) {
     const entity = await this.entityInfo(companyId, query.entityId);
     const month = this.monthOf(query.month, shiftMonth(thisMonth(), -1));
-    const [base, basePrev, own, notes, retentions] = await Promise.all([
+    const [base, basePrev, own, notes, retentions, regime] = await Promise.all([
       this.rbt12Of(companyId, entity.id, month),
       this.rbt12Of(companyId, entity.id, shiftMonth(month, -1)),
       this.revenueOf(companyId, entity.id, [month]),
       this.notesOf(companyId, entity.id, month),
       this.retentionsOf(companyId, entity.id, month),
+      this.ibsCbsRegimeOf(companyId, entity.id, month),
     ]);
     const mine = own.get(month)!;
     const warnings: string[] = [];
     const hasOverride = override.revenue !== undefined && override.revenue !== null;
     const revenue = hasOverride ? round2(Number(override.revenue)) : mine.value;
     const issWithheldRevenue = override.issWithheldRevenue !== undefined && override.issWithheldRevenue !== null ? round2(Number(override.issWithheldRevenue)) : mine.issWithheldValue;
-    if (hasOverride && mine.invoices.count && Math.abs(mine.invoices.value - Number(revenue)) > 0.01) warnings.push(`A receita informada (${brl(Number(revenue))}) é diferente da soma das notas do mês no sistema (${brl(mine.invoices.value)}): confira se há nota fora do sistema ou cancelada.`);
-    if (!hasOverride && mine.source === 'salvo' && mine.invoices.count && Math.abs(mine.invoices.value - Number(mine.value)) > 0.01) warnings.push(`O faturamento salvo de ${monthBr(month)} (${brl(Number(mine.value))}) é diferente da soma das notas do sistema (${brl(mine.invoices.value)}).`);
-    if (revenue === null) warnings.push(`Falta o faturamento de ${monthBr(month)}: nenhuma nota de produção no sistema e nada salvo. Pergunte a receita do mês (e quanto teve ISS retido) e grave com salvar_faturamento_mensal.`);
-    if (base.missing.length) warnings.push(`Faltam ${base.missing.length} mês(es) no RBT12 (${base.missing.map(monthBr).join(', ')}): sem eles a alíquota sai errada. Pergunte e grave com salvar_faturamento_mensal.`);
+    if (hasOverride && mine.notesValue !== null && Math.abs(mine.notesValue - Number(revenue)) > 0.01) warnings.push(`A receita informada (${brl(Number(revenue))}) é diferente da soma das notas do mês (${brl(mine.notesValue)}, sistema + emitidas fora): confira se há nota cancelada ou que não chegou do ambiente nacional.`);
+    if (!hasOverride && (mine.source === 'digitado' || mine.source === 'extrato') && mine.notesValue !== null && Math.abs(mine.notesValue - Number(mine.value)) > 0.01) warnings.push(`O faturamento ${mine.source === 'extrato' ? 'do extrato do PGDAS-D' : 'digitado'} de ${monthBr(month)} (${brl(Number(mine.value))}) é diferente da soma das notas (${brl(mine.notesValue)}, sistema + emitidas fora).`);
+    if (revenue === null) warnings.push(`Falta o faturamento de ${monthBr(month)}: nenhuma nota de produção (nem do sistema nem emitida fora) e nada salvo. Peça o extrato do PGDAS-D (ler_extrato_simples) ou a receita do mês e grave com salvar_faturamento_mensal.`);
+    if (base.missing.length) warnings.push(`Faltam ${base.missing.length} mês(es) no RBT12 (${base.missing.map(monthBr).join(', ')}): sem eles a alíquota sai errada. Peça o extrato do PGDAS-D (ler_extrato_simples) ou pergunte e grave com salvar_faturamento_mensal.`);
     if (!entity.simples) warnings.push('Este CNPJ não está marcado como optante do Simples na configuração fiscal: a conta do DAS não vale para ele.');
     if (entity.mei) warnings.push('MEI paga valor fixo (DAS-MEI): a conta por alíquota não vale.');
     const rates = base.rates;
     if (rates?.issCapped) warnings.push('5ª faixa com alíquota efetiva acima de 14,92537%: o ISS fica em 5% e o excedente vai para os tributos federais (nota do Anexo III).');
     if (rates?.issOutside) warnings.push('RBT12 acima do sublimite de R$ 3,6 milhões: o ISS sai do DAS e é pago ao município. Confirme com o contador.');
     if (rates?.outOfSimples) warnings.push('RBT12 acima de R$ 4,8 milhões: limite do Simples ultrapassado. Fale com o contador.');
-    if (month >= '2027-01') warnings.push('A partir de 2027 a repartição do Simples troca PIS/COFINS por CBS (LC 214/2025): compare o total e o ISS; a divisão dos federais pode não bater com a tabela antiga.');
-    warnings.push('Conta pelo Anexo III e regime de competência (receita pela competência da nota). Se a empresa apura pelo regime de caixa ou tem atividade em outro anexo, confirme com o contador.');
+    if (!annexFor(month)) warnings.push(`A tabela do Simples de ${month.slice(0, 4)} ainda não está no sistema (a repartição muda todo ano de 2029 a 2033): não dá para calcular o DAS.`);
+    if (month >= '2027-01') {
+      warnings.push('Desde 2027 o Simples usa a tabela da reforma (Anexo XX da LC 214; Res. CGSN 196/2026): CBS no lugar de PIS/COFINS e uma pequena parcela de IBS. A receita é sempre pela competência (o regime de caixa acabou).');
+      if (regime === null) warnings.push(`Não sei se ${entity.tradeName} escolheu IBS/CBS dentro do DAS ou fora (regime regular) no ${semesterOf(month).endsWith('1') ? '1º' : '2º'} semestre de ${month.slice(0, 4)}: contei dentro do DAS. Pergunte (o contador sabe) e grave com salvar_regime_ibs_cbs.`);
+      if (regime === 'regular') warnings.push('IBS/CBS fora do DAS neste semestre (regime regular): a guia do Simples sai sem as parcelas de CBS e IBS, que são apuradas e pagas à parte (LC 123, art. 13, §9º). A conta tira só essas duas parcelas; confirme com o contador.');
+    } else {
+      warnings.push('Conta pelo Anexo III e regime de competência (receita pela competência da nota). Se a empresa apura pelo regime de caixa ou tem atividade em outro anexo, confirme com o contador.');
+    }
 
     // % do ISS que as notas com ISS retido deveriam informar (ISS efetivo do mês anterior)
     const noteRate = basePrev.missing.length ? null : issRetentionRate(basePrev.rates);
@@ -259,15 +294,20 @@ export class FiscalTaxCheckService {
     if (notes.some((n) => n.issWithheld && n.issRate === null)) warnings.push('Há nota com ISS retido sem alíquota: sem % na nota, o cliente retém 5% (art. 21, §4º, V).');
     const federal = Object.fromEntries(FEDERAL_TAXES.map((t) => [t, round2(notes.reduce((s, n) => s + (n.federal[t] ?? 0), 0))])) as Record<FederalTax, number>;
     const federalTotal = round2(Object.values(federal).reduce((s, v) => s + v, 0));
+    if (pisCofinsRetentionEnded(`${month}-01`) && (federal.pis > 0 || federal.cofins > 0)) warnings.push(`Nota de ${monthBr(month)} com PIS/COFINS retido: essa retenção acabou em 2027 (LC 214, art. 509 e art. 542). Só IR e CSLL continuam: peça ao cliente para não reter.`);
     if (entity.simples && federalTotal > 0) warnings.push(`Clientes retiveram ${brl(federalTotal)} de tributos federais (${FEDERAL_TAXES.filter((t) => federal[t] > 0).map((t) => t.toUpperCase()).join(', ')}) em notas deste mês. O DAS não desconta isso sozinho: confirme com o contador como compensar ou pedir restituição.`);
 
-    const das: DasExpectation | null = rates && revenue !== null ? expectedDas(rates, revenue, issWithheldRevenue) : null;
+    const das: DasExpectation | null = rates && revenue !== null ? expectedDas(rates, revenue, issWithheldRevenue, { ibsCbsOutside: regime === 'regular' }) : null;
+    // semestre sem a escolha informada: a outra conta (IBS/CBS fora), para a conferência reconhecer a guia
+    const dasIfRegular: DasExpectation | null = rates && revenue !== null && regime === null && rates.tributes.some((t) => IBS_CBS.includes(t)) ? expectedDas(rates, revenue, issWithheldRevenue, { ibsCbsOutside: true }) : null;
     return {
       entity: { id: entity.id, tradeName: entity.tradeName, cnpj: entity.cnpj, simples: entity.simples },
       month,
       revenue, issWithheldRevenue: revenue === null ? null : Math.min(issWithheldRevenue, revenue), revenueSource: hasOverride ? 'informada' : mine.source,
       rbt12: base.rbt12, rbt12Missing: base.missing, rates: this.ratesView(rates),
       das, issNoteRate: noteRate,
+      ibsCbs: month >= '2027-01' ? { semester: semesterOf(month), regime, dasIfRegular } : null,
+      elsewhere: mine.elsewhere,
       notes: { count: notes.length, value: mine.invoices.value, issWithheldValue: mine.invoices.issWithheldValue, issRetained: round2(notes.filter((n) => n.issWithheld).reduce((s, n) => s + n.issValue, 0)), federal, list: notes.slice(0, 60) },
       outsideRetentions: mine.outsideRetentions,
       retentions,
@@ -305,9 +345,11 @@ export class FiscalTaxCheckService {
         summary = `Não deu para calcular o DAS de ${monthBr(month)}: ${info.revenue === null ? 'falta o faturamento do mês' : 'falta o faturamento dos 12 meses anteriores (RBT12)'}.`;
       } else {
         expected = das.total;
-        for (const t of SIMPLES_TRIBUTES) {
+        for (const t of Object.keys(TRIBUTE_LABEL) as Array<keyof typeof TRIBUTE_LABEL>) {
           const g = part(t);
-          if (g !== null) comparison.push({ item: TRIBUTE_LABEL[t as SimplesTribute], guide: g, expected: das.byTribute[t as SimplesTribute], difference: round2(g - das.byTribute[t as SimplesTribute]) });
+          if (g === null) continue;
+          const e = das.byTribute[t] ?? 0;
+          comparison.push({ item: TRIBUTE_LABEL[t], guide: g, expected: e, difference: round2(g - e) });
         }
         const issPart = part('iss');
         const notDeclared = das.issWithheldRevenue > 0 && (close(guideValue, das.totalIfNotDeclared) || (issPart !== null && info.rates && close(issPart, round2(das.revenue * (info.rates.issEfetivo / 100)))));
@@ -316,6 +358,9 @@ export class FiscalTaxCheckService {
           summary = verdict === 'ok'
             ? `DAS de ${monthBr(month)} confere: ${brl(guideValue)} (esperado ${brl(das.total)}, já sem o ISS de ${brl(das.issWithheldRevenue)} de receita com ISS retido).`
             : `O valor bate com a conta (${brl(das.total)}), mas faltam meses no RBT12 (${info.rbt12Missing.map(monthBr).join(', ')}): complete o faturamento para confirmar.`;
+        } else if (info.ibsCbs?.dasIfRegular && close(guideValue, info.ibsCbs.dasIfRegular.total)) {
+          verdict = 'incompleta';
+          summary = `A guia (${brl(guideValue)}) bate com IBS/CBS FORA do DAS (${brl(info.ibsCbs.dasIfRegular.total)}), mas não sei se ${info.entity.tradeName} escolheu o regime regular no semestre. Pergunte e grave com salvar_regime_ibs_cbs: aí a conferência fecha.`;
         } else if (notDeclared) {
           verdict = 'retencao_nao_declarada';
           summary = `O DAS de ${monthBr(month)} (${brl(guideValue)}) cobra o ISS de novo: ${brl(das.issWithheldRevenue)} de receita teve ISS retido pelos clientes e a guia não descontou. Seriam ${brl(round2(guideValue - das.total))} a mais. Não pague: peça ao contador para retificar o PGDAS-D marcando o ISS retido.`;
@@ -364,7 +409,8 @@ export class FiscalTaxCheckService {
       verdict = 'informativa';
       const fed = info.notes.federal;
       const fromFinance = info.retentions.totals;
-      const taxes = kind === 'inss' ? ['inss'] : ['ir', 'csll', 'pis', 'cofins'];
+      // desde 2027 não há retenção de PIS/COFINS (LC 214): no DARF só IR e CSLL
+      const taxes = kind === 'inss' ? ['inss'] : pisCofinsRetentionEnded(`${month}-01`) ? ['ir', 'csll'] : ['ir', 'csll', 'pis', 'cofins'];
       const retained = round2(taxes.reduce((s, t) => s + Math.max(fed[t as FederalTax] ?? 0, fromFinance[t] ?? 0), 0));
       summary = retained > 0
         ? `Em ${monthBr(month)} os clientes retiveram ${brl(retained)} de ${taxes.map((t) => t.toUpperCase()).join('/')}. A guia de ${brl(guideValue)} precisa descontar esse valor (o retido já foi pago pelo cliente). Não dá para calcular o resto da guia sem a folha: confirme com o contador.`
@@ -381,7 +427,7 @@ export class FiscalTaxCheckService {
     const details = {
       guide: { kind, label: GUIDE_LABEL[kind], month, total: guideValue, parts: Object.fromEntries(Object.entries(parts).filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => [k, round2(toNumber(v))])), reference: typeof body.reference === 'string' ? body.reference.slice(0, 120) : null },
       revenue: info.revenue, issWithheldRevenue: info.issWithheldRevenue, revenueSource: info.revenueSource, rbt12: info.rbt12, rbt12Missing: info.rbt12Missing,
-      rates: info.rates, das: info.das, issNoteRate: info.issNoteRate, comparison,
+      rates: info.rates, das: info.das, ibsCbs: info.ibsCbs, issNoteRate: info.issNoteRate, comparison,
       notes: { count: info.notes.count, value: info.notes.value, issRetained: info.notes.issRetained, federal: info.notes.federal },
       retentions: info.retentions, warnings: info.warnings,
     };
@@ -392,6 +438,119 @@ export class FiscalTaxCheckService {
       },
     });
     return this.present(saved, info.entity);
+  }
+
+  // ------------------------------------------------------------------ IBS/CBS por semestre (2027 em diante)
+
+  /** Escolha do semestre da competência: das, regular ou nulo (não informado). Antes de 2027, sempre nulo. */
+  async ibsCbsRegimeOf(companyId: number, entityId: number, month: string): Promise<'das' | 'regular' | null> {
+    if (month < '2027-01') return null;
+    const row = await this.prisma.fiscal_SimplesPeriod.findUnique({ where: { entityId_period: { entityId, period: semesterOf(month) } } });
+    return row && row.companyId === companyId ? (row.ibsCbsRegime as 'das' | 'regular') : null;
+  }
+
+  /** Escolhas gravadas de um CNPJ (ou de todos), mais recentes primeiro. */
+  async simplesPeriods(companyId: number, query: Record<string, unknown>) {
+    const where: Prisma.Fiscal_SimplesPeriodWhereInput = { companyId };
+    if (Number(query.entityId) > 0) where.entityId = await this.settings.entityOf(companyId, query.entityId);
+    const rows = await this.prisma.fiscal_SimplesPeriod.findMany({ where, orderBy: [{ period: 'desc' }, { entityId: 'asc' }] });
+    return rows.map((r) => ({ id: r.id, entityId: r.entityId, period: r.period, ibsCbsRegime: r.ibsCbsRegime, notes: r.notes, updatedAt: r.updatedAt }));
+  }
+
+  /** Grava a escolha de IBS/CBS de um semestre ("AAAA-1" ou "AAAA-2", ou um mês AAAA-MM). Regime vazio apaga. */
+  async saveSimplesPeriod(actor: FiscalActor, body: Record<string, unknown>) {
+    const entityId = await this.settings.entityOf(actor.companyId, body.entityId);
+    const raw = String(body.period ?? '');
+    const period = /^\d{4}-[12]$/.test(raw) ? raw : MONTH.test(raw) ? semesterOf(raw) : '';
+    if (!period) throw new BadRequestException('Informe o semestre (AAAA-1 para janeiro a junho, AAAA-2 para julho a dezembro)');
+    if (period < '2027-1') throw new BadRequestException('A escolha de IBS/CBS dentro ou fora do DAS só existe a partir de 2027');
+    const regime = String(body.ibsCbsRegime ?? '');
+    if (!regime) {
+      await this.prisma.fiscal_SimplesPeriod.deleteMany({ where: { companyId: actor.companyId, entityId, period } });
+      return { ok: true, entityId, period, ibsCbsRegime: null };
+    }
+    if (regime !== 'das' && regime !== 'regular') throw new BadRequestException('Regime inválido: das (IBS/CBS dentro do DAS) ou regular (fora do DAS)');
+    const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 255) || null : null;
+    const data = { ibsCbsRegime: regime, notes, updatedByUserId: actor.userId };
+    await this.prisma.fiscal_SimplesPeriod.upsert({
+      where: { entityId_period: { entityId, period } },
+      create: { companyId: actor.companyId, entityId, period, ...data },
+      update: data,
+    });
+    return { ok: true, entityId, period, ibsCbsRegime: regime };
+  }
+
+  // ------------------------------------------------------------------ extrato do PGDAS-D
+
+  /**
+   * Lê o extrato do PGDAS-D (PDF) sem IA e grava os meses de "Receitas Brutas
+   * Anteriores" com origem "pgdas". O CNPJ sai do próprio extrato (tem de ser
+   * do grupo). Devolve o que gravou e o que mudou em relação ao que já havia.
+   */
+  async importPgdas(actor: FiscalActor, file: Buffer | null | undefined, body: Record<string, unknown> = {}) {
+    let buffer = file ?? null;
+    if (!buffer && typeof body.pdfBase64 === 'string' && body.pdfBase64) buffer = Buffer.from(body.pdfBase64, 'base64');
+    if (!buffer?.length) throw new BadRequestException('Envie o PDF do extrato do PGDAS-D');
+    if (buffer.length > 8 * 1024 * 1024) throw new BadRequestException('PDF grande demais (até 8 MB)');
+    if (buffer.subarray(0, 5).toString('latin1') !== '%PDF-') throw new BadRequestException('O arquivo não é um PDF');
+    let text: string;
+    try {
+      text = await pdfText(buffer);
+    } catch {
+      throw new BadRequestException('Não consegui ler o texto deste PDF. Baixe de novo o extrato do PGDAS-D no portal do Simples (PDF gerado pela Receita, não foto ou digitalização).');
+    }
+    const parsed = parsePgdas(text);
+    if (parsed.errors.length) throw new BadRequestException(parsed.errors.join(' '));
+    const entities = await this.prisma.company_Entity.findMany({ where: { companyId: actor.companyId }, select: { id: true, cnpj: true, tradeName: true } });
+    const byCnpj = parsed.cnpj ? entities.find((e) => String(e.cnpj ?? '').replace(/\D/g, '') === parsed.cnpj) : undefined;
+    const wanted = Number(body.entityId) > 0 ? await this.settings.entityOf(actor.companyId, body.entityId) : null;
+    if (!byCnpj) throw new BadRequestException(parsed.cnpj ? `O extrato é do CNPJ ${parsed.cnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5')}, que não é do grupo.` : 'Não achei o CNPJ no extrato.');
+    if (wanted && wanted !== byCnpj.id) throw new BadRequestException(`O extrato é de ${byCnpj.tradeName}, não do CNPJ escolhido.`);
+    const current = thisMonth();
+    const months = parsed.months.filter((m) => m.month <= current);
+    const list = [...months.map((m) => ({ month: m.month, value: m.total }))];
+    if (parsed.rpa && parsed.rpa.month <= current && !list.some((m) => m.month === parsed.rpa!.month)) list.push({ month: parsed.rpa.month, value: parsed.rpa.total });
+    if (!list.length) throw new BadRequestException('O extrato não trouxe nenhum mês para gravar.');
+    const before = await this.revenueOf(actor.companyId, byCnpj.id, list.map((m) => m.month).sort());
+    const label = `Extrato do PGDAS-D${parsed.pa ? ` (PA ${monthBr(parsed.pa)})` : ''}`;
+    // a parte com ISS retido não está nos "Receitas Brutas Anteriores": continua saindo das notas e retenções
+    await this.saveRevenue(actor, { entityId: byCnpj.id, months: list.map((m) => ({ month: m.month, value: m.value, issWithheldValue: null, notes: label })) }, 'pgdas');
+    const saved = list.sort((a, b) => a.month.localeCompare(b.month)).map((m) => {
+      const old = before.get(m.month)!;
+      return { month: m.month, value: m.value, before: old.value, beforeSource: old.source, changed: old.value === null ? 'novo' : Math.abs(old.value - m.value) > 0.01 ? 'mudou' : 'igual' };
+    });
+    return {
+      entity: { id: byCnpj.id, tradeName: byCnpj.tradeName, cnpj: byCnpj.cnpj },
+      pa: parsed.pa, saved, rpa: parsed.rpa, rbt12Check: parsed.rbt12,
+      months: parsed.months,
+    };
+  }
+
+  // ------------------------------------------------------------------ o que a Helena precisa perguntar
+
+  /**
+   * Pendências do faturamento para o "!" da Helena: meses que faltam no RBT12 do
+   * mês atual (por CNPJ do Simples) e a escolha de IBS/CBS do semestre (desde
+   * 2027; em dezembro/junho, também a do semestre seguinte) não informada. Só conta CNPJ com alguma atividade (nota, faturamento
+   * salvo ou configuração fiscal).
+   */
+  async pendingQuestions(companyId: number, now = thisMonth()) {
+    const settings = await this.prisma.fiscal_Settings.findMany({ where: { companyId, entityId: { not: null }, simplesNacional: 3 }, select: { entityId: true } });
+    const entities = await this.prisma.company_Entity.findMany({ where: { companyId, id: { in: settings.map((r) => r.entityId!) } }, select: { id: true, tradeName: true } });
+    const out: Array<{ kind: 'faturamento' | 'ibs_cbs'; entityId: number; tradeName: string; text: string; months?: string[]; period?: string }> = [];
+    for (const e of entities) {
+      const base = await this.rbt12Of(companyId, e.id, now);
+      if (base.missing.length) out.push({ kind: 'faturamento', entityId: e.id, tradeName: e.tradeName, months: base.missing, text: `${e.tradeName}: faltam ${base.missing.length} ${base.missing.length === 1 ? 'mês' : 'meses'} de faturamento (${base.missing.map(monthBr).join(', ')})` });
+      // o semestre de agora e, no último mês de um semestre (junho ou dezembro), o que vem: a escolha já foi feita antes
+      const next = shiftMonth(now, 1);
+      const months = [now, ...(semesterOf(next) !== semesterOf(now) ? [next] : [])].filter((m) => m >= '2027-01');
+      for (const m of months) {
+        const period = semesterOf(m);
+        const regime = await this.ibsCbsRegimeOf(companyId, e.id, m);
+        if (regime === null) out.push({ kind: 'ibs_cbs', entityId: e.id, tradeName: e.tradeName, period, text: `${e.tradeName}: IBS/CBS dentro do DAS ou fora no ${period.endsWith('1') ? '1º' : '2º'} semestre de ${period.slice(0, 4)}?` });
+      }
+    }
+    return out;
   }
 
   private present(row: { id: number; entityId: number; kind: string; month: string; guideValue: Prisma.Decimal; expectedValue: Prisma.Decimal | null; difference: Prisma.Decimal | null; verdict: string; summary: string; details: Prisma.JsonValue; payableId: number | null; userId: number | null; botId: number | null; createdAt: Date }, entity?: { tradeName: string; cnpj: string } | null) {

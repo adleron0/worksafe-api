@@ -70,6 +70,10 @@ model Fiscal_Settings {
   rentalNfseFrom      DateTime?         @db.Date
   // último NSU lido na distribuição do ambiente nacional (notas recebidas de fornecedores)
   receivedLastNsu     Int               @default(0)
+  // último NSU lido para as notas que o próprio CNPJ emitiu fora do sistema (Omie etc.): cursor próprio, releitura desde o 0
+  issuedLastNsu       Int               @default(0)
+  // ambiente a que o cursor acima pertence (a distribuição da produção restrita tem outra numeração): diferente do atual = recomeça do 0
+  issuedNsuEnvironment FiscalEnvironment?
   receivedSyncedAt    DateTime?
   // emite sozinho a nota da inscrição paga em turma aberta (só pagamentos depois de ligar)
   autoEmitTraining    Boolean           @default(false)
@@ -286,7 +290,7 @@ model Fiscal_MonthlyRevenue {
   value     Decimal @db.Decimal(15, 2)
   // parte do faturamento em notas com ISS retido pelo cliente (nula = sai das notas e retenções do sistema)
   issWithheldValue Decimal? @db.Decimal(15, 2)
-  // manual (tela) | bot (Helena) | importado
+  // manual (tela) | bot (Helena, digitado na conversa) | pgdas (extrato do PGDAS-D lido pelo sistema) | importado
   source    String  @default("manual") @db.VarChar(12)
   notes     String? @db.VarChar(255)
   updatedByUserId Int?
@@ -325,4 +329,58 @@ model Fiscal_GuideCheck {
 
   @@index([companyId, month])
   @@index([entityId, kind, month])
+}
+
+// Nota que o próprio CNPJ emitiu FORA do sistema (Omie, emissor público),
+// baixada da distribuição do ambiente nacional por NSU. Só entra no faturamento
+// do mês (RBT12 do Simples): não gera conta a receber nem aparece na lista de
+// notas. As que já estão em Fiscal_Invoice (mesma chave) são puladas.
+model Fiscal_IssuedElsewhere {
+  id             Int       @id @default(autoincrement())
+  companyId      Int
+  entityId       Int
+  nsu            Int
+  accessKey      String    @db.VarChar(50)
+  number         String?   @db.VarChar(20)
+  issuedAt       DateTime?
+  competence     DateTime  @db.Date
+  takerDocument  String?   @db.VarChar(14)
+  takerName      String?   @db.VarChar(300)
+  description    String?   @db.Text
+  grossValue     Decimal   @db.Decimal(15, 2)
+  discountValue  Decimal   @default(0) @db.Decimal(15, 2)
+  netValue       Decimal   @db.Decimal(15, 2)
+  issWithheld    Boolean   @default(false)
+  issValue       Decimal   @default(0) @db.Decimal(15, 2)
+  // retenções do tomador: { inss, ir, csll, pis, cofins }
+  retentions     Json?
+  // autorizada | cancelada (evento de cancelamento lido na distribuição)
+  status         String    @default("autorizada") @db.VarChar(12)
+  cancelledAt    DateTime?
+  xmlKey         String?   @db.VarChar(255)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @default(now()) @updatedAt
+
+  @@unique([companyId, accessKey])
+  @@index([entityId, competence])
+}
+
+// Escolhas do Simples por CNPJ e semestre (reforma tributária, a partir de 2027):
+// IBS/CBS dentro do DAS ou fora, pelo regime regular (LC 123, art. 13, §§ 9º e 10, incluídos pela LC 214).
+// Sem linha = não informado (a Helena pergunta).
+model Fiscal_SimplesPeriod {
+  id        Int     @id @default(autoincrement())
+  companyId Int
+  entityId  Int
+  // AAAA-1 (jan a jun) | AAAA-2 (jul a dez)
+  period    String  @db.VarChar(6)
+  // das (IBS/CBS no DAS) | regular (IBS/CBS fora do DAS, apurados no regime regular)
+  ibsCbsRegime String @db.VarChar(10)
+  notes     String? @db.VarChar(255)
+  updatedByUserId Int?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@unique([entityId, period])
+  @@index([companyId])
 }

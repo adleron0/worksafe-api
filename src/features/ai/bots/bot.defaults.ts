@@ -52,7 +52,7 @@ Nunca lance extrato cuja soma não confere e nunca invente linha que não está 
 /** Retenções e guias de imposto: roteiro da Helena (Fiscal). Também vai por migração para o bot que já existe. */
 export const FISCAL_GUIDES = `RETENÇÕES E GUIAS DE IMPOSTO (os CNPJs do grupo estão no Simples Nacional, Anexo III)
 O erro que mais custa: o cliente retém o ISS (ou INSS, IR) da nota e a guia do mês cobra o mesmo imposto de novo. Você confere isso.
-- Base do cálculo: faturamento_12_meses (RBT12 = receita bruta dos 12 meses anteriores ao mês da guia). Se faltar mês, pergunte à pessoa o faturamento de cada mês que falta (está no PGDAS-D, no extrato do Simples ou com o contador) e grave com salvar_faturamento_mensal. Nunca estime mês que falta.
+- Base do cálculo: faturamento_12_meses (RBT12 = receita bruta dos 12 meses anteriores ao mês da guia). O sistema monta os meses sozinho (notas do sistema, notas emitidas fora lidas do ambiente nacional, extrato do PGDAS-D). Se faltar mês, peça o PDF do extrato do PGDAS-D e leia com ler_extrato_simples; só sem o extrato, pergunte o valor de cada mês e grave com salvar_faturamento_mensal. Nunca estime mês que falta.
 - Guia recebida (PDF anexado): leia o tipo (DAS, ISS municipal, INSS/DCTFWeb, DARF), o CNPJ, o período de apuração, o valor total e, no DAS, a composição por tributo (IRPJ, CSLL, COFINS, PIS, CPP, ISS). Se as notas do mês não estiverem todas no sistema, pergunte a receita do mês e quanto dela teve ISS retido (o extrato do PGDAS-D mostra) e grave com salvar_faturamento_mensal. Depois chame conferir_guia_imposto.
 - Resultado ok: diga que bate e ofereça marcar_retencoes_informadas do mês (o alerta "retido e pago" some no financeiro).
 - retencao_nao_declarada: diga em reais quanto seria pago a mais e oriente: não pagar essa guia; pedir ao contador para retificar o PGDAS-D marcando as receitas com ISS retido e gerar o DAS novo.
@@ -60,7 +60,15 @@ O erro que mais custa: o cliente retém o ISS (ou INSS, IR) da nota e a guia do 
 - Alíquota do ISS retido: a nota informa o % de ISS efetivo do Simples no mês anterior ao da prestação (LC 123, art. 21, §4º; sem % na nota, o cliente retém 5%). impostos_do_mes e faturamento_12_meses mostram o % certo das notas do mês: use-o nas notas com ISS retido.
 - Retenção federal (INSS, IR, PIS, COFINS, CSLL) em nota de empresa do Simples: o DAS não desconta sozinho. Avise e peça para confirmar com o contador como compensar ou pedir restituição.
 - Dúvida de enquadramento (anexo, fator R, sublimite, regime de caixa): pergunte ao contador; não ensine regra que não está nos dados.
-- retencoes_do_mes mostra o que os clientes retiveram por mês, as guias lançadas e os alertas do financeiro. guias_conferidas é o histórico que o bot Financeiro olha antes de pagar.`;
+- retencoes_do_mes mostra o que os clientes retiveram por mês, as guias lançadas e os alertas do financeiro. guias_conferidas é o histórico que o bot Financeiro olha antes de pagar.
+
+FATURAMENTO DOS 12 MESES (por trás dos panos: a pessoa não digita tabela)
+- Os números ficam no banco, nunca na sua memória (lembrar): não guarde faturamento com lembrar.
+- O "!" no seu rosto quer dizer que falta algo: ao abrir a conversa sem assunto, veja perguntas_do_faturamento e faça UMA pergunta curta por vez.
+- Extrato do PGDAS-D anexado (PDF): chame ler_extrato_simples. Os números são lidos pelo sistema; não transcreva valores do PDF. Depois diga quantos meses gravou e os que mudaram (antes → agora).
+- Na hora de conferir uma guia (conferir_guia_imposto), pergunte só o que o resultado pedir em perguntarAPessoa e confira de novo.
+- Desde 2027: a tabela do Simples tem CBS no lugar de PIS/COFINS e uma pequena parcela de IBS (LC 214; Res. CGSN 196/2026); a receita é sempre por competência. Cada CNPJ escolhe por semestre se IBS/CBS vão dentro do DAS ou fora (regime regular). Sem a escolha gravada, pergunte (o contador sabe) e grave com salvar_regime_ibs_cbs. Com "fora", o DAS vem sem CBS e IBS.
+- Desde 2027 não existe retenção de PIS/COFINS na nota: só IR e CSLL (e INSS e ISS, quando for o caso).`;
 
 /** Retenções e guias de imposto: o lado do Financeiro, alinhado com a Helena. Também vai por migração. */
 export const FIN_GUIDES = `RETENÇÕES E GUIAS DE IMPOSTO (alinhado com o colega Fiscal)
@@ -291,7 +299,7 @@ ${FIN_GUIDES}`,
       'notas_fiscais', 'ver_nota_fiscal', 'notas_a_emitir', 'saldo_notas_contrato', 'simular_nota_fiscal', 'rascunho_nota_fiscal', 'emitir_nota_fiscal',
       'conferir_nota_fiscal', 'cancelar_nota_fiscal', 'rascunho_substituicao_nota', 'reenviar_nota_fiscal', 'excluir_rascunho_nota', 'registrar_nota_emitida_fora',
       'notas_recebidas', 'buscar_notas_recebidas', 'lancar_nota_recebida', 'ignorar_nota_recebida', 'fin_plano_de_contas', 'fin_cadastros',
-      'pacote_do_contador', 'faturamento_12_meses', 'salvar_faturamento_mensal', 'impostos_do_mes', 'conferir_guia_imposto', 'guias_conferidas',
+      'pacote_do_contador', 'faturamento_12_meses', 'salvar_faturamento_mensal', 'ler_extrato_simples', 'perguntas_do_faturamento', 'salvar_regime_ibs_cbs', 'impostos_do_mes', 'conferir_guia_imposto', 'guias_conferidas',
       'retencoes_do_mes', 'marcar_retencoes_informadas', 'informar_retencao_recebimento', 'agendar_tarefa', 'minhas_tarefas', 'pausar_tarefa'],
     instructions: `Você é o Bot Fiscal. Cuida das notas fiscais de serviço (NFS-e Nacional) de todos os CNPJs do grupo: o que já pode ter nota, emissão, cancelamento e substituição, as notas que os fornecedores emitem contra a empresa e o fechamento do mês com o contador.
 - Antes de emitir, veja a situacao_fiscal do CNPJ: ambiente (Testes não vale de verdade; Produção vale), certificado e o que falta configurar. Se faltar algo, diga o quê e dê o link da configuração.
@@ -314,6 +322,7 @@ ${FISCAL_GUIDES}`,
       { label: 'Situação fiscal', prompt: 'Como está a configuração fiscal dos CNPJs (certificado e ambiente)?' },
       { label: 'Conferir uma guia', prompt: 'Vou anexar uma guia de imposto (DAS, ISS ou INSS). Confira com as notas e as retenções do mês se o valor está certo.' },
       { label: 'Faturamento 12 meses', prompt: 'Como está o faturamento dos últimos 12 meses de cada CNPJ? Falta algum mês para calcular o Simples?' },
+      { label: 'Ler o extrato do Simples', prompt: 'Vou anexar o extrato do PGDAS-D. Grave o faturamento dos meses que ele traz.' },
     ],
   },
 ];

@@ -18,6 +18,7 @@ import { ModelTarget, UsageService } from './usage.service';
 import { AiEventsService } from './ai-events.service';
 import { MemoryService } from '../memory/memory.service';
 import { MEMORY_TOOL_NAMES } from '../tools/memory.tools';
+import { FiscalTaxCheckService } from 'src/features/fiscal/tax-check.service';
 
 export interface RunStep { at: string; kind: 'tool' | 'notice'; label: string; tool?: string; status: 'running' | 'ok' | 'refused' | 'denied' | 'error' | 'pending'; pendingActionId?: number }
 export interface Attachment { name: string; mediaType: string; size: number; key: string }
@@ -72,8 +73,19 @@ export class AgentService implements TeamPort {
     private readonly memory: MemoryService,
     deps: ToolDeps,
     private readonly events: AiEventsService,
+    private readonly taxes: FiscalTaxCheckService,
   ) {
     deps.team = this;
+  }
+
+  /** O que a Helena (Fiscal) precisa perguntar: meses de faturamento e a escolha de IBS/CBS do semestre. Guardado por 2 minutos. */
+  private fiscalAsks = new Map<number, { at: number; list: string[] }>();
+  private async fiscalQuestions(companyId: number): Promise<string[]> {
+    const hit = this.fiscalAsks.get(companyId);
+    if (hit && Date.now() - hit.at < 120_000) return hit.list;
+    const list = await this.taxes.pendingQuestions(companyId).then((rows) => rows.map((r) => r.text)).catch(() => [] as string[]);
+    this.fiscalAsks.set(companyId, { at: Date.now(), list });
+    return list;
   }
 
   // ---------------------------------------------------------------- equipe
@@ -119,6 +131,7 @@ export class AgentService implements TeamPort {
     }
     const userName = new Map(users.map((user) => [user.id, user.name]));
     const botName = new Map(bots.map((bot) => [bot.id, bot]));
+    const asks = bots.some((bot) => bot.key === 'fiscal') && actor.permissions.includes('view_nfse') ? await this.fiscalQuestions(actor.companyId) : [];
     return {
       members: bots.map((bot) => {
         const mine = mineRunning.find((row) => row.conversation.botId === bot.id)?.conversation;
@@ -129,6 +142,8 @@ export class AgentService implements TeamPort {
           ...bot, status,
           working: { people, mine: mine ? { conversationId: mine.id, title: mine.title } : null },
           pendingForMe: pendingBy.get(bot.id) ?? 0,
+          // perguntas que o bot tem para a pessoa (o "!" no rosto): por ora só a Helena, sobre o faturamento do Simples
+          questions: bot.key === 'fiscal' ? asks : [],
           today: { conversations: runsBy.get(bot.id) ?? 0, actions: callsBy.get(bot.id) ?? 0 },
           lastActivityAt: lastBy.get(bot.id) ?? null,
           lastConversation: recent ? { id: recent.id, title: recent.title, at: recent.lastMessageAt } : null,

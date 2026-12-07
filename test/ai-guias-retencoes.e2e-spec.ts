@@ -124,7 +124,7 @@ describe('Helena: retenções e guias de imposto (e2e)', () => {
     const full = await call('faturamento_12_meses', { mes: '2026-11' });
     expect(full.data).toMatchObject({ completo: true, rbt12: 1200000, mesesQueFaltam: [], issDasNotasDoMes: '4,23%' });
     expect(full.data.aliquotas).toMatchObject({ faixa: 4, aliquotaEfetiva: 13.03, issEfetivo: 4.23 });
-    expect(full.data.meses[1]).toMatchObject({ mes: '2025-11', faturamento: 100000, origem: 'salvo', obs: 'PGDAS-D' });
+    expect(full.data.meses[1]).toMatchObject({ mes: '2025-11', faturamento: 100000, origem: 'digitado', obs: 'PGDAS-D' });
 
     // a tela: vazio apaga o mês salvo e ele volta a faltar
     await api().put('/fiscal/revenue').set(h).send({ months: [{ month: '2026-10', value: '' }] }).expect(200);

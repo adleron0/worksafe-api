@@ -11,6 +11,7 @@ import { PurchaseOrderService } from 'src/features/operations/purchase-order.ser
 import { ServiceOrderService } from 'src/features/operations/service-order.service';
 import { PayableService } from 'src/features/financial/payable.service';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { PrivateStorageService } from 'src/common/storage/private-storage.service';
 import { ImageIntakeService } from '../images/image-intake.service';
 import { NotifyService } from '../reports/notify.service';
 import { InternalApiService } from './internal-api.service';
@@ -65,5 +66,6 @@ export class ToolDeps {
     readonly instagram: InstagramService,
     readonly instagramMessages: InstagramMessagesService,
     readonly web: WebSearchService,
+    readonly storage: PrivateStorageService,
   ) {}
 }

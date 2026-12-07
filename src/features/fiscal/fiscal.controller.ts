@@ -97,6 +97,22 @@ export class FiscalController {
   @Permissions('emitir_nfse') @Put('revenue')
   saveRevenue(@Req() req: Request, @Body() body: Json) { return this.taxes.saveRevenue(actorOf(req), body ?? {}, body?.source === 'bot' ? 'bot' : 'manual'); }
 
+  // extrato do PGDAS-D (PDF): multipart "file" pela tela ou { pdfBase64 } pela Helena
+  @Permissions('emitir_nfse') @Post('revenue/pgdas') @HttpCode(200)
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 8 * 1024 * 1024, files: 1 } }))
+  importPgdas(@Req() req: Request, @UploadedFile() file: Express.Multer.File | undefined, @Body() body: Json) { return this.taxes.importPgdas(actorOf(req), file?.buffer, body ?? {}); }
+
+  // IBS/CBS dentro do DAS ou fora (regime regular), por CNPJ e semestre (2027 em diante)
+  @Permissions('view_nfse') @Get('simples-periods')
+  simplesPeriods(@Req() req: Request, @Query() query: Json) { return this.taxes.simplesPeriods(actorOf(req).companyId, query ?? {}); }
+
+  @Permissions('emitir_nfse') @Put('simples-periods')
+  saveSimplesPeriod(@Req() req: Request, @Body() body: Json) { return this.taxes.saveSimplesPeriod(actorOf(req), body ?? {}); }
+
+  // o que falta para o faturamento dos 12 meses e as escolhas do Simples (o "!" da Helena)
+  @Permissions('view_nfse') @Get('revenue/questions')
+  revenueQuestions(@Req() req: Request) { return this.taxes.pendingQuestions(actorOf(req).companyId); }
+
   @Permissions('view_nfse') @Get('tax-month')
   taxMonth(@Req() req: Request, @Query() query: Json) { return this.taxes.month(actorOf(req).companyId, query ?? {}); }
 

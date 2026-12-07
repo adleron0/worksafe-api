@@ -8,6 +8,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { danfseFromDraft, danfseFromXml, renderDanfse } from './danfse';
 import { buildCancelEvent, buildDps, dpsLayoutFor, DpsInput } from './dps.builder';
 import { cityOfIbge, clean, digits, ibgeOf, isCnpj, isCpf, round2, todayBr, toNumber } from './fiscal.utils';
+import { pisCofinsRetentionEnded } from './simples';
 import { brl, calcInvoice, CalcResult, FEDERAL_TAXES, FederalTax, fillTemplate, isNonIssCode, isRentalCode, RetentionField, ServiceDefaults, serviceDefaultsOf } from './invoice.calc';
 import { parseEventXml, parseNfseXml } from './nfse-xml';
 import { SefinClient, SefinMessage, SefinResult, SefinTransportError } from './sefin.client';
@@ -213,13 +214,17 @@ export class FiscalInvoiceService {
     const service = await this.serviceFrom(companyId, body);
     // o que não veio da tela (bots, emissão automática) sai dos padrões do serviço fiscal
     const fromDefaults = Object.fromEntries(Object.entries(service.defaults.retentions ?? {}).map(([tax, rate]) => [tax, { rate }])) as Partial<Record<FederalTax, RetentionField>>;
-    const retentions = (body.retentions ?? fromDefaults) as Partial<Record<FederalTax, RetentionField>>;
+    const competence = dateOnly(body.competence) ?? todayBr();
+    const asked = (body.retentions ?? fromDefaults) as Partial<Record<FederalTax, RetentionField>>;
+    // desde 01/01/2027 não há retenção de PIS/COFINS (LC 214, arts. 509 e 542): só IR e CSLL continuam
+    const pisCofinsEnded = pisCofinsRetentionEnded(competence);
+    const droppedPisCofins = pisCofinsEnded && (['pis', 'cofins'] as const).some((t) => toNumber(asked[t]?.rate) > 0 || toNumber(asked[t]?.value) > 0);
+    const retentions = pisCofinsEnded ? (Object.fromEntries(Object.entries(asked).filter(([t]) => t !== 'pis' && t !== 'cofins')) as Partial<Record<FederalTax, RetentionField>>) : asked;
     const nonIss = isNonIssCode(service.snapshot.nationalCode);
     const issWithheld = !nonIss && (body.issWithheld === undefined ? !!service.defaults.issWithheld : !!body.issWithheld);
     const typedRate = body.issRate === undefined || body.issRate === '' ? undefined : body.issRate === null ? null : toNumber(body.issRate);
     const issRate = nonIss ? null : typedRate !== undefined ? typedRate : service.issRate;
     const calc = calcInvoice({ gross: toNumber(body.grossValue), discount: toNumber(body.discountValue), issRate, issWithheld, retentions });
-    const competence = dateOnly(body.competence) ?? todayBr();
     // local da prestação: código IBGE, ou cidade e UF digitadas; sem nada, a sede da empresa
     const placeOfService = digits(body.placeOfService) || (body.placeCity ? ibgeOf(body.placeCity, body.placeUf) : null) || (body.placeCity ? '' : emitter.ibge) || '';
     const vars = {
@@ -237,6 +242,7 @@ export class FiscalInvoiceService {
 
     const errors = [...calc.errors];
     const warnings: string[] = [];
+    if (droppedPisCofins) warnings.push('Desde janeiro de 2027 não existe retenção de PIS/COFINS na nota (a reforma acabou com os dois): tirei essas retenções. IR e CSLL continuam.');
     const t = taker.snapshot;
     if (!t.document || (!isCpf(t.document) && !isCnpj(t.document))) errors.push('O tomador precisa de CPF ou CNPJ válido.');
     if (!t.name) errors.push('Informe o nome do tomador.');

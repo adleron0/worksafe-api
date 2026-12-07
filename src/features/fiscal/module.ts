@@ -15,6 +15,6 @@ import { FiscalTaxCheckService } from './tax-check.service';
   imports: [PrivateStorageModule, EmailModule, CommercialModule],
   controllers: [FiscalController],
   providers: [FiscalSettingsService, FiscalInvoiceService, InvoiceOriginService, FiscalTrainingJob, FiscalReceivedService, FiscalTaxCheckService],
-  exports: [FiscalSettingsService, FiscalInvoiceService, FiscalTrainingJob, FiscalReceivedService],
+  exports: [FiscalSettingsService, FiscalInvoiceService, FiscalTrainingJob, FiscalReceivedService, FiscalTaxCheckService],
 })
 export class FiscalModule {}

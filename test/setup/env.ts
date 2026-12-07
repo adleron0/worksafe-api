@@ -10,6 +10,9 @@ dotenv.config({
   override: true,
 });
 
+// Banco de teste próprio (sessões em paralelo): E2E_DATABASE_URI troca o do .env.test
+if (process.env.E2E_DATABASE_URI) process.env.DATABASE_URI = process.env.E2E_DATABASE_URI;
+
 // Guarda-chuva: se alguém rodar a suíte com um .env de produção carregado,
 // o banco de teste é o único destino aceitável.
 const uri = process.env.DATABASE_URI || '';

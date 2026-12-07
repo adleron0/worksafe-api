@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { PrivateStorageModule } from 'src/common/storage/module';
 import { CommercialModule } from 'src/features/commercial/module';
 import { FinancialModule } from 'src/features/financial/module';
+import { FiscalModule } from 'src/features/fiscal/module';
 import { HrModule } from 'src/features/hr/module';
 import { OperationsModule } from 'src/features/operations/module';
 import { BotService } from './bots/bot.service';
@@ -30,7 +31,7 @@ import { TrustService } from './tools/trust.service';
 
 /** Bots de IA: catálogo de ferramentas, motor, fornecedores e gasto. */
 @Module({
-  imports: [ScheduleModule.forRoot(), EmailModule, UploadModule, CommercialModule, OperationsModule, HrModule, FinancialModule, PrivateStorageModule],
+  imports: [ScheduleModule.forRoot(), EmailModule, UploadModule, CommercialModule, OperationsModule, HrModule, FinancialModule, FiscalModule, PrivateStorageModule],
   providers: [ProviderKeyStore, ProviderRegistry, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService, AiEventsService, RouterService, PresenceService, TrustService, WebSearchService],
   exports: [ProviderRegistry, ProviderKeyStore, ToolDeps, ToolCatalogService, BotService, UsageService, AgentService, McpOAuthService, NotifyService, ReportService, ImageIntakeService, InternalApiService, InstagramService, InstagramMessagesService, MemoryService, AiEventsService, RouterService, PresenceService, TrustService, WebSearchService],
 })

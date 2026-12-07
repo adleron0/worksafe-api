@@ -7,7 +7,7 @@ import { PrivateStorageService } from 'src/common/storage/private-storage.servic
 import { PrismaService } from 'src/prisma/prisma.service';
 import { clean, digits, round2, todayBr } from './fiscal.utils';
 import { FiscalInvoiceService } from './invoice.service';
-import { parseReceivedXml } from './nfse-xml';
+import { ParsedReceived, parseCancelEvent, parseReceivedXml } from './nfse-xml';
 import { AdnClient, SefinTransportError } from './sefin.client';
 import { FiscalActor, FiscalSettingsService } from './settings.service';
 
@@ -19,6 +19,9 @@ const noonUtc = (date: string) => new Date(`${date}T15:00:00.000Z`);
  * Notas recebidas: as NFS-e que fornecedores emitiram contra a empresa, baixadas
  * da distribuição do ambiente nacional por NSU. Cada uma vira uma sugestão de
  * conta a pagar (fornecedor pelo CNPJ, valor líquido, vencimento a escolher).
+ * A mesma leitura guarda as notas que o próprio CNPJ emitiu fora do sistema
+ * (Omie, emissor público) só para o faturamento do mês (RBT12 do Simples) e
+ * aplica os eventos de cancelamento.
  * Também monta o pacote mensal do contador (XML/PDF emitidas e recebidas +
  * planilha resumo).
  */
@@ -44,6 +47,8 @@ export class FiscalReceivedService {
       : (await this.prisma.fiscal_Settings.findMany({ where: { companyId, certificateEncrypted: { not: null }, entityId: { not: null } }, select: { entityId: true } })).map((r) => r.entityId!);
     if (!targets.length) throw new BadRequestException('Nenhum CNPJ do grupo tem certificado digital: envie o A1 em Empresa → CNPJs, na aba Fiscal do CNPJ.');
     let created = 0;
+    let issued = 0;
+    let cancelled = 0;
     let seen = 0;
     let lastNsu = 0;
     const errors: string[] = [];
@@ -51,6 +56,8 @@ export class FiscalReceivedService {
       try {
         const r = await this.syncEntity(companyId, target);
         created += r.created;
+        issued += r.issued;
+        cancelled += r.cancelled;
         seen += r.seen;
         lastNsu = Math.max(lastNsu, r.lastNsu);
       } catch (error) {
@@ -58,7 +65,7 @@ export class FiscalReceivedService {
         errors.push(error instanceof Error ? error.message : String(error));
       }
     }
-    return { created, seen, lastNsu, errors };
+    return { created, issued, cancelled, seen, lastNsu, errors };
   }
 
   /** Lê a distribuição de um CNPJ a partir do último NSU até não haver mais nada (no máximo 20 lotes por vez). */
@@ -71,8 +78,14 @@ export class FiscalReceivedService {
       const emitter = await this.settings.emitter(companyId, entityId);
       const cert = await this.settings.certificate(companyId, entityId);
       const client = new AdnClient(row.environment, cert);
-      let nsu = row.receivedLastNsu;
+      // dois cursores: o das recebidas e o das notas que o próprio CNPJ emitiu fora do sistema (Omie etc.).
+      // O segundo nasceu depois: recomeça do 0 (e de novo se o ambiente mudar), e a leitura parte do menor dos dois.
+      const receivedFrom = row.receivedLastNsu;
+      const issuedFrom = row.issuedNsuEnvironment === row.environment ? row.issuedLastNsu : 0;
+      let nsu = Math.min(receivedFrom, issuedFrom);
       let created = 0;
+      let issued = 0;
+      let cancelled = 0;
       let seen = 0;
       for (let round = 0; round < 20; round++) {
         const { docs, done, errors } = await client.fromNsu(nsu);
@@ -80,10 +93,22 @@ export class FiscalReceivedService {
         for (const doc of docs) {
           seen++;
           nsu = Math.max(nsu, doc.nsu);
-          if (!/NFSE/i.test(doc.type) || !doc.xml) continue;
+          if (!doc.xml) continue;
+          const cancel = parseCancelEvent(doc.xml);
+          if (cancel) {
+            cancelled += await this.applyCancel(companyId, cancel.accessKey, cancel.processedAt);
+            continue;
+          }
+          if (!/NFSE/i.test(doc.type)) continue;
           const parsed = parseReceivedXml(doc.xml);
-          // só o que este CNPJ TOMOU; as notas que ele mesmo emitiu já estão na área fiscal
-          if (!parsed.accessKey || digits(parsed.takerDocument) !== emitter.cnpj || digits(parsed.issuerDocument) === emitter.cnpj) continue;
+          if (!parsed.accessKey) continue;
+          // emitida pelo próprio CNPJ: as do sistema já estão na área fiscal; as de fora entram só no faturamento do mês
+          if (digits(parsed.issuerDocument) === emitter.cnpj) {
+            if (doc.nsu > issuedFrom && row.environment === 'producao') issued += await this.storeIssuedElsewhere(companyId, entityId, doc.nsu, doc.xml, parsed);
+            continue;
+          }
+          // só o que este CNPJ TOMOU
+          if (doc.nsu <= receivedFrom || digits(parsed.takerDocument) !== emitter.cnpj) continue;
           const exists = await this.prisma.fiscal_ReceivedInvoice.findUnique({ where: { companyId_accessKey: { companyId, accessKey: parsed.accessKey } } });
           if (exists) continue;
           const key = `fiscal/${companyId}/recebidas/${parsed.accessKey}.xml`;
@@ -104,14 +129,59 @@ export class FiscalReceivedService {
         }
         if (done) break;
       }
-      await this.prisma.fiscal_Settings.update({ where: { id: row.id }, data: { receivedLastNsu: nsu, receivedSyncedAt: new Date() } });
-      return { created, seen, lastNsu: nsu };
+      await this.prisma.fiscal_Settings.update({
+        where: { id: row.id },
+        data: { receivedLastNsu: Math.max(nsu, receivedFrom), issuedLastNsu: Math.max(nsu, issuedFrom), issuedNsuEnvironment: row.environment, receivedSyncedAt: new Date() },
+      });
+      return { created, issued, cancelled, seen, lastNsu: nsu };
     } catch (error) {
       if (error instanceof SefinTransportError) throw new BadRequestException(error.message);
       throw error;
     } finally {
       this.syncing.delete(lock);
     }
+  }
+
+  /**
+   * Nota emitida pelo próprio CNPJ fora do sistema (Omie, emissor público): só
+   * entra no faturamento do mês. Pula a que já está em Fiscal_Invoice (mesma
+   * chave, ou a registrada como emitida fora com o mesmo número) e a repetida.
+   */
+  private async storeIssuedElsewhere(companyId: number, entityId: number, nsu: number, xml: string, parsed: ParsedReceived) {
+    const accessKey = parsed.accessKey!;
+    const [mine, again] = await Promise.all([
+      this.prisma.fiscal_Invoice.findFirst({
+        where: { companyId, OR: [{ accessKey }, ...(parsed.number ? [{ entityId, provider: 'externa' as const, environment: 'producao' as const, number: parsed.number }] : [])] },
+        select: { id: true },
+      }),
+      this.prisma.fiscal_IssuedElsewhere.findUnique({ where: { companyId_accessKey: { companyId, accessKey } }, select: { id: true } }),
+    ]);
+    if (mine || again) return 0;
+    const competence = parsed.competence ?? (parsed.processedAt ? parsed.processedAt.slice(0, 10) : null);
+    if (!competence || !(parsed.gross > 0)) return 0;
+    const key = `fiscal/${companyId}/emitidas-fora/${accessKey}.xml`;
+    await this.storage.put(key, Buffer.from(xml, 'utf8'), 'application/xml');
+    await this.prisma.fiscal_IssuedElsewhere.create({
+      data: {
+        companyId, entityId, nsu, accessKey, number: parsed.number ?? null,
+        issuedAt: parsed.processedAt ? new Date(parsed.processedAt) : null,
+        competence: new Date(`${competence}T00:00:00Z`),
+        takerDocument: digits(parsed.takerDocument).slice(0, 14) || null, takerName: clean(parsed.takerName, 300) || null,
+        description: parsed.description ?? null, grossValue: parsed.gross, discountValue: parsed.discount || 0, netValue: parsed.net || parsed.gross,
+        issWithheld: parsed.issWithheld, issValue: parsed.issValue, retentions: parsed.retentions as unknown as Prisma.InputJsonValue, xmlKey: key,
+      },
+    });
+    return 1;
+  }
+
+  /** Evento de cancelamento: a emitida fora sai do faturamento; a recebida ainda não lançada fica cancelada. */
+  private async applyCancel(companyId: number, accessKey: string, processedAt?: string) {
+    const when = processedAt ? new Date(processedAt) : new Date();
+    const [issued, received] = await Promise.all([
+      this.prisma.fiscal_IssuedElsewhere.updateMany({ where: { companyId, accessKey, status: { not: 'cancelada' } }, data: { status: 'cancelada', cancelledAt: when } }),
+      this.prisma.fiscal_ReceivedInvoice.updateMany({ where: { companyId, accessKey, status: { in: ['nova', 'ignorada'] } }, data: { status: 'cancelada', handledAt: when } }),
+    ]);
+    return issued.count + received.count;
   }
 
   /** De tempos em tempos, para quem tem certificado: notas recebidas chegam sozinhas. */
