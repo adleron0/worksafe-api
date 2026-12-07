@@ -1,4 +1,6 @@
-import { Body, Controller, Get, HttpCode, Param, ParseIntPipe, Patch, Post, Put, Query, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, ParseIntPipe, Patch, Post, Put, Query, Req, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { getMulterOptions } from 'src/features/upload/upload.middleware';
 import { Request } from 'express';
 import { Permissions } from 'src/auth/decorators/permissions.decorator';
 import { permissionsOf } from 'src/features/commercial/proposal.controller';
@@ -136,6 +138,15 @@ export class StockController {
   inactivateItem(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.catalog.setItemActive(stockActorOf(req), id, false); }
   @Permissions('activate_itens_estoque') @Patch('items/:id/active')
   activateItem(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.catalog.setItemActive(stockActorOf(req), id, true); }
+
+  // galeria do item (até 6 fotos; a primeira é a capa)
+  @Permissions('update_itens_estoque') @Post('items/:id/photos')
+  @UseInterceptors(FileInterceptor('image', getMulterOptions('stock-items')))
+  addPhoto(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @UploadedFile() file?: Express.MulterS3.File) { return this.catalog.addPhoto(stockActorOf(req), id, file); }
+  @Permissions('update_itens_estoque') @Put('items/:id/photos/order')
+  reorderPhotos(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.catalog.reorderPhotos(stockActorOf(req), id, body ?? {}); }
+  @Permissions('update_itens_estoque') @Delete('items/:id/photos/:photoId')
+  removePhoto(@Param('id', ParseIntPipe) id: number, @Param('photoId', ParseIntPipe) photoId: number, @Req() req: Request) { return this.catalog.removePhoto(stockActorOf(req), id, photoId); }
 
   // saldos e movimentações
   @Permissions('list_itens_estoque') @Get('balances')

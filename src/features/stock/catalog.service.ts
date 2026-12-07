@@ -1,4 +1,4 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, Stock_Item } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { holderKey, holderNames } from './ledger';
@@ -58,6 +58,8 @@ export const DEFAULT_CATEGORIES: Array<{ name: string; prefix: string; kind: str
   { name: 'Treinamento (CT)', prefix: 'TRE', kind: 'ferramenta' },
 ];
 
+/** Fotos por item (decisão do dono, 06/12/2026). */
+export const MAX_PHOTOS = 6;
 const BOOL_FIELDS = ['returnable', 'requiresInspection', 'inspectionBeforeUse', 'requiresCalibration', 'isPpe', 'rentable'] as const;
 
 @Injectable()
@@ -277,7 +279,7 @@ export class StockCatalogService {
       occupancy: item.occupancy === null ? null : num(item.occupancy),
       siteProductId: item.siteProductId, notes: item.notes, active: !item.inactiveAt,
       averageCost: costs ? num(item.averageCost) : null, lastCost: costs && item.lastCost !== null ? num(item.lastCost) : null,
-      lastPurchaseAt: d(item.lastPurchaseAt),
+      lastPurchaseAt: d(item.lastPurchaseAt), lastSupplierId: item.lastSupplierId,
       ...extra,
     };
   }
@@ -295,7 +297,7 @@ export class StockCatalogService {
       ...(categoryId ? { categoryId: { in: [categoryId, ...childIds] } } : {}),
       ...((TRACKINGS as readonly string[]).includes(query.tracking) ? { tracking: query.tracking } : {}),
       ...(query.flag === 'epi' ? { isPpe: true } : query.flag === 'inspecao' ? { requiresInspection: true } : query.flag === 'calibracao' ? { requiresCalibration: true }
-        : query.flag === 'alugavel' ? { rentable: true } : query.flag === 'loja' ? { siteProductId: { not: null } } : {}),
+        : query.flag === 'alugavel' ? { rentable: true } : query.flag === 'loja' ? { siteProductId: { not: null } } : query.flag === 'sem_foto' ? { photoUrl: null } : {}),
     };
     let rows = await this.prisma.stock_Item.findMany({ where, orderBy: [{ name: 'asc' }] });
     const totals = await this.totals(actor.companyId, rows.map((r) => r.id));
@@ -306,6 +308,8 @@ export class StockCatalogService {
     const categories = await this.prisma.stock_Category.findMany({ where: { companyId: actor.companyId }, select: { id: true, name: true } });
     const categoryOf = new Map(categories.map((c) => [c.id, c.name]));
     const costs = can(actor, PERM.costs);
+    const photoCounts = await this.prisma.stock_ItemPhoto.groupBy({ by: ['itemId'], where: { companyId: actor.companyId, itemId: { in: rows.map((r) => r.id) } }, _count: { _all: true } });
+    const photoCountOf = new Map(photoCounts.map((p) => [p.itemId, p._count._all]));
     const lowCount = (await this.prisma.stock_Item.findMany({ where: { companyId: actor.companyId, inactiveAt: null, minQuantity: { not: null } } })).filter(low).length;
     const value = costs ? round2(rows.reduce((sum, item) => sum + ((totals.get(item.id)?.inStock ?? 0) + (totals.get(item.id)?.out ?? 0)) * num(item.averageCost), 0)) : null;
     return {
@@ -313,6 +317,7 @@ export class StockCatalogService {
       rows: rows.slice(page * limit, page * limit + limit).map((item) => this.present(item, actor, {
         category: item.categoryId ? categoryOf.get(item.categoryId) ?? null : null,
         inStock: totals.get(item.id)?.inStock ?? 0, out: totals.get(item.id)?.out ?? 0, available: availableOf(item), low: low(item),
+        photoCount: photoCountOf.get(item.id) ?? (item.photoUrl ? 1 : 0),
       })),
     };
   }
@@ -325,7 +330,7 @@ export class StockCatalogService {
         companyId: actor.companyId, inactiveAt: null,
         ...(query.flag === 'epi' ? { isPpe: true } : query.flag === 'alugavel' ? { rentable: true } : query.flag === 'retornavel' ? { returnable: true } : {}),
       },
-      orderBy: { name: 'asc' }, select: { id: true, code: true, name: true, unit: true, tracking: true, returnable: true, isPpe: true, rentable: true, lastCost: true, rentDaily: true, rentWeekly: true, rentMonthly: true, averageCost: true, rentPriceMode: true, rentMode: true, minRentPeriod: true, _count: { select: { components: true } } },
+      orderBy: { name: 'asc' }, select: { id: true, code: true, name: true, photoUrl: true, minQuantity: true, unit: true, tracking: true, returnable: true, isPpe: true, rentable: true, lastCost: true, rentDaily: true, rentWeekly: true, rentMonthly: true, averageCost: true, rentPriceMode: true, rentMode: true, minRentPeriod: true, _count: { select: { components: true } } },
     });
     const balances = await this.prisma.stock_Balance.groupBy({
       by: ['itemId'], where: { companyId: actor.companyId, holderType: 'local', quantity: { gt: 0 }, ...(locationId ? { holderId: locationId } : {}) }, _sum: { quantity: true },
@@ -333,7 +338,8 @@ export class StockCatalogService {
     const has = new Map(balances.map((b) => [b.itemId, round3(num(b._sum.quantity))]));
     const costs = can(actor, PERM.costs);
     return rows.map((row) => ({
-      id: row.id, code: row.code, name: `${row.code} — ${row.name}`, label: row.name, unit: row.unit, tracking: row.tracking, returnable: row.returnable,
+      id: row.id, code: row.code, name: `${row.code} — ${row.name}`, label: row.name, photoUrl: row.photoUrl, minQuantity: row.minQuantity === null ? null : num(row.minQuantity),
+      unit: row.unit, tracking: row.tracking, returnable: row.returnable,
       isPpe: row.isPpe, rentable: row.rentable, available: has.get(row.id) ?? 0,
       lastCost: row.lastCost === null ? null : num(row.lastCost), averageCost: costs ? num(row.averageCost) : null,
       rent: { dia: row.rentDaily === null ? null : num(row.rentDaily), semana: row.rentWeekly === null ? null : num(row.rentWeekly), mes: row.rentMonthly === null ? null : num(row.rentMonthly) },
@@ -528,7 +534,9 @@ export class StockCatalogService {
     const available = item.tracking === 'unidade' ? (await this.available(actor.companyId, [id])).get(id) ?? 0 : totals.inStock;
     const components = await this.prisma.stock_KitComponent.findMany({ where: { kitItemId: id }, include: { component: { select: { id: true, code: true, name: true } } }, orderBy: [{ order: 'asc' }, { id: 'asc' }] });
     const partOf = await this.prisma.stock_KitComponent.findMany({ where: { componentId: id }, include: { kit: { select: { id: true, code: true, name: true } } } });
+    const photos = await this.photosOf(id);
     return this.present(item, actor, {
+      photos,
       components: components.map((c) => ({ itemId: c.componentId, code: c.component.code, name: c.component.name, quantity: num(c.quantity) })),
       partOf: partOf.map((p) => ({ id: p.kit.id, code: p.kit.code, name: p.kit.name })),
       rentalPrice: item.rentable && can(actor, PERM.costs) ? await suggestedRentPrices(this.prisma, actor.companyId, id) : null,
@@ -544,6 +552,59 @@ export class StockCatalogService {
         quantity: round3(balances.filter((b) => b.lotId === l.id).reduce((s, b) => s + num(b.quantity), 0)),
       })),
     });
+  }
+
+  // ------------------------------------------------------------------ fotos
+
+  /** Galeria do item, na ordem; a foto antiga (só em photoUrl) aparece como a primeira. */
+  async photosOf(itemId: number) {
+    const rows = await this.prisma.stock_ItemPhoto.findMany({ where: { itemId }, orderBy: [{ position: 'asc' }, { id: 'asc' }], select: { id: true, url: true } });
+    if (rows.length) return rows;
+    const item = await this.prisma.stock_Item.findUnique({ where: { id: itemId }, select: { photoUrl: true } });
+    return item?.photoUrl ? [{ id: 0, url: item.photoUrl }] : [];
+  }
+
+  /** Capa = primeira foto; renumera as posições. */
+  private async syncPhotos(tx: Prisma.TransactionClient, itemId: number, orderedIds?: number[]) {
+    const rows = await tx.stock_ItemPhoto.findMany({ where: { itemId }, orderBy: [{ position: 'asc' }, { id: 'asc' }] });
+    const ordered = orderedIds ? [...orderedIds.map((id) => rows.find((r) => r.id === id)).filter((r): r is typeof rows[number] => !!r), ...rows.filter((r) => !orderedIds.includes(r.id))] : rows;
+    for (const [position, row] of ordered.entries()) if (row.position !== position) await tx.stock_ItemPhoto.update({ where: { id: row.id }, data: { position } });
+    await tx.stock_Item.update({ where: { id: itemId }, data: { photoUrl: ordered[0]?.url ?? null } });
+  }
+
+  async addPhoto(actor: StockActor, id: number, file: { location?: string } | undefined) {
+    const item = await this.byItem(actor.companyId, id);
+    if (!file?.location) throw new BadRequestException('Envie uma imagem (JPG, PNG, WebP ou HEIC)');
+    await this.prisma.$transaction(async (tx) => {
+      // item antigo com foto só em photoUrl: ela entra como a primeira antes da nova
+      const count = await tx.stock_ItemPhoto.count({ where: { itemId: id } });
+      if (!count && item.photoUrl) await tx.stock_ItemPhoto.create({ data: { companyId: actor.companyId, itemId: id, url: item.photoUrl, position: 0 } });
+      if ((count || (item.photoUrl ? 1 : 0)) >= MAX_PHOTOS) throw new BadRequestException(`Cada item tem até ${MAX_PHOTOS} fotos: remova uma antes`);
+      await tx.stock_ItemPhoto.create({ data: { companyId: actor.companyId, itemId: id, url: clean(file.location, 500), position: 999 } });
+      await this.syncPhotos(tx, id);
+    });
+    return this.photosOf(id);
+  }
+
+  async removePhoto(actor: StockActor, id: number, photoId: number) {
+    await this.byItem(actor.companyId, id);
+    await this.prisma.$transaction(async (tx) => {
+      // id 0 = a foto antiga que só existe em photoUrl
+      if (photoId === 0) return tx.stock_Item.update({ where: { id }, data: { photoUrl: null } });
+      const removed = await tx.stock_ItemPhoto.deleteMany({ where: { id: photoId, itemId: id, companyId: actor.companyId } });
+      if (!removed.count) throw new NotFoundException('Foto não encontrada');
+      await this.syncPhotos(tx, id);
+    });
+    return this.photosOf(id);
+  }
+
+  /** Nova ordem: a primeira vira a capa. */
+  async reorderPhotos(actor: StockActor, id: number, body: Body) {
+    await this.byItem(actor.companyId, id);
+    const ids = Array.isArray(body?.ids) ? body.ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0) : [];
+    if (!ids.length) throw new BadRequestException('Informe a ordem das fotos');
+    await this.prisma.$transaction((tx) => this.syncPhotos(tx, id, ids));
+    return this.photosOf(id);
   }
 
   /** Kardex do item: cada linha com o saldo do item depois dela (em todas as posições internas). */

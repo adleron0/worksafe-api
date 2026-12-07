@@ -123,8 +123,10 @@ model Stock_Item {
 
   notes String? @db.VarChar(1000)
 
-  units Stock_Unit[]
-  lots  Stock_Lot[]
+  units  Stock_Unit[]
+  lots   Stock_Lot[]
+  // galeria (até 6); a primeira é a capa e fica copiada em photoUrl
+  photos Stock_ItemPhoto[]
 
   // kit: este item é um conjunto de outros (componentes); a peça física é o componente
   components Stock_KitComponent[] @relation("Stock_KitComponents")
@@ -137,6 +139,18 @@ model Stock_Item {
   @@unique([companyId, code])
   @@index([companyId, categoryId])
   @@index([companyId, name])
+}
+
+model Stock_ItemPhoto {
+  id        Int        @id @default(autoincrement())
+  companyId Int
+  itemId    Int
+  item      Stock_Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  url       String     @db.VarChar(500)
+  position  Int        @default(0)
+  createdAt DateTime   @default(now())
+
+  @@index([itemId, position])
 }
 
 model Stock_Lot {

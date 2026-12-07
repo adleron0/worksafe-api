@@ -19,7 +19,7 @@ type Tx = Prisma.TransactionClient;
 type Body = Record<string, any>;
 export interface PurchaseActor { userId: number; companyId: number; canApprove: boolean; canSeeCosts: boolean }
 export type PurchaseStatus = 'solicitado' | 'aprovado' | 'comprado' | 'recebido' | 'recusado' | 'cancelado';
-export interface PurchaseItem { description: string; unit: string | null; quantity: number; unitPrice: number; total: number; itemId?: number | null; receivedQuantity?: number }
+export interface PurchaseItem { description: string; unit: string | null; quantity: number; unitPrice: number; total: number; itemId?: number | null; receivedQuantity?: number; photoUrl?: string | null; code?: string | null }
 export interface PurchaseAttachment { id: string; kind: string; name: string; url: string }
 
 export const PURCHASE_FLOW: FlowDefinition<PurchaseStatus> = {
@@ -44,7 +44,8 @@ export const PURCHASE_GROUPS: Array<{ id: string; name: string; budgetType: stri
   { id: 'terceiros', name: 'Terceiros (mão de obra contratada)', budgetType: 'mao_de_obra' },
   { id: 'outros', name: 'Outros', budgetType: 'avulso' },
 ];
-const ATTACHMENT_KINDS = ['cotacao', 'nota', 'outro'];
+// foto = foto do recebimento (material chegando, nota na mão)
+const ATTACHMENT_KINDS = ['cotacao', 'nota', 'foto', 'outro'];
 const METHODS = ['transferencia', 'pix', 'boleto', 'cartaoCredito', 'dinheiro', 'outro'];
 
 const clean = (value: unknown, max = 255) => String(value ?? '').trim().replace(/\s+/g, ' ').slice(0, max);
@@ -176,10 +177,11 @@ export class PurchaseOrderService {
       this.prisma.purchase_Order.groupBy({ by: ['status'], where: scope, _count: { _all: true }, _sum: { total: true } }),
     ]);
     const ids = <K extends 'supplierId' | 'requestedByUserId'>(key: K) => [...new Set(rows.map((row) => row[key]).filter((id): id is number => !!id))];
-    const [suppliers, targets, users] = await Promise.all([
+    const [suppliers, targets, users, photos] = await Promise.all([
       this.prisma.financial_Supplier.findMany({ where: { id: { in: ids('supplierId') } }, select: { id: true, name: true } }),
       this.targetsOf(rows),
       this.prisma.user.findMany({ where: { id: { in: ids('requestedByUserId') } }, select: { id: true, name: true } }),
+      this.itemPhotos(actor.companyId, rows.flatMap((row) => (row.items as unknown as PurchaseItem[]) ?? [])),
     ]);
     const supplierOf = new Map(suppliers.map((s) => [s.id, s])), userOf = new Map(users.map((u) => [u.id, u.name]));
     return {
@@ -192,6 +194,9 @@ export class PurchaseOrderService {
         courseClass: row.classId ? targets.class.get(row.classId) ?? null : null,
         neededBy: iso(row.neededBy), deliveryDate: iso(row.deliveryDate), requestedBy: row.requestedByUserId ? userOf.get(row.requestedByUserId) ?? null : null,
         late: this.lateOf(row), createdAt: row.createdAt,
+        itemCount: ((row.items as unknown as PurchaseItem[]) ?? []).length,
+        partial: row.status === 'comprado' && ((row.items as unknown as PurchaseItem[]) ?? []).some((item) => (item.receivedQuantity ?? 0) > 0),
+        thumbs: ((row.items as unknown as PurchaseItem[]) ?? []).map((item) => (item.itemId ? photos.get(item.itemId)?.photoUrl ?? null : null)).filter((url): url is string => !!url).slice(0, 3),
       })),
       summary: Object.fromEntries(groups.map((g) => [g.status, { count: g._count._all, total: Number(g._sum.total ?? 0) }])),
       canApprove: actor.canApprove,
@@ -236,6 +241,8 @@ export class PurchaseOrderService {
     const customers = customerIds.length ? await this.prisma.customer.findMany({ where: { id: { in: customerIds } }, select: { id: true, name: true } }) : [];
     const customerName = (id?: number | null) => customers.find((c) => c.id === id)?.name ?? '';
     const seesBudget = actor.canApprove || actor.canSeeCosts;
+    const lines = (row.items as unknown as PurchaseItem[]) ?? [];
+    const photos = await this.itemPhotos(row.companyId, lines);
     return {
       id: row.id, number: row.number, title: row.title, group: row.group, status: row.status as PurchaseStatus,
       statusLabel: PURCHASE_FLOW.labels[row.status as PurchaseStatus], nextStatuses: PURCHASE_FLOW.moves[row.status as PurchaseStatus],
@@ -243,7 +250,8 @@ export class PurchaseOrderService {
       supplier, serviceOrder: order ? { id: order.id, number: order.number, title: order.title, customer: customerName(order.customerId) } : null,
       rental: rental ? { id: rental.id, number: rental.number, customer: customerName(rental.customerId) } : null,
       courseClass: courseClass ? { id: courseClass.id, number: classLabel(courseClass), customer: customerName(courseClass.customerId) } : null,
-      items: row.items as unknown as PurchaseItem[], total: Number(row.total), justification: row.justification,
+      items: lines.map((item) => (item.itemId ? { ...item, photoUrl: photos.get(item.itemId)?.photoUrl ?? null, code: photos.get(item.itemId)?.code ?? null } : item)),
+      total: Number(row.total), justification: row.justification,
       neededBy: iso(row.neededBy), deliveryDate: iso(row.deliveryDate), purchasedAt: iso(row.purchasedAt), receivedAt: iso(row.receivedAt),
       paymentTerms: row.paymentTerms, invoiceNumber: row.invoiceNumber,
       attachments: (row.attachments as unknown as PurchaseAttachment[]) ?? [],
@@ -254,6 +262,13 @@ export class PurchaseOrderService {
       budget: seesBudget ? await this.budgetView(row) : null,
       events: events.map((event) => ({ id: event.id, type: event.type, from: event.fromStage, to: event.toStage, note: event.note, at: event.createdAt, user: event.userId ? userName.get(event.userId) ?? null : null })),
     };
+  }
+
+  /** Capa e código dos itens do estoque ligados às linhas (para mostrar a foto no pedido). */
+  private async itemPhotos(companyId: number, lines: PurchaseItem[]) {
+    const ids = [...new Set(lines.map((line) => Number(line.itemId)).filter((id) => id > 0))];
+    const rows = ids.length ? await this.prisma.stock_Item.findMany({ where: { companyId, id: { in: ids } }, select: { id: true, code: true, photoUrl: true } }) : [];
+    return new Map(rows.map((row) => [row.id, row]));
   }
 
   async get(actor: PurchaseActor, id: number) {
