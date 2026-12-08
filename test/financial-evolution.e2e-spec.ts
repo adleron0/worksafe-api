@@ -129,13 +129,23 @@ describe('Financeiro — filtros, lote, recorrência, relatórios e conciliaçã
       expect(archived.skipped[0].id).toBe(a.id);
     });
 
+    it('a receber: os cartões somam o líquido (nota − caução − retenções) e trazem o bruto', async () => {
+      const { db, company, customer } = await cenario();
+      const r1 = await receivable(company.id, { customerId: customer.id, value: 1000, dueDate: plus(-3) });
+      await db.financialRecords.update({ where: { id: r1.id }, data: { netValue: 840 } });
+      await receivable(company.id, { customerId: customer.id, value: 500, dueDate: plus(-2) });
+      const list = (await api().get('/financial/receivables').set(auth(company.id)).expect(200)).body;
+      expect(list.summary.overdue).toEqual({ count: 2, total: 1340, gross: 1500 });
+      expect(list.summary.open).toEqual({ count: 2, total: 1340, gross: 1500 });
+    });
+
     it('a receber: baixa em lote, juros e trava de inativar recebido', async () => {
       const { db, company, customer, bank } = await cenario();
       const r1 = await receivable(company.id, { customerId: customer.id, value: 500 });
       const r2 = await receivable(company.id, { customerId: customer.id, value: 700, dueDate: plus(-5) });
       const list = (await api().get('/financial/receivables').set(auth(company.id)).expect(200)).body;
       expect(list.total).toBe(2);
-      expect(list.summary.overdue).toEqual({ count: 1, total: 700 });
+      expect(list.summary.overdue).toEqual({ count: 1, total: 700, gross: 700 });
       expect((await api().get('/financial/receivables').query({ q: 'alfa' }).set(auth(company.id))).body.total).toBe(2);
       await api().patch(`/financial-records/settle/${r2.id}`).set(auth(company.id)).send({ fineValue: 14, interestValue: 7 }).expect(200);
       expect(Number((await db.financialRecords.findUnique({ where: { id: r2.id } }))!.receivedValue)).toBe(721);
@@ -159,7 +169,7 @@ describe('Financeiro — filtros, lote, recorrência, relatórios e conciliaçã
 
       // sem filtro de data: o cartão mostra todas as recebidas da lista (inclusive as de meses passados)
       const plain = (await api().get('/financial/receivables').set(auth(company.id)).expect(200)).body;
-      expect(plain.summary.received).toEqual({ count: 1, total: 250 });
+      expect(plain.summary.received).toEqual({ count: 1, total: 250, gross: 250 });
       expect(plain.summary.paidPeriod).toBe('tudo');
       expect(plain.summary.all.count).toBe(1);
       const plainPay = (await api().get('/financial/payables').set(auth(company.id)).expect(200)).body;
@@ -167,7 +177,7 @@ describe('Financeiro — filtros, lote, recorrência, relatórios e conciliaçã
       expect(plainPay.summary.excluded.count).toBe(0);
       // vencimento no mês passado: o cartão mostra o que foi recebido nesse recorte
       const byDue = (await api().get('/financial/receivables').query({ dueFrom: from, dueTo: to }).set(auth(company.id)).expect(200)).body;
-      expect(byDue.summary.received).toEqual({ count: 1, total: 250 });
+      expect(byDue.summary.received).toEqual({ count: 1, total: 250, gross: 250 });
       expect(byDue.summary.paidPeriod).toBe('filtro');
       const byAccrual = (await api().get('/financial/receivables').query({ accrualFrom: prev.slice(0, 7), accrualTo: prev.slice(0, 7) }).set(auth(company.id)).expect(200)).body;
       expect(byAccrual.summary.received.total).toBe(250);
