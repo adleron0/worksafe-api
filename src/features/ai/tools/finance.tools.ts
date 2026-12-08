@@ -71,14 +71,15 @@ const ledgerQuery = (input: Record<string, any>) => ({
 
 const PAYABLE_FIELDS = {
   descricao: str('Descrição'), valor: num('Valor em reais'), vencimento: date('Vencimento'), competencia: str('Competência (AAAA-MM)'),
-  fornecedorId: int('Fornecedor'), contaId: int('Conta do plano de contas (despesa)'), centroId: int('Centro de custo'),
+  fornecedorId: int('Fornecedor'), funcionarioId: int('Funcionário favorecido (salário, adiantamento, reembolso, diária), no lugar do fornecedor (listar_funcionarios)'),
+  contaId: int('Conta do plano de contas (despesa)'), centroId: int('Centro de custo'),
   formaPagamento: str('Forma de pagamento', { enum: PAYABLE_METHODS }), documento: str('Número do documento (NF, boleto)'),
   observacoes: str('Observações'), osId: int('Ordem de serviço ligada'),
   empresaId: int('CNPJ do grupo que paga (empresas_do_grupo); vazio = o da OS ou o padrão'),
   guiaImposto: str('Se a conta é uma guia de imposto: das, iss, inss, irpj, csll, pis ou cofins (a competência = período de apuração da guia)', { enum: ['das', 'iss', 'inss', 'irpj', 'csll', 'pis', 'cofins'] }),
 };
 const PAYABLE_MAP = {
-  descricao: 'description', valor: 'value', vencimento: 'dueDate', competencia: 'accrualDate', fornecedorId: 'supplierId', contaId: 'chartAccountId',
+  descricao: 'description', valor: 'value', vencimento: 'dueDate', competencia: 'accrualDate', fornecedorId: 'supplierId', funcionarioId: 'employeeId', contaId: 'chartAccountId',
   centroId: 'costCenterId', formaPagamento: 'paymentMethod', documento: 'documentNumber', observacoes: 'observations', osId: 'serviceOrderId',
   empresaId: 'entityId', guiaImposto: 'taxKind',
 };
@@ -146,9 +147,9 @@ export const FINANCE_TOOLS: ToolDefinition[] = [
     name: 'fin_contas_a_pagar',
     title: 'Consultando contas a pagar',
     description: 'Lista contas a pagar com filtros e os totais. Visões: abertas (padrão), atrasadas, hoje, semana, depois, pagas, todas, excluidas.',
-    inputSchema: obj({ visao: str('Visão', { enum: ['abertas', 'atrasadas', 'hoje', 'semana', 'depois', 'pagas', 'todas', 'excluidas'] }), fornecedorId: int('Fornecedor'), osId: int('Ordem de serviço'), ...LEDGER_FILTERS }),
+    inputSchema: obj({ visao: str('Visão', { enum: ['abertas', 'atrasadas', 'hoje', 'semana', 'depois', 'pagas', 'todas', 'excluidas'] }), fornecedorId: int('Fornecedor'), funcionarioId: int('Funcionário favorecido'), osId: int('Ordem de serviço'), ...LEDGER_FILTERS }),
     permissions: LIST, risk: 'read',
-    run: async (ctx, input, deps) => slim(await api(deps).call(ctx, 'GET', 'financial/payables', { query: { ...ledgerQuery(input), supplierId: input.fornecedorId, serviceOrderId: input.osId } })),
+    run: async (ctx, input, deps) => slim(await api(deps).call(ctx, 'GET', 'financial/payables', { query: { ...ledgerQuery(input), supplierId: input.fornecedorId, employeeId: input.funcionarioId, serviceOrderId: input.osId } })),
   },
   {
     name: 'fin_contas_a_receber',

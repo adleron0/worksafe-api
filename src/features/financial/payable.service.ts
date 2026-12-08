@@ -24,7 +24,7 @@ export function addMonths(date: Date, months: number): Date {
   return new Date(Date.UTC(year, month, Math.min(day, last), 12));
 }
 
-const GROUP_FIELDS = ['description', 'value', 'supplierId', 'chartAccountId', 'costCenterId', 'paymentMethod', 'serviceOrderId', 'observations', 'documentNumber'];
+const GROUP_FIELDS = ['description', 'value', 'supplierId', 'employeeId', 'chartAccountId', 'costCenterId', 'paymentMethod', 'serviceOrderId', 'observations', 'documentNumber'];
 
 export function idList(value: unknown): number[] {
   const list = (Array.isArray(value) ? value : String(value ?? '').split(',')).map(Number).filter((n) => Number.isInteger(n) && n > 0);

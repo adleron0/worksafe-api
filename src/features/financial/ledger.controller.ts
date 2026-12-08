@@ -43,6 +43,10 @@ export class LedgerController {
   ) {}
 
   // ------------------------------------------------------------ a pagar
+  /** Funcionários para escolher como favorecido de uma conta a pagar: só nome, sem dados pessoais. */
+  @Permissions('list_financeiro') @Get('employee-options')
+  employeeOptions(@Req() req: Request) { return this.ledger.employeeOptions(actorOf(req).companyId); }
+
   @Permissions('list_financeiro') @Get('payables')
   listPayables(@Req() req: Request, @Query() query: Q) { return this.ledger.payables(actorOf(req).companyId, query); }
 
@@ -125,6 +129,21 @@ export class LedgerController {
     return this.treasury.preview(actorOf(req).companyId, body?.bankAccountId, content);
   }
 
+  @Permissions('list_financeiro') @Get('statement-rules')
+  listRules(@Req() req: Request, @Query() query: Q) { return this.treasury.rules(actorOf(req).companyId, query); }
+
+  @Permissions('update_financeiro') @Put('statement-rules')
+  saveRule(@Req() req: Request, @Body() body: Q) { return this.treasury.saveRule(actorOf(req), body ?? {}); }
+
+  @Permissions('update_financeiro') @Patch('statement-rules/:id/inactive')
+  archiveRule(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.treasury.archiveRule(actorOf(req), id); }
+
+  @Permissions('list_financeiro') @Get('reconciliation/closing')
+  closing(@Req() req: Request, @Query() query: Q) {
+    const statement = query.closingBalance === undefined || query.closingBalance === '' ? null : Number(query.closingBalance as string);
+    return this.treasury.closing(actorOf(req).companyId, query.bankAccountId, query.from, query.to, Number.isFinite(statement) ? statement : null);
+  }
+
   @Permissions('update_financeiro') @Post('reconciliation/apply')
   apply(@Req() req: Request, @Body() body: Q) { return this.treasury.apply(actorOf(req), body ?? {}); }
 
@@ -141,6 +160,9 @@ export class LedgerController {
 
   @Permissions('list_financeiro') @Get('statement-drafts/:id')
   getDraft(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.drafts.view(actorOf(req).companyId, id); }
+
+  @Permissions('list_financeiro') @Get('statement-drafts/:id/closing')
+  draftClosing(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.drafts.closing(actorOf(req).companyId, id); }
 
   @Permissions('update_financeiro') @Put('statement-drafts/:id/suggestions')
   suggestDraft(@Req() req: Request, @Param('id', ParseIntPipe) id: number, @Body() body: Q) { return this.drafts.suggest(actorOf(req), id, body ?? {}); }

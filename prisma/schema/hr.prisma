@@ -40,6 +40,7 @@ model Hr_Employee {
   events    Hr_EmployeeEvent[]
   documents  Hr_EmployeeDocument[]
   activities Hr_ActivityEmployee[]
+  payables   Financial_Payable[]
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @default(now()) @updatedAt
