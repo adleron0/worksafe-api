@@ -14,6 +14,8 @@ import { FiscalActor, FiscalSettingsService } from './settings.service';
 const STATUS = ['nova', 'lancada', 'ignorada', 'cancelada'];
 const dateOnly = (value: unknown) => (/^\d{4}-\d{2}-\d{2}$/.test(String(value ?? '').slice(0, 10)) ? String(value).slice(0, 10) : null);
 const noonUtc = (date: string) => new Date(`${date}T15:00:00.000Z`);
+/** De onde vem a distribuição de documentos (ADN): sempre produção. */
+const ADN_ENVIRONMENT = 'producao' as const;
 
 /**
  * Notas recebidas: as NFS-e que fornecedores emitiram contra a empresa, baixadas
@@ -77,11 +79,14 @@ export class FiscalReceivedService {
       const row = await this.settings.settingsRow(companyId, entityId);
       const emitter = await this.settings.emitter(companyId, entityId);
       const cert = await this.settings.certificate(companyId, entityId);
-      const client = new AdnClient(row.environment, cert);
+      // a distribuição é só leitura: sempre o ambiente nacional de PRODUÇÃO, mesmo com a emissão em Testes
+      // (em produção restrita não existem as notas reais, nem as recebidas nem as emitidas pelo Omie)
+      const client = new AdnClient(ADN_ENVIRONMENT, cert);
       // dois cursores: o das recebidas e o das notas que o próprio CNPJ emitiu fora do sistema (Omie etc.).
       // O segundo nasceu depois: recomeça do 0 (e de novo se o ambiente mudar), e a leitura parte do menor dos dois.
-      const receivedFrom = row.receivedLastNsu;
-      const issuedFrom = row.issuedNsuEnvironment === row.environment ? row.issuedLastNsu : 0;
+      // cursor lido em outro ambiente não vale aqui: recomeça do 0 (as recebidas não duplicam, a chave é única)
+      const receivedFrom = row.issuedNsuEnvironment && row.issuedNsuEnvironment !== ADN_ENVIRONMENT ? 0 : row.receivedLastNsu;
+      const issuedFrom = row.issuedNsuEnvironment === ADN_ENVIRONMENT ? row.issuedLastNsu : 0;
       let nsu = Math.min(receivedFrom, issuedFrom);
       let created = 0;
       let issued = 0;
@@ -104,7 +109,7 @@ export class FiscalReceivedService {
           if (!parsed.accessKey) continue;
           // emitida pelo próprio CNPJ: as do sistema já estão na área fiscal; as de fora entram só no faturamento do mês
           if (digits(parsed.issuerDocument) === emitter.cnpj) {
-            if (doc.nsu > issuedFrom && row.environment === 'producao') issued += await this.storeIssuedElsewhere(companyId, entityId, doc.nsu, doc.xml, parsed);
+            if (doc.nsu > issuedFrom) issued += await this.storeIssuedElsewhere(companyId, entityId, doc.nsu, doc.xml, parsed);
             continue;
           }
           // só o que este CNPJ TOMOU
@@ -131,7 +136,7 @@ export class FiscalReceivedService {
       }
       await this.prisma.fiscal_Settings.update({
         where: { id: row.id },
-        data: { receivedLastNsu: Math.max(nsu, receivedFrom), issuedLastNsu: Math.max(nsu, issuedFrom), issuedNsuEnvironment: row.environment, receivedSyncedAt: new Date() },
+        data: { receivedLastNsu: Math.max(nsu, receivedFrom), issuedLastNsu: Math.max(nsu, issuedFrom), issuedNsuEnvironment: ADN_ENVIRONMENT, receivedSyncedAt: new Date() },
       });
       return { created, issued, cancelled, seen, lastNsu: nsu };
     } catch (error) {

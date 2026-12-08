@@ -246,6 +246,27 @@ describe('Helena: faturamento dos 12 meses por trás dos panos (e2e)', () => {
     expect(after.months.find((m: any) => m.month === '2026-11')).toMatchObject({ value: null, source: 'falta' });
   });
 
+  it('com a emissão em Testes, a distribuição continua vindo da produção (as notas reais do Omie entram)', async () => {
+    const { company, h } = await cenario({ cert: true });
+    await testDb().fiscal_Settings.updateMany({ where: { companyId: company.id }, data: { environment: 'restrita', receivedLastNsu: 4, issuedNsuEnvironment: 'restrita', issuedLastNsu: 4 } });
+    const KEY = '35' + '9'.repeat(48);
+    nock(ADN).get('/DFe/0').query({ lote: 'true' }).reply(200, { LoteDFe: [
+      { NSU: 1, ChaveAcesso: KEY, TipoDocumento: 'NFSE', ArquivoXml: packXml(nfse(KEY, '777', CNPJ, '11222333000181', '2026-09-10', 1500)) },
+    ] });
+    nock(ADN).get('/DFe/1').query({ lote: 'true' }).reply(400, 'Requisicao invalida: NSU fora do intervalo');
+    const res = (await api().post('/fiscal/received/sync').set(h).expect(400)).body;
+    expect(JSON.stringify(res)).toContain('NSU fora do intervalo'); // o motivo do 400 aparece
+    nock(ADN).get('/DFe/0').query({ lote: 'true' }).reply(200, { LoteDFe: [
+      { NSU: 1, ChaveAcesso: KEY, TipoDocumento: 'NFSE', ArquivoXml: packXml(nfse(KEY, '777', CNPJ, '11222333000181', '2026-09-10', 1500)) },
+    ] });
+    nock(ADN).get('/DFe/1').query({ lote: 'true' }).reply(404, {});
+    // a nota do lote antes do erro já ficou guardada: reler não duplica
+    expect((await api().post('/fiscal/received/sync').set(h).expect(200)).body).toMatchObject({ issued: 0, seen: 1 });
+    const stored = await testDb().fiscal_IssuedElsewhere.findMany({ where: { companyId: company.id } });
+    expect(stored.map((r) => r.number)).toEqual(['777']);
+    expect(await testDb().fiscal_Settings.findFirstOrThrow({ where: { companyId: company.id } })).toMatchObject({ issuedNsuEnvironment: 'producao', issuedLastNsu: 1, receivedLastNsu: 1 });
+  });
+
   it('2027: escolha de IBS/CBS por semestre muda o DAS esperado e a Helena pergunta só o que falta', async () => {
     const { entity, h, call } = await cenario();
     // 12 meses de 100 mil antes de mar/2027 + o próprio mês

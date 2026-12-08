@@ -198,7 +198,12 @@ export class AdnClient {
     const parsed = parseSefinResponse(response.status, response.data);
     const body = (parsed.raw ?? {}) as Record<string, unknown>;
     if (response.status === 404 || parsed.errors.some((e) => ['E2220', 'E2230'].includes(e.code))) return { docs: [], done: true, errors: [] };
-    if (!parsed.ok) return { docs: [], done: true, errors: parsed.errors };
+    if (!parsed.ok) {
+      // resposta fora do padrão: leva um trecho do corpo para dar para entender o motivo
+      const text = typeof response.data === 'string' ? response.data.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+      const errors = parsed.errors.map((e) => (/^\d+$/.test(e.code) && text && !/<html/i.test(text) ? { ...e, description: `${e.description} ${text}` } : e));
+      return { docs: [], done: true, errors };
+    }
     const lote = (Object.entries(body).find(([k]) => k.toLowerCase() === 'lotedfe')?.[1] ?? []) as Array<Record<string, unknown>>;
     const get = (row: Record<string, unknown>, name: string) => Object.entries(row).find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1];
     const docs = lote.map((row) => ({

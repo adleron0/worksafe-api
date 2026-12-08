@@ -20,7 +20,7 @@ process.env.FISCAL_SECRET = 'chave-fiscal-de-teste-com-32-chars!!';
 
 describe('Área fiscal — notas recebidas e pacote do contador (e2e)', () => {
   const PERMS = ['view_nfse', 'emitir_nfse', 'config_fiscal', 'list_financeiro', 'create_financeiro'];
-  const ADN = ADN_URLS.restrita;
+  const ADN = ADN_URLS.producao; // a distribuição é sempre lida da produção, mesmo com a emissão em Testes
   const CNPJ = '12345678000195';
   const FORN = '11222333000181';
   const K1 = '26116062112223330001810000000000000526110000000005';
