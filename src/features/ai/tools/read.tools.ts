@@ -41,13 +41,13 @@ export const READ_TOOLS: ToolDefinition[] = [
   {
     name: 'buscar_clientes',
     title: 'Buscando clientes',
-    description: 'Procura clientes pelo nome, razão social ou cidade. Devolve id, nome e cidade. Use antes de criar proposta ou acompanhamento para achar o customerId.',
-    inputSchema: obj({ busca: str('Parte do nome, razão social ou cidade') }, ['busca']),
+    description: 'Procura clientes pelo nome, razão social ou CNPJ/CPF (só os dígitos, basta parte). Devolve id, nome, razão social, CNPJ e cidade. Use antes de criar proposta ou acompanhamento para achar o customerId, e para saber de quem é uma entrada do extrato.',
+    inputSchema: obj({ busca: str('Parte do nome, razão social ou do CNPJ/CPF') }, ['busca']),
     permissions: ['list_comercial'],
     risk: 'read',
     run: async (ctx, input, deps) => {
       const rows = (await asRefusal(() => deps.proposals.customers(proposalActor(ctx), text(input.busca, 80)))) as any[];
-      return { clientes: (rows ?? []).slice(0, 15).map((row) => ({ id: row.id, nome: row.name, razaoSocial: row.corporateName ?? null, cidade: row.city ?? row.cityName ?? null })) };
+      return { clientes: (rows ?? []).slice(0, 15).map((row) => ({ id: row.id, nome: row.name, razaoSocial: row.corporateName ?? null, cnpj: row.cnpj ?? null, cidade: row.place ?? row.city ?? row.cityName ?? null })) };
     },
   },
   {

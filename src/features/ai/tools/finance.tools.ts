@@ -185,13 +185,16 @@ export const FINANCE_TOOLS: ToolDefinition[] = [
   {
     name: 'fin_cadastros',
     title: 'Consultando cadastros do financeiro',
-    description: 'Lista centros de custo, fornecedores ou contas bancárias (com id), com busca por nome.',
-    inputSchema: obj({ tipo: str('Qual cadastro', { enum: ['centros_de_custo', 'fornecedores', 'contas_bancarias'] }), busca: str('Parte do nome'), incluirInativos: { type: 'boolean', description: 'Incluir inativos' } }, ['tipo']),
+    description: 'Lista centros de custo, fornecedores ou contas bancárias (com id), com busca por nome. Fornecedor também pelo CNPJ/CPF (documento), como aparece no histórico do extrato; o fornecedor traz documento e chave PIX.',
+    inputSchema: obj({ tipo: str('Qual cadastro', { enum: ['centros_de_custo', 'fornecedores', 'contas_bancarias'] }), busca: str('Parte do nome'), documento: str('CNPJ ou CPF do fornecedor (com ou sem pontuação; basta parte, mínimo 5 dígitos)'), incluirInativos: { type: 'boolean', description: 'Incluir inativos' } }, ['tipo']),
     permissions: LIST, risk: 'read',
     run: async (ctx, input, deps) => {
       const path = { centros_de_custo: 'financial-cost-centers', fornecedores: 'financial-suppliers', contas_bancarias: 'financial-bank-accounts' }[input.tipo as 'fornecedores'];
       if (!path) throw new ToolRefusal('Escolha o tipo de cadastro');
-      return slim(await api(deps).call(ctx, 'GET', path, { query: { 'like-name': text(input.busca, 80) || undefined, 'null-inactiveAt': input.incluirInativos ? undefined : 'true', limit: 200, 'order-name': 'asc' } }));
+      const digits = String(input.documento ?? '').replace(/\D/g, '').slice(0, 14);
+      if (input.documento && digits.length < 5) throw new ToolRefusal('Informe pelo menos 5 dígitos do CNPJ ou CPF');
+      const byDocument = input.tipo === 'fornecedores' && digits.length >= 5 ? { 'like-document': digits } : {};
+      return slim(await api(deps).call(ctx, 'GET', path, { query: { 'like-name': text(input.busca, 80) || undefined, ...byDocument, 'null-inactiveAt': input.incluirInativos ? undefined : 'true', limit: 200, 'order-name': 'asc' } }));
     },
   },
   {

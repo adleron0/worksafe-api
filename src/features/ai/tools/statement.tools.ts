@@ -25,11 +25,19 @@ const draftLink = (id: number) => `/financeiro/conciliacao?rascunho=${id}`;
 function summarize(draft: any, maxLines = 50, fromLine = 1) {
   const items: any[] = draft.items ?? [];
   const open = items.map((item, index) => ({ item, linha: index + 1 })).filter(({ item, linha }) => linha >= fromLine && (item.status === 'sugerido' || item.status === 'sem_par'));
+  const repeated = items.map((item, index) => ({ item, linha: index + 1 })).filter(({ item }) => item.status === 'repetido');
   return {
     rascunhoId: draft.id, situacao: draft.status, conta: draft.bankAccount?.name, periodo: draft.period,
     conferencia: { saldoInicial: draft.check?.opening, entradas: draft.check?.credits, saidas: draft.check?.debits, saldoFinal: draft.check?.closing, diferenca: draft.check?.difference, confere: draft.check?.ok },
     saldoDoSistemaNaData: draft.balance?.system,
-    totais: { linhas: items.length, jaConciliadas: draft.totals?.reconciled, comPar: draft.totals?.suggested, semPar: draft.totals?.unmatched, antesDoSaldoInicial: draft.totals?.beforeStart },
+    totais: { linhas: items.length, jaConciliadas: draft.totals?.reconciled, comPar: draft.totals?.suggested, semPar: draft.totals?.unmatched, possiveisRepeticoes: repeated.length, antesDoSaldoInicial: draft.totals?.beforeStart },
+    // o mesmo movimento já entrou por outro extrato (OFX × PDF, releitura): vai como "ignorar" até a pessoa dizer que é outro
+    possiveisRepeticoes: repeated.slice(0, 30).map(({ item, linha }) => ({
+      linha, data: item.date, valor: item.amount, historico: item.memo,
+      jaLancadaComo: item.duplicate ? `${item.duplicate.how}: #${item.duplicate.id} "${item.duplicate.label}"${item.duplicate.who ? ` (${item.duplicate.who})` : ''} ${brl(item.duplicate.value)} em ${item.duplicate.date}` : null,
+      proposta: item.proposed?.action ?? 'ignorar',
+    })),
+    extratosSobrepostos: (draft.overlaps ?? []).map((o: any) => ({ rascunhoId: o.id, periodo: `${o.period.from} a ${o.period.to}`, situacao: o.status, origem: o.source, arquivo: o.fileName })),
     linhasParaDecidir: open.slice(0, maxLines).map(({ item, linha }) => ({
       linha, data: item.date, valor: item.amount, historico: item.memo,
       par: item.candidates?.[0] ? `${item.candidates[0].type === 'payable' ? 'conta a pagar' : 'conta a receber'} #${item.candidates[0].id} "${item.candidates[0].label}" ${brl(item.candidates[0].value)}` : null,
@@ -122,8 +130,12 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
         },
       });
       const out = summarize(draft);
+      const warn = [
+        out.extratosSobrepostos.length ? `Já existe extrato lançado desta conta no mesmo período (${out.extratosSobrepostos.map((o) => o.periodo).join(', ')}): avise a pessoa antes de seguir.` : '',
+        out.possiveisRepeticoes.length ? `${out.possiveisRepeticoes.length} linha(s) já entraram por outro extrato e vão como "ignorar"; mostre a lista à pessoa e só mude para criar se ela disser que é outro movimento.` : '',
+      ].filter(Boolean).join(' ');
       return draft.check?.ok
-        ? { ...out, proximoPasso: 'A soma confere. Sugira a classificação das linhas sem par (fin_sugerir_classificacao_extrato), mostre o resumo à pessoa e prepare o lançamento (fin_lancar_extrato).' }
+        ? { ...out, proximoPasso: `${warn ? `${warn} ` : ''}A soma confere. Para cada linha sem par: identifique quem pagou ou recebeu (CNPJ, CPF, chave PIX ou nome no histórico) entre fornecedores, clientes e funcionários, sugira a classificação (fin_sugerir_classificacao_extrato), mostre o resumo à pessoa e prepare o lançamento (fin_lancar_extrato).` }
         : { ...out, proximoPasso: `A soma NÃO confere (diferença de ${brl(draft.check?.difference)}). Releia o extrato procurando linha faltando, valor trocado ou sinal errado e mande de novo com substituiRascunhoId=${draft.id}. Se persistir, mostre a diferença à pessoa.` };
     },
   },
@@ -203,6 +215,10 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
       ];
       if (draft.totals?.reconciled) details.push({ label: 'Já conciliadas', value: `${draft.totals.reconciled} (não mexe)` });
       if (noCategory) details.push({ label: 'Atenção', value: `${noCategory} lançamento(s) novo(s) sem categoria` });
+      const repeated = (draft.items as any[]).filter((item) => item.status === 'repetido');
+      const forced = repeated.filter((item) => item.proposed && item.proposed.action !== 'ignorar').length;
+      if (repeated.length) details.push({ label: 'Possível repetição', value: `${repeated.length} linha(s) já lançada(s) por outro extrato${forced ? `; ${forced} vai(ão) ser lançada(s) mesmo assim` : ', ignorada(s)'}` });
+      if (draft.overlaps?.length) details.push({ label: 'Período já lançado', value: `outro extrato desta conta cobre ${draft.overlaps.map((o: any) => `${String(o.period.from).split('-').reverse().join('/')} a ${String(o.period.to).split('-').reverse().join('/')}`).join(', ')}` });
       return { summary: `Lançar ${count} linha(s) do extrato de ${draft.bankAccount?.name}?`, details, payload: { id, fingerprint: fingerprint(draft) } };
     },
     execute: async (ctx, payload, deps) => {

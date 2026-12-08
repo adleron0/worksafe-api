@@ -46,6 +46,8 @@ export function parseOfx(content: string): { lines: StatementLine[]; bankId: str
   return { lines, bankId: tag(text, 'BANKID') || null, accountId: tag(text, 'ACCTID') || null, ledger };
 }
 
+/** Folga de data para achar o mesmo movimento lançado por outro extrato (fim de semana, data do PDF × do OFX). */
+const DUPLICATE_DAYS = 3;
 const daysBetween = (a: string, b: string) => Math.abs((new Date(`${a}T12:00:00Z`).getTime() - new Date(`${b}T12:00:00Z`).getTime()) / 86400000);
 
 /**
@@ -112,6 +114,48 @@ export class TreasuryService {
 
   private ref(bankAccountId: number, fitId: string) { return `${bankAccountId}:${fitId}`.slice(0, 80); }
 
+  /**
+   * Lançamentos desta conta que já foram conciliados por linhas que NÃO estão
+   * neste extrato. Servem para pegar o mesmo movimento entrando duas vezes com
+   * identificadores diferentes: o mês importado em OFX e depois lido do PDF, ou
+   * o PDF relido com o histórico escrito de outro jeito.
+   */
+  private async conciliatedElsewhere(companyId: number, bankAccountId: number, refs: string[], from: Date, to: Date) {
+    const elsewhere = { not: null, notIn: refs };
+    const [payables, records, transfers, banks] = await Promise.all([
+      this.prisma.financial_Payable.findMany({
+        where: { companyId, status: 'paga', inactiveAt: null, bankAccountId, statementRef: elsewhere, paidAt: { gte: from, lt: to } },
+        select: { id: true, description: true, paidValue: true, paidAt: true, supplier: { select: { name: true } } },
+      }),
+      this.prisma.financialRecords.findMany({
+        where: { companyId, status: 'received', inactiveAt: null, bankAccountId, statementRef: elsewhere, paidAt: { gte: from, lt: to } },
+        select: { id: true, description: true, receivedValue: true, netValue: true, value: true, paidAt: true, customer: { select: { name: true } }, trainee: { select: { name: true } } },
+      }),
+      this.prisma.financial_Transfer.findMany({
+        where: { companyId, inactiveAt: null, statementRef: elsewhere, date: { gte: from, lt: to }, OR: [{ fromBankAccountId: bankAccountId }, { toBankAccountId: bankAccountId }] },
+        select: { id: true, description: true, value: true, date: true, statementRef: true, fromBankAccountId: true, toBankAccountId: true },
+      }),
+      this.prisma.financial_BankAccount.findMany({ where: { companyId }, select: { id: true, name: true } }),
+    ]);
+    const bankName = new Map(banks.map((b) => [b.id, b.name]));
+    type Other = { key: string; type: 'payable' | 'receivable' | 'transfer'; id: number; label: string; who: string; value: number; date: string; sign: number; how: string };
+    const out: Other[] = [];
+    for (const p of payables) out.push({ key: `p${p.id}`, type: 'payable', id: p.id, label: p.description, who: p.supplier?.name ?? '', value: Number(p.paidValue ?? 0), date: p.paidAt!.toISOString().slice(0, 10), sign: -1, how: 'conta a pagar já conciliada por outro extrato' });
+    for (const r of records) out.push({ key: `r${r.id}`, type: 'receivable', id: r.id, label: r.description ?? 'Conta a receber', who: r.customer?.name ?? r.trainee?.name ?? '', value: Number(r.receivedValue ?? r.netValue ?? r.value ?? 0), date: r.paidAt!.toISOString().slice(0, 10), sign: 1, how: 'conta a receber já conciliada por outro extrato' });
+    for (const t of transfers) {
+      const outgoing = t.fromBankAccountId === bankAccountId;
+      const other = outgoing ? t.toBankAccountId : t.fromBankAccountId;
+      // conciliada pelo extrato da outra conta: o movimento já existe, aqui não se lança de novo
+      const otherSide = !String(t.statementRef).startsWith(`${bankAccountId}:`);
+      out.push({
+        key: `t${t.id}`, type: 'transfer', id: t.id, label: t.description || `Transferência ${outgoing ? 'para' : 'de'} ${bankName.get(other) ?? 'outra conta'}`, who: bankName.get(other) ?? '',
+        value: Number(t.value), date: t.date.toISOString().slice(0, 10), sign: outgoing ? -1 : 1,
+        how: otherSide ? `transferência já lançada pelo extrato de ${bankName.get(other) ?? 'outra conta'}` : 'transferência já conciliada por outro extrato',
+      });
+    }
+    return out;
+  }
+
   async preview(companyId: number, bankAccountIdRaw: unknown, content: string) {
     const bankAccountId = Number(bankAccountIdRaw);
     if (!bankAccountId) fail('Escolha a conta bancária do extrato');
@@ -154,12 +198,20 @@ export class TreasuryService {
       }),
     ]);
     const near = (a: number, b: number) => Math.abs(a - b) < 0.01;
+    // já conciliado por OUTRA linha (outro extrato, OFX × PDF, releitura com histórico diferente):
+    // mesmo dinheiro, mesma conta, data próxima. Cada lançamento só "explica" uma linha.
+    const others = await this.conciliatedElsewhere(companyId, bankAccountId, refs, from, to);
+    const usedOthers = new Set<string>();
     const items = lines.map((line) => {
       const ref = this.ref(bankAccountId, line.fitId);
       const done = usedPayables.find((p) => p.statementRef === ref) ?? usedReceivables.find((r) => r.statementRef === ref) ?? usedTransfers.find((t) => t.statementRef === ref);
       if (done) return { ...line, status: 'conciliado' as const, candidates: [] };
       // antes da data inicial: já está dentro do saldo inicial, não se lança
       if (start && line.date < start) return { ...line, status: 'antes_inicio' as const, candidates: [] };
+      const duplicate = others
+        .filter((o) => !usedOthers.has(o.key) && o.sign === Math.sign(line.amount) && near(o.value, Math.abs(line.amount)) && daysBetween(o.date, line.date) <= DUPLICATE_DAYS)
+        .sort((a, b) => daysBetween(a.date, line.date) - daysBetween(b.date, line.date))[0];
+      if (duplicate) usedOthers.add(duplicate.key);
       const value = Math.abs(line.amount);
       type Candidate = { type: 'payable' | 'receivable'; mode: 'baixar' | 'vincular'; id: number; label: string; who: string; value: number; date: string; distance: number };
       const candidates: Candidate[] = [];
@@ -185,7 +237,12 @@ export class TreasuryService {
         }
       }
       candidates.sort((a, b) => a.distance - b.distance);
-      return { ...line, status: candidates.length ? ('sugerido' as const) : ('sem_par' as const), candidates: candidates.slice(0, 5).map(({ distance: _d, ...c }) => c) };
+      const shown = candidates.slice(0, 5).map(({ distance: _d, ...c }) => c);
+      if (duplicate) {
+        const { key: _k, sign: _s, ...info } = duplicate;
+        return { ...line, status: 'repetido' as const, candidates: shown, duplicate: info };
+      }
+      return { ...line, status: candidates.length ? ('sugerido' as const) : ('sem_par' as const), candidates: shown };
     });
     // conferência: saldo do extrato x saldo do sistema na mesma data
     const checkDate = ledger?.date ?? dates[dates.length - 1];
@@ -196,6 +253,7 @@ export class TreasuryService {
       totals: {
         lines: items.length, reconciled: items.filter((i) => i.status === 'conciliado').length, suggested: items.filter((i) => i.status === 'sugerido').length,
         unmatched: items.filter((i) => i.status === 'sem_par').length, beforeStart: items.filter((i) => i.status === 'antes_inicio').length,
+        duplicates: items.filter((i) => i.status === 'repetido').length,
       },
       balance: { date: checkDate, statement: ledger?.amount ?? null, system: rows[0]?.balance ?? 0, opening: rows[0]?.opening ?? 0 },
       items,

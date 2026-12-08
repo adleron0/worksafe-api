@@ -115,6 +115,11 @@ export class StatementDraftService {
       const suggestion = byFit.get(item.fitId)?.suggestion;
       return { ...item, suggestion: suggestion ?? null, proposed: this.propose(item, suggestion) };
     });
+    // outro extrato desta conta já lançado no mesmo período: sinal de mês importado duas vezes
+    const overlaps = await this.prisma.financial_StatementDraft.findMany({
+      where: { companyId, bankAccountId: row.bankAccountId, id: { not: row.id }, status: { in: ['lancado', 'parcial'] }, periodFrom: { lte: row.periodTo }, periodTo: { gte: row.periodFrom } },
+      select: { id: true, status: true, source: true, fileName: true, periodFrom: true, periodTo: true }, orderBy: { id: 'desc' }, take: 5,
+    });
     const credits = lines.filter((line) => line.amount > 0).reduce((total, line) => total + line.amount, 0);
     const debits = lines.filter((line) => line.amount < 0).reduce((total, line) => total + line.amount, 0);
     return {
@@ -125,6 +130,7 @@ export class StatementDraftService {
         difference: Number(row.difference), ok: Math.abs(Number(row.difference)) < 0.01,
       },
       appliedAt: row.appliedAt, applyResult: row.applyResult,
+      overlaps: overlaps.map((o) => ({ id: o.id, status: o.status, source: o.source, fileName: o.fileName, period: { from: o.periodFrom, to: o.periodTo } })),
       ...preview, items,
     };
   }
@@ -133,6 +139,8 @@ export class StatementDraftService {
   private propose(item: { status: string; amount: number; candidates: Array<{ type: string; mode: string; id: number }> }, suggestion?: LineSuggestion) {
     if (item.status === 'conciliado' || item.status === 'antes_inicio') return null;
     if (suggestion?.action) return suggestion;
+    // o mesmo movimento já entrou por outro extrato: só lança se alguém decidir que é outro
+    if (item.status === 'repetido') return { action: 'ignorar' as const };
     const best = item.candidates[0];
     if (best) return { action: best.mode, type: best.type, targetId: best.id };
     return { action: 'criar' };

@@ -141,6 +141,89 @@ describe('Financeiro — extrato lido pelo assistente (e2e)', () => {
     await api().post(`/financial/statement-drafts/${again.id}/apply`).set(auth(company.id)).send({}).expect(400);
   });
 
+  it('o mesmo mês entrando de novo com outro histórico ou em OFX vira "possível repetição" e não lança em dobro', async () => {
+    const { company, call, bank, db } = await cenario();
+    const plano = await call('fin_plano_de_contas');
+    const despesa = leaf(plano.data, 'despesa');
+    const primeiro = await call('fin_ler_extrato', { contaBancariaId: bank.id, saldoInicial: 1010, saldoFinal: 1325, lancamentos: linhas(), periodoDe: plus(-30), periodoAte: plus(-1) });
+    await call('fin_sugerir_classificacao_extrato', { rascunhoId: primeiro.data.rascunhoId, linhas: [2, 3, 4].map((linha) => ({ linha, acao: 'criar', contaDoPlanoId: despesa.id })) });
+    await api().post(`/financial/statement-drafts/${primeiro.data.rascunhoId}/apply`).set(auth(company.id)).send({}).expect(201);
+    const antes = { pagar: await db.financial_Payable.count({ where: { companyId: company.id } }), receber: await db.financialRecords.count({ where: { companyId: company.id } }) };
+    expect(antes).toEqual({ pagar: 3, receber: 1 });
+
+    // releitura do PDF com o histórico abreviado (o identificador da linha muda) e uma tarifa a mais que é de verdade outra
+    const relido = await call('fin_ler_extrato', {
+      contaBancariaId: bank.id, saldoInicial: 1010, saldoFinal: 1312.5, periodoDe: plus(-30), periodoAte: plus(-1),
+      lancamentos: [
+        { data: plus(-31), valor: -10, historico: 'COMPRA ANT' },
+        { data: plus(-19), valor: -150, historico: 'PGTO ENERGIA CEMIG' }, // data do PDF um dia depois
+        { data: plus(-15), valor: -12.5, historico: 'TAR PCT' },
+        { data: plus(-15), valor: -12.5, historico: 'TAR PCT SERV' },
+        { data: plus(-14), valor: -12.5, historico: 'TAR AVULSA' },
+        { data: plus(-5), valor: 500, historico: 'PIX REC 12345678000190' },
+      ],
+    });
+    expect(relido.data.conferencia.confere).toBe(true);
+    expect(relido.data.totais).toMatchObject({ possiveisRepeticoes: 4, semPar: 1, antesDoSaldoInicial: 1 });
+    expect(relido.data.possiveisRepeticoes.map((linha: any) => linha.linha)).toEqual([2, 3, 4, 6]);
+    expect(relido.data.possiveisRepeticoes[0]).toMatchObject({ proposta: 'ignorar', jaLancadaComo: expect.stringContaining('já conciliada por outro extrato') });
+    expect(relido.data.extratosSobrepostos).toHaveLength(1);
+    expect(relido.data.proximoPasso).toContain('Já existe extrato lançado desta conta');
+    expect(relido.data.linhasParaDecidir.map((linha: any) => linha.linha)).toEqual([5]); // a tarifa avulsa é nova
+
+    const view = (await api().get(`/financial/statement-drafts/${relido.data.rascunhoId}`).set(auth(company.id)).expect(200)).body;
+    expect(view.totals.duplicates).toBe(4);
+    expect(view.overlaps[0]).toMatchObject({ id: primeiro.data.rascunhoId, status: 'lancado' });
+    expect(view.items[1]).toMatchObject({ status: 'repetido', proposed: { action: 'ignorar' }, duplicate: { type: 'payable', value: 150 } });
+
+    const card = await call('fin_lancar_extrato', { rascunhoId: relido.data.rascunhoId });
+    expect(card.status).toBe('pending');
+    const action = await db.ai_PendingAction.findUnique({ where: { id: card.pendingActionId } });
+    expect(JSON.stringify(action!.details)).toContain('4 linha(s) já lançada(s) por outro extrato, ignorada(s)');
+    expect(JSON.stringify(action!.details)).toContain('Período já lançado');
+    await setUserPermissions(userId, ALL);
+    const confirmed = (await api().post(`/ai/actions/${card.pendingActionId}/confirm`).set(auth(company.id)).expect(200)).body;
+    expect(confirmed.result.message).toContain('1 linha(s) lançada(s)');
+    expect(await db.financial_Payable.count({ where: { companyId: company.id } })).toBe(antes.pagar + 1);
+    expect(await db.financialRecords.count({ where: { companyId: company.id } })).toBe(antes.receber);
+    expect((await db.financial_StatementDraft.findUnique({ where: { id: relido.data.rascunhoId } }))!.status).toBe('lancado');
+
+    // o mesmo mês em OFX (identificadores do banco): tudo cai como repetição, a pré-visualização propõe ignorar
+    const ofx = `<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>${plus(-20).replace(/-/g, '')}<TRNAMT>-150.00<FITID>B1<MEMO>ENERGIA</STMTTRN>
+<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>${plus(-5).replace(/-/g, '')}<TRNAMT>500.00<FITID>B2<MEMO>PIX</STMTTRN>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>${plus(-3).replace(/-/g, '')}<TRNAMT>-80.00<FITID>B3<MEMO>NOVA</STMTTRN>
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+    const preview = (await api().post('/financial/reconciliation/preview').set(auth(company.id)).send({ bankAccountId: bank.id, content: ofx }).expect(201)).body;
+    expect(preview.items.map((item: any) => item.status)).toEqual(['repetido', 'repetido', 'sem_par']);
+    expect(preview.totals).toMatchObject({ duplicates: 2, unmatched: 1 });
+  });
+
+  it('transferência lançada pelo extrato da outra conta aparece como repetição na conta de destino', async () => {
+    const { company, bank } = await cenario();
+    const caixa = (await api().post('/financial-bank-accounts').set(auth(company.id)).send({ name: 'Caixa', type: 'corrente', openingBalance: 0, openingBalanceDate: plus(-30) }).expect(201)).body;
+    const saida = (await api().post('/financial/statement-drafts').set(auth(company.id)).send({
+      bankAccountId: bank.id, openingBalance: 1000, closingBalance: 700, lines: [{ date: plus(-10), amount: -300, memo: 'TED MESMA TITULARIDADE', suggestion: { action: 'transferir', otherBankAccountId: caixa.id } }],
+    }).expect(201)).body;
+    await api().post(`/financial/statement-drafts/${saida.id}/apply`).set(auth(company.id)).send({}).expect(201);
+    const entrada = (await api().post('/financial/statement-drafts').set(auth(company.id)).send({
+      bankAccountId: caixa.id, openingBalance: 0, closingBalance: 300, lines: [{ date: plus(-9), amount: 300, memo: 'TED RECEBIDA' }],
+    }).expect(201)).body;
+    expect(entrada.items[0]).toMatchObject({ status: 'repetido', proposed: { action: 'ignorar' }, duplicate: { type: 'transfer', how: expect.stringContaining('extrato de Itaú') } });
+    expect(entrada.overlaps).toEqual([]); // outra conta: não é sobreposição
+  });
+
+  it('acha o fornecedor pelo CNPJ do histórico', async () => {
+    const { company, call } = await cenario();
+    await api().post('/financial-suppliers').set(auth(company.id)).send({ name: 'Cemig', document: '12345678000190' }).expect(201);
+    await api().post('/financial-suppliers').set(auth(company.id)).send({ name: 'Outro', document: '99999999000199' }).expect(201);
+    const found = await call('fin_cadastros', { tipo: 'fornecedores', documento: '12.345.678/0001-90' });
+    expect(found.status).toBe('ok');
+    expect(found.content).toContain('Cemig');
+    expect(found.content).not.toContain('Outro');
+    expect((await call('fin_cadastros', { tipo: 'fornecedores', documento: '123' })).status).toBe('refused');
+  });
+
   it('valida as linhas e respeita as permissões', async () => {
     const { company, bank } = await cenario();
     const base = { bankAccountId: bank.id, openingBalance: 0, closingBalance: -5, lines: [{ date: plus(-1), amount: -5, memo: 'x' }] };
