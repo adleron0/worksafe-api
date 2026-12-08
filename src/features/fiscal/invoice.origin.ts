@@ -425,7 +425,8 @@ export class InvoiceOriginService {
     if (origin.kind === 'installments') {
       const ids = origin.installmentIds ?? [];
       const dueDates = origin.dueDate ? Object.fromEntries(ids.map((id) => [id, origin.dueDate])) : undefined;
-      const out = await this.contracts.billMany(actor, origin.contractId, { ...common, installmentIds: ids, dueDates });
+      // a nota já está autorizada: parcela que ainda esperava a condição combinada fica marcada como adiantada
+      const out = await this.contracts.billMany(actor, origin.contractId, { ...common, installmentIds: ids, dueDates, force: true, earlyReason: 'nota fiscal emitida antes da condição combinada' });
       return { recordIds: (out as { financialRecordIds?: number[] }).financialRecordIds ?? [] };
     }
     if (origin.kind === 'measurement') {

@@ -155,10 +155,12 @@ describe('Parcelas por avanço da obra (e2e)', () => {
     const detail = (await api().get(`/commercial/contracts/${contract.id}`).set(h).expect(200)).body;
     expect(detail.workProgress).toEqual({ percent: 60, date: '2026-11-05' });
 
-    // a parcela final (100%) ainda não chegou, mas o cliente pediu: fatura mesmo assim, na data combinada
+    // a parcela final (100%) ainda não chegou, mas o cliente pediu: adianta (com motivo), na data combinada
     const due = addDays(TODAY, 10);
+    await api().post(`/commercial/contracts/${contract.id}/installments/${last.id}/bill`).set(h)
+      .send({ invoiceNumber: 'NF-900', dueDate: due, retentions: [{ tax: 'iss', rate: 5 }] }).expect(409);
     const billed = (await api().post(`/commercial/contracts/${contract.id}/installments/${last.id}/bill`).set(h)
-      .send({ invoiceNumber: 'NF-900', dueDate: due, retentions: [{ tax: 'iss', rate: 5 }] }).expect(201)).body;
+      .send({ invoiceNumber: 'NF-900', dueDate: due, retentions: [{ tax: 'iss', rate: 5 }], force: true, earlyReason: 'Pedido do cliente' }).expect(201)).body;
     const record = await db.financialRecords.findUniqueOrThrow({ where: { id: billed.financialRecordId } });
     const dep = r2(last.value * 0.05);
     // a receber = nota − caução; ISS sobre o valor da nota

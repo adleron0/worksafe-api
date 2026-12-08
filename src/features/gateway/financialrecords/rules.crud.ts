@@ -159,6 +159,14 @@ export const financialRecordEntity: EntityRules = {
             throw new CrudError('CONFLICT', 'Recebível já baixado: estorne a baixa antes de alterar o valor', 'value');
           }
         }
+        // conta gerada pelo faturamento do contrato: cliente e valor vêm da nota (retenções, caução e comissão dependem deles)
+        if (existing.contractId) {
+          const locked = (['customerId', 'value', 'contractId'] as const).find((f) => f in next && !same(next[f], existing[f]));
+          if (locked) {
+            throw new CrudError('CONFLICT',
+              'Conta de contrato: cliente e valor vêm do faturamento. Para corrigir, desfaça o faturamento no contrato e fature de novo', locked);
+          }
+        }
       }
 
       if (typeof next.accrualDate === 'string' && !/^\d{4}-\d{2}$/.test(next.accrualDate)) {

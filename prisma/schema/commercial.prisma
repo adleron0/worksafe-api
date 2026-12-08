@@ -570,6 +570,9 @@ model Commercial_ContractInstallment {
   // conta a receber gerada ao registrar a nota fiscal desta parcela
   financialRecordId Int?                @unique
   billedAt          DateTime?
+  // faturada antes da condição combinada (obra no %, conclusão), com o motivo
+  billedEarly       Boolean             @default(false)
+  billedEarlyReason String?             @db.VarChar(255)
 
   @@index([contractId])
 }

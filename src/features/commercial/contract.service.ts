@@ -224,10 +224,33 @@ export class ContractService {
   }
 
   /** Vencimento sugerido da parcela, a partir da regra combinada na proposta. */
-  private suggestedDue(installment: ContractRow['installments'][number], contract: ContractRow, invoiceDate: string): string {
-    if (installment.dueRule === 'data_fixa' && installment.dueDate) return iso(installment.dueDate)!;
-    // % da obra: a data é a que for combinada com o cliente ao medir; sugere a da nota
-    if (installment.dueRule === 'percentual_obra') return invoiceDate;
+  private suggestedDue(installment: ContractRow['installments'][number], contract: ContractRow, invoiceDate: string, early = false): string {
+    return this.dueOf(installment, contract, invoiceDate, early).due;
+  }
+
+  /** Prazo "NF + N dias" que vale para a parcela: o dela ou o combinado no contrato para as notas. */
+  private termOf(installment: ContractRow['installments'][number], contract: ContractRow): number | null {
+    if ((installment.dueDays ?? 0) > 0 && ['percentual_obra', 'dias_apos_conclusao', 'dias_apos_nf'].includes(installment.dueRule)) return installment.dueDays!;
+    const nf = contract.installments.find((inst) => inst.dueRule === 'dias_apos_nf' && (inst.dueDays ?? 0) > 0);
+    return nf ? nf.dueDays! : null;
+  }
+
+  /**
+   * Vencimento sugerido e o aviso dele. Parcela por % da obra ou adiantada vence
+   * na data da nota mais o prazo do contrato ("NF + N dias"); sem prazo
+   * combinado, na data da nota, com aviso para conferir.
+   */
+  private dueOf(installment: ContractRow['installments'][number], contract: ContractRow, invoiceDate: string, early = false): { due: string; warning: string | null } {
+    if (installment.dueRule === 'data_fixa' && installment.dueDate) return { due: iso(installment.dueDate)!, warning: null };
+    if (installment.dueRule === 'percentual_obra' || (early && installment.dueRule === 'dias_apos_conclusao')) {
+      const term = this.termOf(installment, contract);
+      if (term === null) return { due: invoiceDate, warning: 'Sem prazo combinado para esta parcela: o vencimento sugerido é a data da nota. Ajuste se o cliente tiver prazo.' };
+      return { due: addDays(invoiceDate, term), warning: null };
+    }
+    return { due: this.ruleDue(installment, contract, invoiceDate), warning: null };
+  }
+
+  private ruleDue(installment: ContractRow['installments'][number], contract: ContractRow, invoiceDate: string): string {
     const days = installment.dueDays ?? 0;
     const base = installment.dueRule === 'dias_apos_aceite' ? iso(contract.acceptedAt)!
       : installment.dueRule === 'dias_apos_conclusao' ? iso(contract.endDate) ?? invoiceDate
@@ -235,6 +258,40 @@ export class ContractService {
     const due = addDays(base, days);
     // vencimento antes da nota não faz sentido: no mínimo, a data da nota
     return due < invoiceDate ? invoiceDate : due;
+  }
+
+  /**
+   * O que a parcela ainda espera para ser faturada (a condição combinada): a
+   * conclusão do serviço ou a obra chegar ao %. Nulo = já pode faturar.
+   */
+  private waitingOf(installment: ContractRow['installments'][number], contract: ContractRow, progress: WorkProgress | undefined): { text: string | null; work: ReturnType<typeof workStateOf> | null } {
+    const waitsEnd = installment.dueRule === 'dias_apos_conclusao' && !contract.endDate && contract.status !== 'concluido';
+    // % da obra: fica "aguardando" até o RDO fechado cruzar o marco (dá para adiantar, com motivo)
+    const work = installment.dueRule === 'percentual_obra' ? workStateOf(progress, Number(installment.workPercent ?? 0)) : null;
+    const waitsWork = Boolean(work && !work.reached && contract.status !== 'concluido');
+    const pct = (value: number) => `${String(Math.round(value * 100) / 100).replace('.', ',')}%`;
+    const text = waitsEnd ? 'a conclusão do serviço'
+      : waitsWork ? `a obra chegar a ${pct(work!.workPercent)} (${work!.workProgress === null ? 'sem RDO fechado' : `agora em ${pct(work!.workProgress)}`})` : null;
+    return { text, work };
+  }
+
+  /** Aviso de ordem: uma parcela anterior ainda sem nota ("A parcela 1/3 (entrada) ainda não foi faturada"). */
+  private pendingBeforeOf(installment: ContractRow['installments'][number], contract: ContractRow): string | null {
+    if (installment.financialRecordId) return null;
+    const before = contract.installments.find((inst) => inst.number < installment.number && !inst.financialRecordId);
+    if (!before) return null;
+    return `A parcela ${before.number}/${before.total}${before.description ? ` (${before.description.toLowerCase()})` : ''} ainda não foi faturada`;
+  }
+
+  /**
+   * Tudo faturado e a OS concluída: a página sugere concluir o contrato (a
+   * conclusão continua manual). Venda sem OS (treinamento) basta tudo faturado.
+   */
+  private closingHintOf(contract: ContractRow, serviceOrder: { status: string } | null, toBill: number): boolean {
+    if (contract.status !== 'vigente') return false;
+    const allBilled = contract.billingMode === 'parcelas' ? contract.installments.length > 0 && contract.installments.every((inst) => inst.financialRecordId) : toBill <= 0.009;
+    if (!allBilled) return false;
+    return serviceOrder ? ['concluida', 'encerrada'].includes(serviceOrder.status) : contract.kind !== 'servico';
   }
 
   /** Avanço da obra dos contratos de serviço, com os marcos das parcelas por % da obra. */
@@ -257,18 +314,22 @@ export class ContractService {
     ]);
     const work = progress.get(row.id);
     const b = billing.get(row.id);
+    const serviceOrder = await this.orders.ofContract(row.id);
     const recordOf = new Map((b?.records ?? []).map((record) => [record.id, record]));
     const value = Number(row.value);
     const classById = new Map(classRows.map((c) => [c.id, c]));
+    const toBill = row.billingMode === 'periodo' ? round2(rentals.reduce((sum, r) => sum + r.value, 0)) : works ? works.summary.balance : round2(value - (b?.billed ?? 0));
     return {
       id: row.id, number: row.number, kind: row.kind, entityId: row.entityId, status: row.status, title: row.title, value, acceptedAt: row.acceptedAt,
       startDate: iso(row.startDate), endDate: iso(row.endDate), notes: row.notes, statusNote: row.statusNote,
-      customerOrder: customerOrderOf(row), serviceOrder: await this.orders.ofContract(row.id),
+      customerOrder: customerOrderOf(row), serviceOrder,
       customer: row.customer, proposal: proposal ? { id: proposal.id, number: proposal.number } : null,
       scheduleSteps: (((proposal?.schedule ?? null) as { steps?: Array<{ title: string; duration: number }> } | null)?.steps ?? []).map((step) => ({ title: step.title, duration: Number(step.duration) || 1 })),
       documentHash: row.documentHash, hasDocument: Boolean(row.documentHtml), signer: row.signer,
       billed: round2(b?.billed ?? 0), received: round2(b?.received ?? 0),
-      toBill: row.billingMode === 'periodo' ? round2(rentals.reduce((sum, r) => sum + r.value, 0)) : works ? works.summary.balance : round2(value - (b?.billed ?? 0)),
+      toBill,
+      // OS concluída e tudo faturado: sugere concluir o contrato (não conclui sozinho)
+      closingHint: this.closingHintOf(row, serviceOrder, toBill),
       billingMode: row.billingMode,
       // medição de obra: o plano (frentes, mobilização, caução), os boletins e o resumo
       measurementPlan: row.measurementPlan, works,
@@ -288,9 +349,13 @@ export class ContractService {
       measurements,
       installments: row.installments.map((inst) => {
         const record = inst.financialRecordId ? recordOf.get(inst.financialRecordId) : undefined;
+        const waiting = record ? null : this.waitingOf(inst, row, work).text;
+        const due = this.dueOf(inst, row, today(), !!waiting);
         return {
           id: inst.id, number: inst.number, total: inst.total, description: inst.description, value: Number(inst.value),
-          dueRule: inst.dueRule, dueDate: iso(inst.dueDate), dueDays: inst.dueDays, suggestedDue: this.suggestedDue(inst, row, today()),
+          dueRule: inst.dueRule, dueDate: iso(inst.dueDate), dueDays: inst.dueDays, suggestedDue: due.due,
+          waitingFor: waiting, pendingBefore: this.pendingBeforeOf(inst, row), dueWarning: record ? null : due.warning,
+          billedEarly: inst.billedEarly, billedEarlyReason: inst.billedEarlyReason,
           ...(inst.dueRule === 'percentual_obra' ? { work: workStateOf(work, Number(inst.workPercent ?? 0)) } : {}),
           depositValue: inst.depositValue === null ? (record ? null : depositOf(row, Number(inst.value)) || null) : Number(inst.depositValue),
           record: record ? {
@@ -402,19 +467,16 @@ export class ContractService {
         const paid = Boolean(record && PAID.includes(record.status));
         // recebidas antigas saem do quadro: ficam em Contas a Receber
         if (paid && record!.paidAt && record!.paidAt < since) return [];
-        const waitsEnd = inst.dueRule === 'dias_apos_conclusao' && !contract.endDate && contract.status !== 'concluido';
-        // % da obra: fica "aguardando" até o RDO fechado cruzar o marco (dá para faturar antes, se o cliente pedir)
-        const work = inst.dueRule === 'percentual_obra' ? workStateOf(progress.get(contract.id), Number(inst.workPercent ?? 0)) : null;
-        const waitsWork = Boolean(work && !work.reached && contract.status !== 'concluido');
-        const stage = paid ? 'recebida' : record ? 'faturada' : waitsEnd || waitsWork ? 'aguardando' : 'liberada';
-        const pctBr = (value: number) => `${String(Math.round(value * 100) / 100).replace('.', ',')}%`;
+        const { text: waiting, work } = this.waitingOf(inst, contract, progress.get(contract.id));
+        const stage = paid ? 'recebida' : record ? 'faturada' : waiting ? 'aguardando' : 'liberada';
+        const due = this.dueOf(inst, contract, today(), !record && !!waiting);
         return [{
           source: 'parcela', id: inst.id, stage, contractId: contract.id, contractNumber: contract.number, contractStatus: contract.status, kind: contract.kind, title: contract.title,
           proposal: proposalOf.get(contract.proposalId) ?? null, customer: { id: contract.customer.id, name: contract.customer.name },
           number: inst.number, total: inst.total, description: inst.description, value: Number(inst.value),
-          dueRule: inst.dueRule, dueDate: iso(inst.dueDate), dueDays: inst.dueDays, suggestedDue: this.suggestedDue(inst, contract, today()),
-          waitingFor: waitsEnd ? 'a conclusão do serviço'
-            : waitsWork ? `a obra chegar a ${pctBr(work!.workPercent)} (${work!.workProgress === null ? 'sem RDO fechado' : `agora em ${pctBr(work!.workProgress)}`})` : null,
+          dueRule: inst.dueRule, dueDate: iso(inst.dueDate), dueDays: inst.dueDays, suggestedDue: due.due,
+          waitingFor: record ? null : waiting, pendingBefore: this.pendingBeforeOf(inst, contract), dueWarning: record ? null : due.warning,
+          billedEarly: inst.billedEarly, billedEarlyReason: inst.billedEarlyReason,
           ...(work ? { work } : {}), depositValue: inst.depositValue === null ? depositOf(contract, Number(inst.value)) || null : Number(inst.depositValue),
           customerOrder: customerOrderOf(contract), retentionRates: ratesOf(contract.retentionRates), retentionRatesFrom: ratesFromOf(contract.retentionRates),
           record: record ? {
@@ -539,6 +601,15 @@ export class ContractService {
       if (installment.financialRecordId) throw new ConflictException(`A parcela ${installment.number}/${installment.total} já foi faturada`);
       return installment;
     }).sort((a, b) => a.number - b.number);
+    // faturar antes da condição combinada (obra no %, conclusão) é adiantar: pede o motivo e fica marcado
+    const progress = (await this.progressOf([row])).get(row.id);
+    const waitingOf = new Map(chosen.map((inst) => [inst.id, this.waitingOf(inst, row, progress).text]));
+    const early = chosen.filter((inst) => waitingOf.get(inst.id));
+    const earlyReason = clean(body.earlyReason, 255);
+    if (early.length && !((body.force === true || body.force === 'true') && earlyReason)) {
+      const first = early[0];
+      throw new ConflictException(`A parcela ${first.number}/${first.total} espera ${waitingOf.get(first.id)}. Para adiantar o faturamento, informe o motivo.`);
+    }
     // "usar nota já emitida": uma nota do contrato inteiro (ou do saldo) cobre estas parcelas
     const values0 = chosen.map((inst) => Number(inst.value));
     const covering = blank(body.fiscalInvoiceId) ? null : await coverageInvoice(this.prisma, actor.companyId, id, Number(body.fiscalInvoiceId), round2(values0.reduce((s, v) => s + v, 0)));
@@ -573,10 +644,11 @@ export class ContractService {
         const invoiceValue = values[index];
         const deposit = deposits[index];
         const value = round2(invoiceValue - deposit);
-        const dueDate = blank(dueDates[installment.id]) ? this.suggestedDue(installment, row, invoiceDate) : dateOf(dueDates[installment.id], 'Vencimento');
+        const isEarly = Boolean(waitingOf.get(installment.id));
+        const dueDate = blank(dueDates[installment.id]) ? this.suggestedDue(installment, row, invoiceDate, isEarly) : dateOf(dueDates[installment.id], 'Vencimento');
         const label = `${row.number} — ${installment.total > 1 ? `parcela ${installment.number}/${installment.total}` : 'pagamento único'}`;
         // trava a parcela: duas pessoas faturando a mesma não geram dois títulos
-        const locked = await tx.commercial_ContractInstallment.updateMany({ where: { id: installment.id, financialRecordId: null }, data: { billedAt: new Date(), depositValue: deposit > 0 ? deposit : null } });
+        const locked = await tx.commercial_ContractInstallment.updateMany({ where: { id: installment.id, financialRecordId: null }, data: { billedAt: new Date(), depositValue: deposit > 0 ? deposit : null, billedEarly: isEarly, billedEarlyReason: isEarly ? earlyReason : null } });
         if (!locked.count) throw new ConflictException('Esta parcela já foi faturada');
         const share = shares[index];
         const record = await tx.financialRecords.create({ data: {
@@ -587,7 +659,7 @@ export class ContractService {
           dueDate: noonUtc(dueDate), accrualDate: invoiceDate.slice(0, 7),
           invoiceNumber, invoiceIssuedAt: noonUtc(invoiceDate), installmentNumber: installment.number, installmentTotal: installment.total,
           description: (!many && clean(body.description, 255)) || `${label} · ${row.title}`.slice(0, 255),
-          observations: (!many && clean(body.observations, 255)) || [row.customerOrderNumber ? `Pedido do cliente ${row.customerOrderNumber}` : '', deposit > 0 ? `Nota de ${invoiceValue.toFixed(2).replace('.', ',')} com caução de ${deposit.toFixed(2).replace('.', ',')} retida` : ''].filter(Boolean).join(' · ') || null,
+          observations: (!many && clean(body.observations, 255)) || [row.customerOrderNumber ? `Pedido do cliente ${row.customerOrderNumber}` : '', deposit > 0 ? `Nota de ${invoiceValue.toFixed(2).replace('.', ',')} com caução de ${deposit.toFixed(2).replace('.', ',')} retida` : '', isEarly ? `Adiantada: ${earlyReason}` : ''].filter(Boolean).join(' · ').slice(0, 255) || null,
           contractId: id, contractInstallmentId: installment.id,
           ...(await classificationDefaults(tx, actor.companyId, 'contrato')),
         } });
@@ -629,7 +701,7 @@ export class ContractService {
     if (deposit > 0) await assertDepositOpen(this.prisma, id);
     const depositRecordId = await this.prisma.$transaction(async (tx) => {
       if (record) await tx.financialRecords.update({ where: { id: record.id }, data: { inactiveAt: new Date(), status: 'cancelled' } });
-      await tx.commercial_ContractInstallment.update({ where: { id: installmentId }, data: { financialRecordId: null, billedAt: null, depositValue: null } });
+      await tx.commercial_ContractInstallment.update({ where: { id: installmentId }, data: { financialRecordId: null, billedAt: null, depositValue: null, billedEarly: false, billedEarlyReason: null } });
       // a caução retida nesta nota volta
       return removeDeposit(tx, id, deposit);
     });
