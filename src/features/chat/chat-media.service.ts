@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import axios from 'axios';
 import { randomBytes } from 'crypto';
 import { PrivateStorageService } from 'src/common/storage/private-storage.service';
@@ -36,6 +36,8 @@ export interface ChatMedia {
   /** só do WhatsApp: a mensagem original (com a chave da mídia) até baixar */
   raw?: { key: Record<string, unknown>; message?: Record<string, unknown> } | null;
   state?: string;
+  /** tentativas de baixar de novo depois que o download ficou no meio */
+  attempts?: number;
   /** áudio transcrito: texto, situação (pending | ok | failed) e quem transcreveu */
   transcript?: string | null;
   transcriptState?: string | null;
@@ -65,10 +67,15 @@ export function typeOfFile(mime: string, ptt = false): 'image' | 'video' | 'audi
   return 'document';
 }
 
+/** Mídia "baixando" há mais que isto ficou para trás (a API reiniciou no meio do download). */
+const STUCK_MS = 3 * 60000;
+const MAX_ATTEMPTS = 3;
+
 @Injectable()
-export class ChatMediaService {
+export class ChatMediaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ChatMediaService.name);
   private readonly tasks = new Set<Promise<unknown>>();
+  private timer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -77,6 +84,39 @@ export class ChatMediaService {
     private readonly cloud: CloudProvider,
     private readonly events: ChatEventsService,
   ) {}
+
+  onModuleInit() {
+    if (process.env.NODE_ENV === 'test') return;
+    this.timer = setInterval(() => void this.recoverPending().catch((error) => this.logger.warn(`Mídias presas: ${error?.message}`)), 2 * 60000);
+  }
+
+  onModuleDestroy() {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  /**
+   * Download que ficou no meio (deploy durante o "baixando…"): tenta de novo
+   * algumas vezes; depois vira "não deu para baixar", com o botão de tentar.
+   */
+  async recoverPending(olderThanMs = STUCK_MS) {
+    const rows = await this.prisma.chat_Message.findMany({
+      where: { media: { path: ['state'], equals: 'pending' }, createdAt: { lt: new Date(Date.now() - olderThanMs) } },
+      include: { conversation: { select: { channel: { select: { type: true } } } } }, orderBy: { id: 'asc' }, take: 50,
+    });
+    for (const message of rows) {
+      const media = (message.media as ChatMedia | null) ?? {};
+      const attempts = (media.attempts ?? 0) + 1;
+      if (attempts > MAX_ATTEMPTS) {
+        await this.prisma.chat_Message.update({ where: { id: message.id }, data: { media: { ...media, state: 'failed' } as any } });
+        this.events.emit({ companyId: message.companyId, kind: 'message', channelId: message.channelId, conversationId: message.conversationId });
+        continue;
+      }
+      await this.prisma.chat_Message.update({ where: { id: message.id }, data: { media: { ...media, attempts } as any } });
+      if (message.conversation.channel.type === 'instagram') this.fetchUrl(message.id);
+      else this.fetchWhatsApp(message.id);
+    }
+    return rows.length;
+  }
 
   /** Para os testes: espera os downloads em andamento. */
   async idle() {

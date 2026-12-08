@@ -7,7 +7,7 @@ import { ChatInstagramService } from './chat-instagram.service';
 import { ChatMedia, ChatMediaService } from './chat-media.service';
 import { TAG_COLORS } from './chat-library.service';
 import { Prisma } from '@prisma/client';
-import { BOT_MODES, phoneDigits, SECTORS, TERMS, TERMS_VERSION, normalizeSettings, spDayStart } from './chat.settings';
+import { BOT_MODES, phoneDigits, SECTORS, TERMS, TERMS_VERSION, normalizeSettings, spDayStart, phoneKey, phoneVariants } from './chat.settings';
 
 export interface ChatActor { userId: number; companyId: number; permissions: string[] }
 
@@ -296,11 +296,13 @@ export class ChatChannelsService {
   async hidePhone(actor: ChatActor, id: number, body: { phone?: unknown; name?: unknown }) {
     const channel = await this.load(actor.companyId, id);
     if (channel.type !== 'whatsapp') throw new BadRequestException('No Instagram, oculte pela própria conversa.');
-    const phone = phoneDigits(String(body.phone ?? ''));
+    const phone = phoneKey(String(body.phone ?? ''));
     if (phone.length < 12 || phone.length > 13) throw new BadRequestException('Digite o celular com DDD (ex.: 11 91234-5678).');
     const jid = `${phone}@s.whatsapp.net`;
-    const found = await this.prisma.chat_Contact.findMany({ where: { channelId: id, OR: [{ externalId: jid }, { phone }] } });
-    if (!found.some((c) => c.externalId === jid)) {
+    // com e sem o nono dígito: o WhatsApp pode identificar a pessoa de um jeito ou de outro
+    const phones = phoneVariants(phone);
+    const found = await this.prisma.chat_Contact.findMany({ where: { channelId: id, OR: [{ externalId: { in: phones.map((p) => `${p}@s.whatsapp.net`) } }, { phone: { in: phones } }] } });
+    if (!found.length) {
       found.push(await this.prisma.chat_Contact.create({ data: { companyId: actor.companyId, channelId: id, externalId: jid, phone, name: body.name ? String(body.name).slice(0, 160) : null } }));
     }
     for (const contact of found) await this.hideContact(contact.id, actor.userId);

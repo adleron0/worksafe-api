@@ -67,6 +67,8 @@ model Chat_Contact {
   /// WhatsApp: jid (5511…@s.whatsapp.net ou …@lid); Instagram: IGSID
   externalId     String       @db.VarChar(120)
   phone          String?      @db.VarChar(30)
+  /// WhatsApp: identificador anônimo (…@lid) da mesma pessoa, quando o jid é o do telefone
+  lid            String?      @db.VarChar(120)
   name           String?      @db.VarChar(160)
   pushName       String?      @db.VarChar(160)
   avatarUrl      String?      @db.Text
@@ -88,6 +90,7 @@ model Chat_Contact {
   @@index([companyId, phone])
   @@index([customerId])
   @@index([channelId, hidden])
+  @@index([channelId, lid])
 }
 
 /// Uma conversa por contato e canal; resolvida reabre quando o cliente escreve.

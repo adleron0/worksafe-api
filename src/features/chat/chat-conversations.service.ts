@@ -5,7 +5,7 @@ import { EvolutionProvider } from './providers/evolution.provider';
 import { ChatActor } from './chat-channels.service';
 import { ChatInboundService } from './chat-inbound.service';
 import { ChatSendService } from './chat-send.service';
-import { SECTORS, phoneDigits, previewOf } from './chat.settings';
+import { SECTORS, phoneDigits, previewOf, phoneKey } from './chat.settings';
 import { ChatEventsService } from './chat-events.service';
 import { ChatChannelsService } from './chat-channels.service';
 import { ChatInstagramService } from './chat-instagram.service';
@@ -473,10 +473,12 @@ export class ChatConversationsService {
     });
     if (!channel) throw new NotFoundException('Número não encontrado');
     if (channel.type !== 'whatsapp') throw new BadRequestException('No Instagram só dá para responder quem escreveu primeiro.');
-    const phone = phoneDigits(String(body.phone ?? ''));
+    const phone = phoneKey(String(body.phone ?? ''));
     if (phone.length < 12 || phone.length > 13) throw new BadRequestException('Digite o celular com DDD (ex.: 11 91234-5678).');
-    if (await this.inbound.hidden(channel.id, { jid: `${phone}@s.whatsapp.net`, phone })) throw new BadRequestException('Este número está oculto do sistema. Para conversar por aqui, mostre de novo em Números → Configurar.');
-    const { contact, conversation } = await this.inbound.contactAndConversation(channel, { jid: `${phone}@s.whatsapp.net`, phone });
+    // digitado: se a pessoa já existe (com ou sem o nono dígito) usa a conversa dela; o jid de verdade vem do WhatsApp
+    const who = { jid: `${phone}@s.whatsapp.net`, phone, typed: true };
+    if (await this.inbound.hidden(channel.id, who)) throw new BadRequestException('Este número está oculto do sistema. Para conversar por aqui, mostre de novo em Números → Configurar.');
+    const { contact, conversation } = await this.inbound.contactAndConversation(channel, who);
     if (body.name && !contact.name) await this.prisma.chat_Contact.update({ where: { id: contact.id }, data: { name: String(body.name).slice(0, 160) } });
     if (body.text) {
       await this.send.enqueue({ channel, conversationId: conversation.id, contact, text: String(body.text), userId: actor.userId, confirmedNew: body.confirmedNew === true });

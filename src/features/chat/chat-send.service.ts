@@ -5,13 +5,15 @@ import { EvolutionProvider, ProviderError } from './providers/evolution.provider
 import { ChatEventsService } from './chat-events.service';
 import { ChatMedia, ChatMediaService } from './chat-media.service';
 import { ChatChannelsService } from './chat-channels.service';
-import { previewOf } from './chat.settings';
+import { phoneKey, previewOf } from './chat.settings';
 import { hasLink, hasShortener, normalizeSettings, signText, spDayStart, textHash } from './chat.settings';
 import { signerOf } from './chat-signature';
 import { CloudConfig, CloudProvider, cloudConfigOf } from './providers/cloud.provider';
 
 const MAX_TEXT = 4000;
 const REPEAT_LIMIT = 5;
+/** Mensagem "enviando" há mais que isto ficou sem resposta (a API reiniciou no meio do envio). */
+const STUCK_MS = 3 * 60000;
 
 /**
  * Fila de envio com ritmo de pessoa. Nada fala direto com o WhatsApp: a
@@ -25,6 +27,7 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ChatSendService.name);
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private lastRecover = 0;
   /** Nos testes: sem intervalo nem "digitando". */
   fast = process.env.NODE_ENV === 'test';
 
@@ -116,6 +119,10 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
     if (this.running) return;
     this.running = true;
     try {
+      if (Date.now() - this.lastRecover > 60000) {
+        this.lastRecover = Date.now();
+        await this.recoverStuck();
+      }
       const due = await this.prisma.chat_Message.findMany({ where: { status: 'queued', scheduledAt: { lte: new Date() } }, distinct: ['channelId'], select: { channelId: true }, take: 50 });
       // um número lento (ou fora do ar) não segura os outros
       await Promise.all(due.map(async ({ channelId }) => {
@@ -127,6 +134,24 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
     } finally {
       this.running = false;
     }
+  }
+
+  /**
+   * Envio que ficou no meio (deploy ou queda entre "enviando" e a resposta do
+   * WhatsApp): não dá para saber se chegou, então vira "falhou" com o aviso para
+   * conferir no celular antes de tentar de novo. Assim não conta nos limites
+   * nem fica girando para sempre na tela.
+   */
+  async recoverStuck(olderThanMs = STUCK_MS) {
+    const stuck = await this.prisma.chat_Message.findMany({ where: { status: 'sending', direction: 'out', scheduledAt: { lt: new Date(Date.now() - olderThanMs) } }, take: 100 });
+    for (const message of stuck) {
+      const done = await this.prisma.chat_Message.updateMany({
+        where: { id: message.id, status: 'sending' },
+        data: { status: 'failed', error: 'Não deu para confirmar se esta mensagem saiu (o servidor reiniciou durante o envio). Confira no celular antes de tentar de novo.' },
+      });
+      if (done.count) this.changed(message);
+    }
+    return stuck.length;
   }
 
   private rand(min: number, max: number) {
@@ -173,7 +198,8 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
       UPDATE "Chat_Channel" SET "nextSendAt" = ${new Date(Date.now() + typing + gap)}
       WHERE id = ${channelId} AND ("nextSendAt" IS NULL OR "nextSendAt" <= ${new Date()})`;
     if (!claimed) return false;
-    const took = await this.prisma.chat_Message.updateMany({ where: { id: next.id, status: 'queued' }, data: { status: 'sending' } });
+    // scheduledAt marca quando começou a enviar (para achar envio que ficou no meio)
+    const took = await this.prisma.chat_Message.updateMany({ where: { id: next.id, status: 'queued' }, data: { status: 'sending', scheduledAt: new Date() } });
     if (!took.count) return false;
 
     const contact = await this.prisma.chat_Contact.findFirst({ where: { conversations: { some: { id: next.conversationId } } } });
@@ -185,7 +211,8 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
       const to = contact.externalId.endsWith('@s.whatsapp.net') ? contact.externalId.split('@')[0] : contact.externalId;
       const signer = ['system', 'bot'].includes(next.origin) ? await signerOf(this.prisma, channel, { userId: next.sentByUserId, botId: next.sentByBotId }) : null;
       const signed = { ...next, text: signText(next.text, signer, 'whatsapp') };
-      const { externalId } = cloud ? await this.deliverCloud(cloud, to, signed) : await this.deliver(channel.instanceName!, to, signed, typing);
+      const { externalId, remoteJid } = cloud ? await this.deliverCloud(cloud, to, signed) : await this.deliver(channel.instanceName!, to, signed, typing);
+      await this.realJid(contact, remoteJid);
       const known = externalId ? await this.prisma.chat_Message.findUnique({ where: { externalId } }) : null;
       if (known && known.id !== next.id) {
         // o eco do webhook chegou antes da resposta: junta as duas
@@ -199,6 +226,19 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
       if (error instanceof ProviderError && error.disconnected) await this.channels.markDown(channelId, 'caiu', 'O envio falhou porque o número está desconectado.');
     }
     return true;
+  }
+
+  /**
+   * O WhatsApp respondeu com o jid de verdade (ex.: sem o nono dígito, quando a
+   * equipe digitou com o 9): o contato passa a usar esse, e a resposta do
+   * cliente cai na mesma conversa.
+   */
+  private async realJid(contact: { id: number; externalId: string; lid: string | null }, remoteJid: string | null | undefined) {
+    if (!remoteJid || !remoteJid.endsWith('@s.whatsapp.net') || remoteJid === contact.externalId) return;
+    const phone = phoneKey(remoteJid.split('@')[0].split(':')[0]);
+    await this.prisma.chat_Contact
+      .update({ where: { id: contact.id }, data: { externalId: remoteJid, phone, ...(contact.externalId.endsWith('@lid') && !contact.lid ? { lid: contact.externalId } : {}) } })
+      .catch((error) => this.logger.warn(`Contato ${contact.id}: não troquei o jid (${(error as Error).message})`));
   }
 
   /** Texto, arquivo ou áudio de voz. */

@@ -116,6 +116,25 @@ export function phoneDigits(value: string | null | undefined): string {
   return digits;
 }
 
+/**
+ * Celular brasileiro sempre com o nono dígito (55 DD 9XXXXXXXX). O WhatsApp
+ * identifica muita gente sem o 9 (contas antigas, DDDs fora de SP): a mesma
+ * pessoa chega como 55DD8XXXXXXX e é cadastrada/digitada como 55DD98XXXXXXX.
+ */
+export function phoneKey(value: string | null | undefined): string {
+  const digits = phoneDigits(value);
+  if (digits.length === 12 && digits.startsWith('55') && /[6-9]/.test(digits[4])) return `${digits.slice(0, 4)}9${digits.slice(4)}`;
+  return digits;
+}
+
+/** As formas do mesmo telefone: com e sem o nono dígito (celular brasileiro). */
+export function phoneVariants(value: string | null | undefined): string[] {
+  const key = phoneKey(value);
+  if (!key) return [];
+  if (key.length === 13 && key.startsWith('55') && key[4] === '9' && /[6-9]/.test(key[5])) return [key, `${key.slice(0, 4)}${key.slice(5)}`];
+  return [key];
+}
+
 export const TERMS_VERSION = '2026-11-25';
 export const TERMS = {
   version: TERMS_VERSION,
