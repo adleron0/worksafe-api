@@ -244,10 +244,12 @@ export class ServiceOrderService {
       const last = new Map<number, number>();
       for (const report of mine) for (const item of (report.progress as unknown as Array<{ step: number; percent: number }>) ?? []) last.set(item.step, item.percent);
       const todays = mine.filter((report) => iso(report.date) === now);
+      const done = donePercent(row.schedule as Schedule | null, last);
       return [row.id, {
-        done: donePercent(row.schedule as Schedule | null, last),
+        done,
         planned: row.startedAt ? plannedPercent(row.schedule as Schedule | null, iso(row.startedAt)!, iso(row.finishedAt) ?? now) : null,
-        todayReport: row.status !== 'em_execucao' ? null : todays.length === 0 ? 'nenhum' : todays.every((report) => report.status === 'fechado') ? 'fechado' : 'rascunho',
+        // obra com tudo feito (100%) não cobra o RDO de hoje: falta só concluir a OS
+        todayReport: row.status !== 'em_execucao' ? null : todays.length === 0 ? (done !== null && done >= 100 ? null : 'nenhum') : todays.every((report) => report.status === 'fechado') ? 'fechado' : 'rascunho',
         lastReport: mine.length ? iso(mine[mine.length - 1].date) : null,
       }];
     }));
@@ -318,9 +320,36 @@ export class ServiceOrderService {
     return this.present(await this.byId(actor, id), actor);
   }
 
-  async options(actor: OrderActor) {
+  /**
+   * Opções das telas da OS. Com `orderId`, vem também quem da equipe pode ser o
+   * responsável: o encarregado escalado aparece primeiro, desde que tenha usuário
+   * no sistema (é o usuário que recebe a OS e as cobranças de RDO). Quem está na
+   * equipe sem usuário vem à parte, para a tela dizer por que não dá para escolher.
+   */
+  async options(actor: OrderActor, orderId?: number | null) {
     const users = await this.prisma.user.findMany({ where: { companyId: actor.companyId, inactiveAt: null }, orderBy: { name: 'asc' }, select: { id: true, name: true } });
-    return { users, stages: STATUSES.map((id) => ({ id, name: SERVICE_ORDER_FLOW.labels[id] })), moves: SERVICE_ORDER_FLOW.moves };
+    const base = { users, stages: STATUSES.map((id) => ({ id, name: SERVICE_ORDER_FLOW.labels[id] })), moves: SERVICE_ORDER_FLOW.moves };
+    if (!orderId) return base;
+    const row = await this.byId(actor, orderId);
+    return { ...base, responsibles: await this.responsiblesOf(actor.companyId, (row.team as unknown as TeamMember[]) ?? [], users) };
+  }
+
+  /** A equipe separada entre quem tem usuário (pode ser responsável) e quem não tem. O usuário do funcionário é o do cadastro de hoje: o login pode ter sido ligado depois da escala. */
+  private async responsiblesOf(companyId: number, team: TeamMember[], users: Array<{ id: number; name: string }>) {
+    const employeeIds = team.map((member) => member?.employeeId).filter((id): id is number => !!id);
+    const employees = employeeIds.length ? await this.prisma.hr_Employee.findMany({ where: { id: { in: employeeIds }, companyId }, select: { id: true, userId: true } }) : [];
+    const userOfEmployee = new Map(employees.map((employee) => [employee.id, employee.userId]));
+    const active = new Set(users.map((user) => user.id));
+    const withUser: Array<{ userId: number; name: string; role: string; employeeId: number | null }> = [];
+    const withoutUser: Array<{ name: string; role: string; employeeId: number | null }> = [];
+    for (const member of team) {
+      if (!member?.name) continue;
+      const userId = member.employeeId ? userOfEmployee.get(member.employeeId) ?? null : member.userId ?? null;
+      const entry = { name: member.name, role: member.role ?? '', employeeId: member.employeeId ?? null };
+      if (userId && active.has(userId)) { if (!withUser.some((item) => item.userId === userId)) withUser.push({ ...entry, userId }); }
+      else withoutUser.push(entry);
+    }
+    return { team: withUser, withoutUser };
   }
 
   // ------------------------------------------------------------------ alteração
@@ -433,7 +462,14 @@ export class ServiceOrderService {
     const start = 'plannedStart' in body ? (blank(body.plannedStart) ? null : String(body.plannedStart).slice(0, 10)) : iso(row.plannedStart);
     const end = 'plannedEnd' in body ? (blank(body.plannedEnd) ? null : String(body.plannedEnd).slice(0, 10)) : iso(row.plannedEnd);
     if (start && end && end < start) throw new BadRequestException('O término previsto não pode ser antes do início');
-    if ('responsibleUserId' in body) {
+    // responsável: um usuário da empresa, ou um funcionário (da equipe) pelo usuário ligado ao cadastro dele
+    if ('responsibleEmployeeId' in body && !blank(body.responsibleEmployeeId)) {
+      const employee = await this.prisma.hr_Employee.findFirst({ where: { id: Number(body.responsibleEmployeeId), companyId: actor.companyId }, select: { name: true, userId: true } });
+      if (!employee) throw new BadRequestException('Responsável não encontrado no cadastro de funcionários');
+      const user = employee.userId ? await this.prisma.user.findFirst({ where: { id: employee.userId, companyId: actor.companyId, inactiveAt: null }, select: { id: true } }) : null;
+      if (!user) throw new BadRequestException(`${employee.name} não tem usuário ativo no sistema: ligue um login no cadastro do funcionário para ele ser o responsável`);
+      data.responsibleUserId = user.id;
+    } else if ('responsibleUserId' in body) {
       if (blank(body.responsibleUserId)) data.responsibleUserId = null;
       else {
         const user = await this.prisma.user.findFirst({ where: { id: Number(body.responsibleUserId), companyId: actor.companyId, inactiveAt: null }, select: { id: true } });
