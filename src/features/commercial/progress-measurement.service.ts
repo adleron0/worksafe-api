@@ -5,7 +5,7 @@ import { randomBytes } from 'crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { measurementLabel } from './measurement.service';
 import {
-  PROGRESS_STATUSES, ProgressContract, ProgressLine, ProgressStatus, buildProgress, createProgressDraft, dateOf, iso, periodOf,
+  HEADS_UP_DAYS, PROGRESS_STATUSES, addDays, ProgressContract, ProgressLine, ProgressStatus, buildProgress, createProgressDraft, dateOf, iso, periodOf,
   progressEligible, progressSuggestion, syncAllProgressReminders, syncProgressReminders, today,
 } from './progress-measurement';
 import { WorkMeasurementService } from './work.service';
@@ -132,8 +132,20 @@ export class ProgressMeasurementService {
       };
     }
     const saved = await this.prisma.commercial_Measurement.update({ where: { id }, data: { ...data, ...(status !== 'rascunho' ? { auto: false } : {}) } });
+    // boletim enviado que alcança a medição combinada (até 2 dias antes): a data foi cumprida e sai da venda.
+    // Uma data salva depois disso é uma medição nova e volta a avisar.
+    let agreedDone: string | null = null;
+    if (status !== 'rascunho') {
+      const contract = await this.prisma.commercial_Contract.findUnique({ where: { id: contractId }, select: { nextMeasurementAt: true } });
+      const agreed = iso(contract?.nextMeasurementAt ?? null);
+      const end = iso(saved.periodEnd);
+      if (agreed && end && end >= addDays(agreed, -HEADS_UP_DAYS)) {
+        await this.prisma.commercial_Contract.update({ where: { id: contractId }, data: { nextMeasurementAt: null } });
+        agreedDone = agreed;
+      }
+    }
     await this.sync(contractId);
-    return this.present(saved);
+    return { ...this.present(saved), agreedDone };
   }
 
   /** Link de leitura para o cliente (/medicao/<chave>): só gera; quem manda é o usuário. */

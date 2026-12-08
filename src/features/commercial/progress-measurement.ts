@@ -224,7 +224,7 @@ export async function syncProgressReminders(prisma: PrismaService, contractId: n
   const order = await prisma.service_Order.findUnique({ where: { contractId: contract.id }, select: { id: true, responsibleUserId: true } });
   if (progressEligible(contract) && contract.status === 'vigente' && order) {
     const now = today();
-    const sent = await prisma.commercial_Measurement.findMany({ where: { contractId: contract.id, source: 'avanco', status: { in: ['enviada', 'aprovada'] } }, select: { installmentIds: true, periodEnd: true } });
+    const sent = await prisma.commercial_Measurement.findMany({ where: { contractId: contract.id, source: 'avanco', status: { in: ['enviada', 'aprovada'] } }, select: { installmentIds: true } });
     const covered = new Set(sent.flatMap((m) => m.installmentIds));
     const open = contract.installments.filter((i) => !i.financialRecordId && !covered.has(i.id));
     const marks = new Map([[contract.id, open.filter((i) => i.dueRule === 'percentual_obra').map((i) => Number(i.workPercent ?? 0))]]);
@@ -239,8 +239,8 @@ export async function syncProgressReminders(prisma: PrismaService, contractId: n
       }
     }
     const agreed = iso(contract.nextMeasurementAt);
-    // a medição combinada vale até um boletim enviado ou aprovado cobrir a data (ou a data mudar)
-    if (agreed && addDays(agreed, -HEADS_UP_DAYS) <= now && !sent.some((m) => (iso(m.periodEnd) ?? '') >= addDays(agreed, -HEADS_UP_DAYS))) {
+    // a medição combinada avisa enquanto a data estiver na venda; o envio do boletim que a alcança limpa a data
+    if (agreed && addDays(agreed, -HEADS_UP_DAYS) <= now) {
       wanted.push({ key: `${prefix}combinada:${agreed}`, dueDate: agreed < now ? now : agreed, subject: `${contract.number}: medição combinada com o cliente em ${br(agreed)}. Boletim pronto para revisar` });
     }
   }
@@ -253,7 +253,14 @@ export async function syncProgressReminders(prisma: PrismaService, contractId: n
   const freshDue: string[] = [];
   for (const w of wanted) {
     const exists = await prisma.commercial_Activity.findUnique({ where: { companyId_autoKey: { companyId: contract.companyId, autoKey: w.key } } });
-    if (exists) continue;
+    if (exists && (!exists.doneAt || exists.inactiveAt)) continue;
+    if (exists) {
+      // resolvido antes e valendo de novo (boletim voltou para rascunho, data combinada outra vez): reabre
+      await prisma.commercial_Activity.update({ where: { id: exists.id }, data: { doneAt: null, result: null, subject: w.subject.slice(0, 200), dueDate: asDate(w.dueDate) } });
+      result.created += 1;
+      freshDue.push(w.dueDate);
+      continue;
+    }
     await prisma.commercial_Activity.create({ data: {
       companyId: contract.companyId, customerId: contract.customerId, proposalId: contract.proposalId, autoKey: w.key, type: 'tarefa',
       subject: w.subject.slice(0, 200), dueDate: asDate(w.dueDate), userId: contract.sellerId ?? order?.responsibleUserId ?? null,

@@ -219,6 +219,21 @@ describe('Boletim de medição por avanço (e2e)', () => {
     // criar à mão, a qualquer hora, com o período e as parcelas que o usuário quiser
     const manual = (await api().post(base).set(h).send({ periodEnd: soon, installmentIds: [first.id, second.id], notes: 'Medição pedida pelo cliente' }).expect(201)).body;
     expect(manual).toMatchObject({ status: 'rascunho', auto: false, installmentIds: [first.id, second.id], value: Math.round((first.value + second.value) * 100) / 100 });
+
+    // medição combinada para daqui a 2 dias; o boletim enviado que a alcança cumpre a data e ela sai da venda
+    const inTwo = addDays(brToday(), 2);
+    await api().put(`${base}/next`).set(h).send({ date: inTwo }).expect(200);
+    expect((await reminders(company.id, contract.id)).find((t) => t.autoKey === `bm:${contract.id}:combinada:${inTwo}`)).toMatchObject({ doneAt: null });
+    const sentNow = (await api().patch(`${base}/${manual.id}/status`).set(h).send({ status: 'enviada' }).expect(200)).body;
+    expect(sentNow).toMatchObject({ status: 'enviada', agreedDone: inTwo });
+    expect((await api().get(base).set(h).expect(200)).body).toMatchObject({ nextMeasurementAt: null });
+    expect((await reminders(company.id, contract.id)).find((t) => t.autoKey === `bm:${contract.id}:combinada:${inTwo}`)?.doneAt).not.toBeNull();
+
+    // uma data combinada depois do envio é uma medição nova: avisa e deixa outro rascunho pronto
+    await api().put(`${base}/next`).set(h).send({ date: soon }).expect(200);
+    expect((await reminders(company.id, contract.id)).find((t) => t.autoKey === `bm:${contract.id}:combinada:${soon}` && !t.doneAt)).toBeTruthy();
+    list = (await api().get(base).set(h).expect(200)).body.measurements;
+    expect(list.map((m: any) => [m.status, m.auto])).toEqual(expect.arrayContaining([['enviada', false], ['rascunho', true]]));
   });
 
   it('só vale para venda de serviço por parcelas', async () => {
