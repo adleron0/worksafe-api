@@ -51,6 +51,8 @@ export interface BlockData {
   kind?: 'servico' | 'treinamento' | 'locacao';
   /** locação: como é cobrada, em uma frase (no lugar das parcelas) */
   rentalSummary?: string | null;
+  /** a proposta escondeu a data de emissão e a validade (interruptor no passo Documento) */
+  hideValidity?: boolean;
 }
 
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
@@ -86,7 +88,8 @@ const PRINT = '-webkit-print-color-adjust:exact;print-color-adjust:exact';
 export function coverBlock(d: BlockData): string {
   const color = d.brand.color, on = textOn(color);
   const meta = [
-    ['Proposta', d.number], ['Data', dateLong(d.date)], ['Válida até', d.validUntil ? dateBr(d.validUntil) : 'a combinar'],
+    ['Proposta', d.number],
+    ...(d.hideValidity ? [] : [['Data', dateLong(d.date)], ['Válida até', d.validUntil ? dateBr(d.validUntil) : 'a combinar']]),
     ...(d.seller.name ? [['Responsável', d.seller.name]] : []),
   ];
   const logo = d.brand.logoUrl
@@ -121,10 +124,10 @@ export function summaryBlock(d: BlockData): string {
   const item = (label: string, value: string) => `<div style="flex:1 1 150px;min-width:0"><div style="font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#555">${esc(label)}</div><div style="font-size:15px;font-weight:700;color:#111">${value}</div></div>`;
   return `<div data-block="resumo">${card(color, `<div style="display:flex;flex-wrap:wrap;gap:16px 24px">`
     + item('O que', esc(d.title))
-    + (d.workDays ? item('Prazo de execução', `${d.workDays} dia${d.workDays === 1 ? '' : 's'} útei${d.workDays === 1 ? 'l' : 's'}`) : '')
+    + (d.workDays ? item('Prazo de execução', `${d.workDays} dia${d.workDays === 1 ? '' : 's'} ${d.workDays === 1 ? 'útil' : 'úteis'}`) : '')
     + item('Investimento', money(d.total))
     + item('Pagamento', esc(paymentSummary(d)))
-    + item('Proposta válida até', esc(d.validUntil ? dateBr(d.validUntil) : 'a combinar'))
+    + (d.hideValidity ? '' : item('Proposta válida até', esc(d.validUntil ? dateBr(d.validUntil) : 'a combinar')))
     + `</div>`)}</div>`;
 }
 
@@ -241,7 +244,7 @@ export function nextStepsBlock(d: BlockData): string {
     + steps.map(([title, text], index) => `<div style="display:flex;gap:14px;align-items:flex-start;margin:0 0 12px">`
       + `<div style="flex:0 0 34px;height:34px;border-radius:50%;background:${color};color:${on};font:800 16px/34px system-ui,sans-serif;text-align:center;${PRINT}">${index + 1}</div>`
       + `<div style="min-width:0"><div style="font-weight:700;color:#111">${title}</div><div style="font-size:14px;color:#444">${text}</div></div></div>`).join('')
-    + (d.validUntil ? `<div style="font-size:14px;color:#111;margin-top:6px">Os valores e as condições desta proposta valem até <strong>${dateBr(d.validUntil)}</strong>.</div>` : '')
+    + (d.validUntil && !d.hideValidity ? `<div style="font-size:14px;color:#111;margin-top:6px">Os valores e as condições desta proposta valem até <strong>${dateBr(d.validUntil)}</strong>.</div>` : '')
     + (contact ? `<div style="font-size:14px;color:#444;margin-top:4px">Dúvidas? ${contact}</div>` : '')
     + `</div>`;
 }
@@ -295,9 +298,8 @@ export function customerBlock(d: BlockData): string {
 
 export function infoBlock(d: BlockData): string {
   const rows: Array<[string, string]> = [
-    ['Proposta emitida em', dateBr(d.date)],
-    ['Validade da proposta', d.validUntil ? `até ${dateBr(d.validUntil)}` : 'a combinar'],
-    ...(d.workDays ? [['Prazo de execução', `${d.workDays} dia${d.workDays === 1 ? '' : 's'} útei${d.workDays === 1 ? 'l' : 's'}`] as [string, string]] : []),
+    ...(d.hideValidity ? [] : [['Proposta emitida em', dateBr(d.date)], ['Validade da proposta', d.validUntil ? `até ${dateBr(d.validUntil)}` : 'a combinar']] as Array<[string, string]>),
+    ...(d.workDays ? [['Prazo de execução', `${d.workDays} dia${d.workDays === 1 ? '' : 's'} ${d.workDays === 1 ? 'útil' : 'úteis'}`] as [string, string]] : []),
     ...(d.seller.name ? [['Vendedor', d.seller.name.toUpperCase()] as [string, string]] : []),
   ];
   return `<div data-block="informacoes" style="${SMALL};margin:0 0 14px">${rows.map(([label, value]) => `${esc(label)}: <span style="color:#111">${esc(value)}</span>`).join('<br>')}</div>`;

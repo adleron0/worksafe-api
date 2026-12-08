@@ -10,6 +10,7 @@ import { ContractService } from './contract.service';
 import { installmentValues, installmentsProblem, workMarksProblem } from './installments';
 import { ProposalImage, Schedule } from './document.blocks';
 import { DocumentData, DocumentService, ITEMS_MODES, ItemsMode, VARIABLES, renderDocument, sanitizeBody, sha256 } from './document.service';
+import { HiddenDate, parseHiddenDates } from './document.render';
 import { computeBase, price, PriceInput, PriceItemInput, PriceResult, PricingError, professionalCost, resolveRentalTax, resolveTax, round2 } from './pricing/engine';
 import { RentalError, RentalLine, RentPeriod, rentalCost, rentalDefaultsOf, rentalLine } from './pricing/rental';
 import { loadRentalItems } from './rental.items';
@@ -20,6 +21,7 @@ type Body = Record<string, any>;
 type Tx = Prisma.TransactionClient;
 import { proposalsVisibleTo } from './ownership';
 import { claimProposal } from './locks';
+import { stageForNew } from './stage.service';
 
 export interface Actor { userId: number; companyId: number; canSeeCosts: boolean; seesAll: boolean }
 
@@ -128,6 +130,8 @@ export interface Draft {
   costBaseId: number | null;
   /** documento: cópia editável do modelo, termos escolhidos e formato da tabela de itens */
   templateId: number | null; documentBody: string | null; itemsMode: ItemsMode; termIds: number[];
+  /** datas escondidas do cliente no documento (validade, prazo, vencimentos) */
+  hiddenDates: HiddenDate[];
   /** fotos e desenhos da proposta, com descrição e marcações */
   images: ProposalImage[];
   /** cronograma em etapas (opcional) */
@@ -313,6 +317,7 @@ export class ProposalService {
       documentBody: 'documentBody' in body ? (sanitizeBody(body.documentBody) || null) : keep?.documentBody ?? null,
       itemsMode: (ITEMS_MODES.includes(body.itemsMode) ? body.itemsMode : keep?.itemsMode ?? 'detalhado') as ItemsMode,
       termIds: Array.isArray(body.termIds) ? body.termIds.map(Number).filter((id: number) => Number.isInteger(id) && id > 0).slice(0, 40) : keep?.termIds ?? [],
+      hiddenDates: parseHiddenDates('hiddenDates' in body ? body.hiddenDates : keep?.hiddenDates),
       images: 'images' in body ? this.documents.parseImages(body.images) : this.documents.parseImages(keep?.images ?? []),
       schedule: this.documents.parseSchedule('schedule' in body ? body.schedule : keep?.schedule),
       // locação é cobrada por medição: parcelas não se aplicam
@@ -554,6 +559,7 @@ export class ProposalService {
       dealDiscount: Number(row.dealDiscount),
       costBaseId: row.costBaseId,
       templateId: row.templateId, documentBody: row.documentBody, itemsMode: (ITEMS_MODES.includes(row.itemsMode as ItemsMode) ? row.itemsMode : 'detalhado') as ItemsMode, termIds: row.termIds,
+      hiddenDates: parseHiddenDates(row.hiddenDates),
       images: this.documents.parseImages(row.images ?? []),
       schedule: this.documents.parseSchedule(row.schedule),
       rental: row.kind === 'locacao' ? rentalTermsOf(row.rental, (row.items.find((item) => item.type === 'locacao_cliente')?.extra ?? undefined) as Record<string, unknown> | undefined) : null,
@@ -633,6 +639,8 @@ export class ProposalService {
       editable, canSeeCosts: actor.canSeeCosts, customer: row.customer,
       deal: row.dealId ? await this.prisma.commercial_Deal.findUnique({ where: { id: row.dealId }, select: { id: true, number: true, title: true } }) : null,
       sentAt: row.sentAt, decidedAt: row.decidedAt, statusNote: row.statusNote, createdAt: row.createdAt, updatedAt: row.updatedAt,
+      // CRM: etapa do funil e a aprovação dela (separadas da situação)
+      stage: await this.stageInfo(row, actor.userId),
       // só interessa avisar quando ainda dá para recalcular
       baseOutdated: editable ? !(await this.commercial.snapshotIsCurrent(row.companyId, snapshot, row.taxRegime, row.costBaseId)) : false,
       baseCapturedAt: snapshot.capturedAt,
@@ -651,6 +659,23 @@ export class ProposalService {
       availability: editable || ['enviada', 'visualizada'].includes(row.status) ? await this.availabilityOf(row.companyId, draft) : null,
       draft: actor.canSeeCosts ? draft : this.hideMargins(draft),
       calc: this.view(draft, result, snapshot, actor),
+    };
+  }
+
+  /** Etapa do funil da proposta, com a aprovação (quem aprovou, quando) e quem pode aprovar. */
+  private async stageInfo(row: ProposalRow, userId: number) {
+    if (!row.stageId) return null;
+    const stage = await this.prisma.commercial_Stage.findFirst({ where: { id: row.stageId }, select: { id: true, name: true, color: true, requiresApproval: true, approverIds: true } });
+    if (!stage) return null;
+    const ids = [row.stageApprovedByUserId, row.stageMovedByUserId, ...stage.approverIds].filter((id): id is number => !!id);
+    const users = ids.length ? await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } }) : [];
+    const name = (id: number | null) => (id ? users.find((user) => user.id === id)?.name ?? null : null);
+    return {
+      id: stage.id, name: stage.name, color: stage.color, requiresApproval: stage.requiresApproval, approval: row.stageApproval,
+      approvers: stage.approverIds.map((id) => name(id)).filter(Boolean),
+      movedAt: row.stageMovedAt, movedBy: name(row.stageMovedByUserId), approvedAt: row.stageApprovedAt, approvedBy: name(row.stageApprovedByUserId),
+      // quem vê a tela pode decidir? (a permissão de aprovar a tela confere; a API confere tudo de novo)
+      youMayDecide: row.sellerId !== userId && row.createdByUserId !== userId && (!stage.approverIds.length || stage.approverIds.includes(userId)),
     };
   }
 
@@ -724,7 +749,7 @@ export class ProposalService {
         items: section.items.map((item, i) => {
           const days = item.workDays ?? draft.workDays;
           const detail = item.type === 'mao_de_obra'
-            ? [days ? `${days} dia${days === 1 ? '' : 's'} útei${days === 1 ? 'l' : 's'}` : '', item.night ? 'noturno' : '', item.weekend ? 'inclui fim de semana/feriado' : ''].filter(Boolean).join(' · ')
+            ? [days ? `${days} dia${days === 1 ? '' : 's'} ${days === 1 ? 'útil' : 'úteis'}` : '', item.night ? 'noturno' : '', item.weekend ? 'inclui fim de semana/feriado' : ''].filter(Boolean).join(' · ')
             : item.type === 'locacao_cliente'
               ? `${draft.rental?.untilReturn ? 'até a devolução, previsão de ' : ''}${item.extra?.periods ?? 1} ${({ dia: 'dia(s)', semana: 'semana(s)', mes: 'mês(es)' } as Record<string, string>)[item.extra?.period ?? 'mes']} de locação${item.extra?.closed ? ', período fechado' : ''} · entregue inspecionado`
             : item.type === 'treinamento'
@@ -745,7 +770,7 @@ export class ProposalService {
         addressLines: addressLines([customer?.street, customer?.number, customer?.complement], customer?.neighborhood, customer?.city?.name, customer?.state?.uf, customer?.zipcode),
       },
       contactName: draft.contactName, contactEmail: draft.contactEmail, contactPhone: draft.contactPhone, sellerName: seller?.name ?? null, number, title: draft.title, description: draft.description,
-      date, validUntil: draft.validUntil, workDays: draft.workDays, total, sections,
+      date, validUntil: draft.validUntil, workDays: draft.workDays, total, sections, hidden: draft.hiddenDates,
       brand, images: draft.images, schedule: draft.schedule, kind: draft.kind, seller: { name: seller?.name ?? null, email: seller?.email ?? null, phone: seller?.phone ?? null },
       installments: draft.installments.map((inst, index) => ({ description: inst.description, value: values[index], dueRule: inst.dueRule, dueDate: inst.dueDate, dueDays: inst.dueDays, workPercent: inst.workPercent ?? null })),
       depositTerms: draft.depositRate > 0 && draft.installments.length
@@ -936,7 +961,7 @@ export class ProposalService {
       this.prisma.commercial_Proposal.findMany({
         where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: page * limit, take: limit,
         select: { id: true, number: true, revision: true, kind: true, entityId: true, status: true, title: true, total: true, validUntil: true, createdAt: true, sentAt: true,
-          inactiveAt: true, sellerId: true, createdByUserId: true, dealId: true, customer: { select: { id: true, name: true } } },
+          inactiveAt: true, sellerId: true, createdByUserId: true, dealId: true, stageId: true, stageApproval: true, stage: { select: { name: true } }, customer: { select: { id: true, name: true } } },
       }),
       this.prisma.commercial_Proposal.count({ where }),
       this.prisma.commercial_Proposal.groupBy({ by: ['status'], where: scope, _count: { _all: true }, _sum: { total: true } }),
@@ -1016,6 +1041,8 @@ export class ProposalService {
     const created = await tx.commercial_Proposal.create({ data: {
       companyId: actor.companyId, ...numbering, kind: draft.kind, customerId: draft.customerId, title: draft.title,
       referenceDate: asDate(draft.referenceDate), snapshot: {}, createdByUserId: actor.userId || null,
+      // CRM: nasce na primeira etapa do funil
+      ...(await stageForNew(tx, actor.companyId, actor.userId)),
     } });
     await this.persist(tx, actor.companyId, created.id, draft, snapshot, result);
     return { id: created.id, number: created.number };
@@ -1071,6 +1098,8 @@ export class ProposalService {
         companyId: actor.companyId, ...numbering, kind: draft.kind, customerId: draft.customerId,
         title: revisionOf ? draft.title : `${draft.title} (cópia)`.slice(0, 200),
         referenceDate: asDate(draft.referenceDate), snapshot: {}, createdByUserId: actor.userId || null, dealId: revisionOf ? revisionOf.dealId : null,
+        // CRM: a revisão fica na etapa da versão revisada; a cópia começa no início do funil
+        ...(await stageForNew(tx, actor.companyId, actor.userId, revisionOf ? { stageId: revisionOf.stageId } : undefined)),
       } });
       await this.persist(tx, actor.companyId, created.id, { ...draft, title: revisionOf ? draft.title : `${draft.title} (cópia)`.slice(0, 200) }, snapshot, result);
       return created.id;

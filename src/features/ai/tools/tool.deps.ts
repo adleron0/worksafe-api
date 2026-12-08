@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ActivityService } from 'src/features/commercial/activity.service';
 import { PipelineService } from 'src/features/commercial/pipeline.service';
 import { ProposalService } from 'src/features/commercial/proposal.service';
+import { CommercialStageService } from 'src/features/commercial/stage.service';
 import { EmployeeActivityService } from 'src/features/hr/activity.service';
 import { EmployeeDocumentService } from 'src/features/hr/document.service';
 import { EmployeeService } from 'src/features/hr/employee.service';
@@ -50,6 +51,7 @@ export class ToolDeps {
   constructor(
     readonly prisma: PrismaService,
     readonly proposals: ProposalService,
+    readonly stages: CommercialStageService,
     readonly activities: ActivityService,
     readonly pipeline: PipelineService,
     readonly orders: ServiceOrderService,

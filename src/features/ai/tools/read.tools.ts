@@ -81,6 +81,7 @@ export const READ_TOOLS: ToolDefinition[] = [
         propostas: out.rows.map((row: any) => ({
           id: row.id, numero: row.number, revisao: row.revision, tipo: row.kind, situacao: row.status, titulo: row.title, cliente: row.customer?.name ?? null,
           total: money(row.total), validade: row.validUntil, vencida: row.expired, vendedor: row.seller, enviadaEm: iso(row.sentAt),
+          etapaDoFunil: row.stage?.name ?? null, aguardandoAprovacao: row.stageApproval === 'pendente',
           proximoRetorno: row.followUp?.next ?? null, link: `/comercial/propostas/${row.id}`,
         })),
       };
@@ -108,6 +109,7 @@ export const READ_TOOLS: ToolDefinition[] = [
       return {
         ...(inactiveAt ? { excluida: true, aviso: `Esta proposta foi EXCLUÍDA em ${iso(inactiveAt)}: não ofereça enviar, editar nem mudar a situação; diga que ela foi excluída.` } : {}),
         id: row.id, numero: row.number, revisao: row.revision, tipo: row.kind, situacao: row.status, titulo: row.title,
+        etapaDoFunil: row.stage ? { nome: row.stage.name, aprovacao: row.stage.approval ?? null, aprovadaPor: row.stage.approvedBy ?? null } : null,
         cliente: row.customer ? { id: row.customer.id, nome: row.customer.name } : row.customerId,
         contato: { nome: row.contactName ?? null, email: row.contactEmail ?? null },
         validade: row.validUntil ?? null, prazoDiasUteis: row.workDays ?? null, descricao: text(row.description, 600) || null,

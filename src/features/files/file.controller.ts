@@ -183,8 +183,8 @@ export class RecordFileController {
   /** Renomear ou corrigir a observação (arquivo de registro não muda de lugar). */
   @Put('files/:id')
   updateFile(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) {
-    const { name, notes } = (body ?? {}) as { name?: unknown; notes?: unknown };
-    return this.files.updateFile(actorOf(req), id, { ...(name !== undefined ? { name } : {}), ...(notes !== undefined ? { notes } : {}) });
+    const { name, notes, clientVisible } = (body ?? {}) as { name?: unknown; notes?: unknown; clientVisible?: unknown };
+    return this.files.updateFile(actorOf(req), id, { ...(name !== undefined ? { name } : {}), ...(notes !== undefined ? { notes } : {}), ...(clientVisible !== undefined ? { clientVisible } : {}) });
   }
 
   @Delete('files/:id')

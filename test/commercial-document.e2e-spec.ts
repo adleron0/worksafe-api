@@ -160,7 +160,7 @@ describe('Comercial — documento, link público e aceite (e2e)', () => {
     expect(sentProposal.draft.documentBody).toContain('{{tabela_itens}}');
 
     const view = (await api().get(pub(sentProposal.publicKey)).set('User-Agent', 'Navegador de teste').set('X-Forwarded-For', '203.0.113.9, 10.0.0.1').expect(200)).body;
-    expect(Object.keys(view).sort()).toEqual(['accepted', 'canDecide', 'codeEmail', 'company', 'contact', 'hash', 'html', 'number', 'requiresCode', 'status', 'title', 'total', 'validUntil']);
+    expect(Object.keys(view).sort()).toEqual(['accepted', 'attachments', 'canDecide', 'codeEmail', 'company', 'contact', 'hash', 'html', 'number', 'requiresCode', 'status', 'title', 'total', 'validUntil']);
     expect(view).toMatchObject({ number: sentProposal.number, status: 'visualizada', canDecide: true, requiresCode: false, hash: sentProposal.documentHash, accepted: null });
     expect(view.html).toContain('20.589,11');
     const raw = JSON.stringify(view);

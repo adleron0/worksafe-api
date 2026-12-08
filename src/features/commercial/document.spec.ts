@@ -94,6 +94,47 @@ describe('Documento da proposta', () => {
     expect(renderDocument('<h2>A</h2><h2>B</h2>', data, [], 'detalhado')).toBe('<h2>A</h2><h2>B</h2>');
   });
 
+  it('datas escondidas: some a linha inteira, o prazo dos itens e a coluna de vencimento', () => {
+    const body = '<h2>3. Prazo de execução</h2><p>Prazo estimado de {{prazo.dias}} dias úteis.</p><h2>4. Condições</h2><p>{{condicoes_pagamento}}</p>'
+      + '<h2>5. Validade</h2><p>Esta proposta é válida até {{proposta.validade}}.</p><h2>6. Itens</h2><p>Emitida em {{proposta.data}}</p><p>{{tabela_itens}}</p>';
+    const all = renderDocument(body, { ...data, hidden: ['validade', 'prazo', 'vencimentos'] }, [], 'detalhado');
+    expect(all).not.toContain('válida até');
+    expect(all).not.toContain('Emitida em');
+    expect(all).not.toContain('Prazo estimado');
+    expect(all).not.toContain('3. Prazo de execução'); // o título que ficou sem texto também sai
+    expect(all).not.toContain('5. Validade');
+    expect(all).not.toContain('dias úteis');
+    expect(all).not.toContain('Vencimento');
+    expect(all).not.toContain('10/03/2027');
+    expect(all).toContain('4. Condições');
+    expect(all).toContain('Entrada');
+    expect(all).toContain('Alpinista N1');
+    // sem nada escondido, tudo continua igual
+    const none = renderDocument(body, data, [], 'detalhado');
+    expect(none).toContain('válida até 14/12/2026');
+    expect(none).toContain('Prazo estimado de 22 dias úteis');
+    expect(none).toContain('em 10/03/2027');
+    // só a validade: o prazo fica
+    const validity = renderDocument(body, { ...data, hidden: ['validade'] }, [], 'detalhado');
+    expect(validity).not.toContain('válida até');
+    expect(validity).toContain('Prazo estimado de 22 dias úteis');
+  });
+
+  it('datas escondidas nos blocos da identidade (capa, resumo, informações, cronograma)', () => {
+    const brand: DocumentData['brand'] = { color: '#149E5E', logoUrl: null, tagline: '', about: '', highlights: [], differentials: [], testimonials: [], phone: '', email: '', website: '', address: '' };
+    const schedule = { unit: 'dia' as const, steps: [{ title: 'Montagem', start: 1, duration: 3 }] };
+    const body = '<p>{{capa}}</p><p>{{resumo}}</p><p>{{informacoes}}</p><p>{{cronograma}}</p>';
+    const shown = renderDocument(body, { ...data, brand, schedule }, [], 'detalhado');
+    expect(shown).toContain('Válida até');
+    expect(shown).toContain('Prazo de execução');
+    expect(shown).toContain('Montagem');
+    const hidden = renderDocument(body, { ...data, brand, schedule, hidden: ['validade', 'prazo'] }, [], 'detalhado');
+    expect(hidden).not.toMatch(/[Vv]álida até|Validade da proposta|emitida em/);
+    expect(hidden).not.toContain('Prazo de execução');
+    expect(hidden).not.toContain('Montagem');
+    expect(hidden).toContain('PC-2026-0001');
+  });
+
   it('CPF', () => {
     expect(validCpf('529.982.247-25')).toBe(true);
     expect(validCpf('52998224724')).toBe(false);

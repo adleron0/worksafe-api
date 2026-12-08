@@ -96,6 +96,7 @@ import { CommercialController } from 'src/features/commercial/commercial.control
 import { ProposalController } from 'src/features/commercial/proposal.controller';
 import { ActivityController } from 'src/features/commercial/activity.controller';
 import { PipelineController } from 'src/features/commercial/pipeline.controller';
+import { CommercialStageController } from 'src/features/commercial/stage.controller';
 import { DashboardController } from 'src/features/dashboard/dashboard.controller';
 import { DashboardModule } from 'src/features/dashboard/module';
 import { DailyReportController, PublicServiceOrderController, ServiceOrderController } from 'src/features/operations/service-order.controller';
@@ -293,6 +294,7 @@ export const crudExtraControllers = [
   PublicDealController,
   ActivityController,
   PipelineController,
+  CommercialStageController,
   DashboardController,
   ServiceOrderController,
   PublicServiceOrderController,

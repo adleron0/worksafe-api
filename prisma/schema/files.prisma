@@ -47,6 +47,8 @@ model File_Item {
   mimeType String @db.VarChar(150)
   size     BigInt
   notes    String? @db.VarChar(500)
+  // arquivo de proposta que o cliente vê e baixa pela página da proposta (desligado por padrão)
+  clientVisible Boolean @default(false)
 
   // vencimento (opcional): direto no arquivo ou sugerido pelo tipo de documento
   typeId     Int?

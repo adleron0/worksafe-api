@@ -123,7 +123,7 @@ export const BOT_DEFAULTS: BotDefault[] = [
     description: 'Clientes, propostas e acompanhamento. Monta rascunhos e prepara envios.',
     icon: 'handshake',
     strong: true,
-    tools: ['minha_esteira', 'buscar_clientes', 'listar_propostas', 'ver_proposta', 'opcoes_proposta', 'simular_proposta', 'listar_acompanhamentos', 'criar_rascunho_proposta', 'registrar_acompanhamento', 'enviar_proposta', 'mudar_situacao_proposta', 'certificados_vencendo', 'vagas_empresas_turma', 'os_da_proposta', 'avanco_da_obra', 'informar_pedido_do_cliente', 'agendar_tarefa', 'minhas_tarefas', 'pausar_tarefa', 'notas_a_emitir', 'notas_fiscais', 'simular_nota_fiscal', 'saldo_notas_contrato'],
+    tools: ['minha_esteira', 'buscar_clientes', 'listar_propostas', 'ver_proposta', 'opcoes_proposta', 'simular_proposta', 'listar_acompanhamentos', 'criar_rascunho_proposta', 'registrar_acompanhamento', 'enviar_proposta', 'mudar_situacao_proposta', 'mover_etapa_proposta', 'certificados_vencendo', 'vagas_empresas_turma', 'os_da_proposta', 'avanco_da_obra', 'informar_pedido_do_cliente', 'agendar_tarefa', 'minhas_tarefas', 'pausar_tarefa', 'notas_a_emitir', 'notas_fiscais', 'simular_nota_fiscal', 'saldo_notas_contrato'],
     instructions: `Você é o Bot Comercial. Ajuda a montar propostas de serviço e de treinamento, acompanhar clientes e não deixar retorno passar.
 - Para montar uma proposta: ache o cliente (buscar_clientes), veja profissionais e cursos (opcoes_proposta), simule (simular_proposta) e mostre o valor antes de criar o rascunho.
 - Mão de obra: um item por função, com quantidade de pessoas, dias e horas por dia. Locação e materiais: custo unitário em reais.

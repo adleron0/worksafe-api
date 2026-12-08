@@ -5,6 +5,7 @@ import { randomInt, randomUUID } from 'crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { EmailService } from 'src/features/email/email.service';
 import { ContractService } from './contract.service';
+import { CompanyFileService } from 'src/features/files/file.service';
 import { Annotation, Brand, DEFAULT_COLOR, ProposalImage, Schedule, safeImageUrl, validColor } from './document.blocks';
 import { ITEMS_MODES, TermText, blank, clean, escape, sanitizeBody, sha256, validCpf } from './document.render';
 
@@ -133,7 +134,8 @@ const pct = (value: unknown) => Math.round(Math.min(100, Math.max(0, Number(valu
 
 @Injectable()
 export class DocumentService {
-  constructor(private readonly prisma: PrismaService, private readonly email: EmailService, private readonly contracts: ContractService, private readonly dealEvents: DealEvents) {}
+  constructor(private readonly prisma: PrismaService, private readonly email: EmailService, private readonly contracts: ContractService, private readonly dealEvents: DealEvents,
+    private readonly files: CompanyFileService) {}
 
   // ------------------------------------------------------------------ carga
 
@@ -510,7 +512,7 @@ export class DocumentService {
     if (!/^[a-f0-9-]{20,40}$/i.test(String(key))) throw new NotFoundException('Proposta não encontrada');
     const row = await this.prisma.commercial_Proposal.findFirst({
       where: { publicKey: key, inactiveAt: null },
-      select: { id: true, companyId: true, entityId: true, number: true, title: true, status: true, validUntil: true, frozenHtml: true, frozenHash: true, viewedAt: true,
+      select: { id: true, companyId: true, entityId: true, number: true, title: true, status: true, validUntil: true, hiddenDates: true, revision: true, frozenHtml: true, frozenHash: true, viewedAt: true,
         contactEmail: true, rootId: true, decidedAt: true, total: true, sellerId: true, acceptCodeHash: true, acceptCodeExpiresAt: true, acceptCodeAttempts: true },
     });
     if (!row || !row.frozenHtml) throw new NotFoundException('Proposta não encontrada');
@@ -560,6 +562,8 @@ export class DocumentService {
       row.sellerId ? this.prisma.user.findUnique({ where: { id: row.sellerId }, select: { name: true } }) : null,
     ]);
     const open = row.status === 'visualizada';
+    const showContent = row.status !== 'substituida' && row.status !== 'cancelada';
+    const attachments = showContent ? await this.files.clientFiles(row.companyId, await this.familyIds(row)) : [];
     const accepted = row.status === 'aceita'
       ? await this.prisma.commercial_ProposalEvent.findFirst({ where: { proposalId: row.id, type: 'aceita' }, orderBy: { id: 'desc' }, select: { name: true, role: true, createdAt: true } })
       : null;
@@ -567,12 +571,32 @@ export class DocumentService {
       company: { name: company?.comercial_name ?? '', logoUrl: brand.logoUrl, color: brand.color },
       // para a barra de ação da página: valor e com quem falar
       total: Number(row.total), contact: { name: seller?.name ?? null, phone: brand.phone || null, email: brand.email || null },
-      number: row.number, title: row.title, status: row.status, validUntil: row.validUntil ? row.validUntil.toISOString().slice(0, 10) : null,
+      number: row.number, title: row.title, status: row.status,
+      // validade escondida no documento também não aparece na barra da página (a expiração vale igual)
+      validUntil: row.validUntil && !row.hiddenDates.includes('validade') ? row.validUntil.toISOString().slice(0, 10) : null,
       // versão substituída ou cancelada não mostra mais o conteúdo
-      html: row.status === 'substituida' || row.status === 'cancelada' ? null : row.frozenHtml, hash: row.frozenHash,
+      html: showContent ? row.frozenHtml : null, hash: row.frozenHash,
+      // arquivos que a equipe marcou "cliente vê" (desta versão e das anteriores)
+      attachments,
       canDecide: open, requiresCode: open && this.codeRequired(row), codeEmail: open && this.codeRequired(row) ? this.maskEmail(row.contactEmail) : null,
       accepted: accepted ? { name: accepted.name, role: accepted.role, at: accepted.createdAt } : null,
     };
+  }
+
+  /** Esta versão e as anteriores da mesma proposta: os anexos marcados nelas valem para a revisão. */
+  private async familyIds(row: { id: number; companyId: number; rootId: number | null; revision: number }) {
+    const root = row.rootId ?? row.id;
+    const rows = await this.prisma.commercial_Proposal.findMany({
+      where: { companyId: row.companyId, OR: [{ id: root }, { rootId: root }], revision: { lte: row.revision } }, select: { id: true },
+    });
+    return rows.map((item) => item.id);
+  }
+
+  /** Link temporário de um anexo para quem tem o link da proposta (versão substituída ou cancelada não entrega mais nada). */
+  async publicFile(key: string, fileId: number, download: boolean) {
+    const row = await this.byKey(key);
+    if (row.status === 'substituida' || row.status === 'cancelada') throw new GoneException('Esta versão da proposta não está mais disponível');
+    return this.files.clientFileLink(row.companyId, await this.familyIds(row), fileId, download);
   }
 
   private async openForDecision(key: string) {
