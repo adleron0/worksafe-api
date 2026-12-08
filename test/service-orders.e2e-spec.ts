@@ -198,6 +198,45 @@ describe('Operação — ordem de serviço (e2e)', () => {
     expect(company.id).toBeTruthy();
   });
 
+  it('responsável: quem da equipe tem usuário pode ser escolhido; sem usuário, a API diz por quê', async () => {
+    const { h, proposal, company } = await cenario();
+    const id = (await aceitar(h, proposal.id, { customerOrderNumber: '1' })).contract.serviceOrder.id as number;
+    const db = testDb();
+    const joaoUser = await makeSeller(company.id, { name: 'João Encarregado', isSeller: false });
+    const joao = await db.hr_Employee.create({ data: { companyId: company.id, name: 'João Encarregado', userId: joaoUser.id } });
+    const pedro = await db.hr_Employee.create({ data: { companyId: company.id, name: 'Pedro Alpinista' } });
+    await api().put(`/service-orders/${id}`).set(h).send({ team: [{ employeeId: joao.id, role: 'Encarregado' }, { employeeId: pedro.id, role: 'Alpinista N1' }, { name: 'Zé', role: 'Ajudante' }] }).expect(200);
+
+    // sem a OS, as opções são as de sempre; com ela, a equipe vem separada por quem tem usuário
+    expect((await api().get('/service-orders/options').set(h).expect(200)).body.responsibles).toBeUndefined();
+    const options = async () => (await api().get('/service-orders/options').query({ orderId: id }).set(h).expect(200)).body.responsibles;
+    expect(await options()).toEqual({
+      team: [{ userId: joaoUser.id, name: 'João Encarregado', role: 'Encarregado', employeeId: joao.id }],
+      withoutUser: [{ name: 'Pedro Alpinista', role: 'Alpinista N1', employeeId: pedro.id }, { name: 'Zé', role: 'Ajudante', employeeId: null }],
+    });
+
+    // pelo funcionário: sem usuário não dá, e a mensagem diz o que fazer
+    const semUsuario = await api().put(`/service-orders/${id}`).set(h).send({ responsibleEmployeeId: pedro.id }).expect(400);
+    expect(semUsuario.body.message).toMatch(/Pedro Alpinista não tem usuário ativo/);
+    await api().put(`/service-orders/${id}`).set(h).send({ responsibleEmployeeId: 999999 }).expect(400);
+    expect((await api().put(`/service-orders/${id}`).set(h).send({ responsibleEmployeeId: joao.id }).expect(200)).body.responsible).toEqual({ id: joaoUser.id, name: 'João Encarregado' });
+
+    // o login ligado depois da escala já conta: Pedro passa a poder ser escolhido
+    const pedroUser = await makeSeller(company.id, { name: 'Pedro Alpinista', isSeller: false });
+    await db.hr_Employee.update({ where: { id: pedro.id }, data: { userId: pedroUser.id } });
+    expect((await options()).team.map((item: any) => item.userId)).toEqual([joaoUser.id, pedroUser.id]);
+    // usuário inativo não serve
+    await db.user.update({ where: { id: pedroUser.id }, data: { inactiveAt: new Date() } });
+    expect((await options()).team.map((item: any) => item.userId)).toEqual([joaoUser.id]);
+    await api().put(`/service-orders/${id}`).set(h).send({ responsibleEmployeeId: pedro.id }).expect(400);
+
+    // o responsável vê a OS mesmo sem a permissão de ver todas
+    const joaoToken = { Authorization: `Bearer ${jwt.sign({ data: encryptPayload({ sub: joaoUser.id, companyId: company.id, permissions: ['list_ordens_de_servico'], profile: 'admin' }) }, { secret: process.env.JWT_ACCESS_SECRET, expiresIn: '5m' })}` };
+    expect((await listar(joaoToken)).rows.map((row: any) => row.id)).toEqual([id]);
+    // de outra empresa: a OS não existe
+    await api().get('/service-orders/options').query({ orderId: id }).set(auth((await makeCompany()).id)).expect(404);
+  });
+
   it('permissões e isolamento entre empresas', async () => {
     const { h, proposal, company } = await cenario();
     const id = (await aceitar(h, proposal.id)).contract.serviceOrder.id as number;
@@ -336,6 +375,68 @@ describe('Operação — ordem de serviço (e2e)', () => {
     await rdo(h, id, { date: TODAY }).expect(400);
     await mover(h, id, { status: 'encerrada' }).expect(200);
     await rdo(h, id, { date: day(-2) }).expect(409);
+  });
+
+  it('RDO: a mesma pessoa em duas obras no mesmo dia vira aviso, sem bloquear', async () => {
+    const { h, id, company, customer } = await emExecucao();
+    const db = testDb();
+    const carlos = await db.hr_Employee.create({ data: { companyId: company.id, name: 'Carlos Lima' } });
+    // segunda obra da mesma empresa, também em execução
+    const professionalId = (await db.commercial_Professional.findFirstOrThrow({ where: { companyId: company.id, name: 'Alpinista N1' } })).id;
+    const second = (await api().post('/commercial/proposals').set(h).send({
+      kind: 'servico', customerId: customer.id, title: 'Pintura do galpão', workDays: 5,
+      sections: [{ title: 'Mão de obra', kind: 'mao_de_obra', margin: 0.2, items: [{ type: 'mao_de_obra', professionalId, quantity: 1 }] }],
+      installments: [{ percent: 1, dueRule: 'dias_apos_conclusao', dueDays: 10, description: 'Fim da obra' }],
+      schedule: { unit: 'dia', steps: [{ title: 'Pintura', start: 1, duration: 5 }] },
+    }).expect(201)).body;
+    await api().patch(`/commercial/proposals/status/${second.id}`).set(h).send({ status: 'enviada' }).expect(200);
+    const otherId = (await aceitar(h, second.id, { customerOrderNumber: '2' })).contract.serviceOrder.id as number;
+    await mover(h, otherId, { status: 'agendada', plannedStart: day(-2) }).expect(200);
+    await mover(h, otherId, { status: 'em_execucao', date: day(-2) }).expect(200);
+    const otherNumber = (await api().get(`/service-orders/${otherId}`).set(h).expect(200)).body.number;
+
+    const pessoa = (name: string, extra: Record<string, unknown> = {}) => ({ name, role: 'Alpinista N1', hours: 8, overtime: 0, ...extra });
+    const here = (await rdo(h, id, { date: day(-1), crew: [pessoa('Carlos Lima', { employeeId: carlos.id }), pessoa('João')] }).expect(201)).body;
+    const findings = async (reportId: number) => (await api().get(`/service-reports/${reportId}/findings`).set(h).expect(200)).body as string[];
+    const clash = (list: string[]) => list.filter((text) => text.includes('no mesmo dia'));
+    expect(clash(await findings(here.id))).toEqual([]);
+
+    // a mesma pessoa no RDO da outra obra no mesmo dia: aceita, e os dois RDOs avisam
+    const there = (await rdo(h, otherId, { date: day(-1), crew: [pessoa('Carlos Lima', { employeeId: carlos.id }), pessoa('joão ')] }).expect(201)).body;
+    expect(clash(await findings(there.id))).toEqual([
+      `Carlos Lima também está no RDO da OS-${YEAR}-0001 no mesmo dia: confira se não está em dois lugares ao mesmo tempo.`,
+      `joão também está no RDO da OS-${YEAR}-0001 no mesmo dia: confira se não está em dois lugares ao mesmo tempo.`,
+    ]);
+    expect(clash(await findings(here.id))).toEqual([
+      `Carlos Lima também está no RDO da ${otherNumber} no mesmo dia: confira se não está em dois lugares ao mesmo tempo.`,
+      `João também está no RDO da ${otherNumber} no mesmo dia: confira se não está em dois lugares ao mesmo tempo.`,
+    ]);
+    // outro dia não conta
+    const other = (await rdo(h, otherId, { date: day(-2), crew: [pessoa('Carlos Lima', { employeeId: carlos.id })] }).expect(201)).body;
+    expect(clash(await findings(other.id))).toEqual([]);
+
+    // partes do dia que não se cruzam (manhã numa, tarde noutra) são legítimas; dia inteiro cruza com qualquer uma
+    await db.service_DailyReport.update({ where: { id: here.id }, data: { shift: 'manha' } });
+    await db.service_DailyReport.update({ where: { id: there.id }, data: { shift: 'tarde' } });
+    expect(clash(await findings(there.id))).toEqual([]);
+    const night = (await rdo(h, id, { date: day(-1), shift: 'noite', crew: [pessoa('Carlos Lima', { employeeId: carlos.id, hours: 2 })] }).expect(201)).body;
+    expect(clash(await findings(night.id))).toEqual([]);
+    await db.service_DailyReport.update({ where: { id: here.id }, data: { shift: 'integral' } });
+    expect(clash(await findings(night.id))).toEqual([`Carlos Lima também está em outro RDO desta OS no mesmo dia: confira se não está em dois lugares ao mesmo tempo.`]);
+    expect(clash(await findings(here.id))).toEqual([
+      `Carlos Lima também está no RDO da ${otherNumber} (tarde) e em outro RDO desta OS (noite) no mesmo dia: confira se não está em dois lugares ao mesmo tempo.`,
+      `João também está no RDO da ${otherNumber} (tarde) no mesmo dia: confira se não está em dois lugares ao mesmo tempo.`,
+    ]);
+  });
+
+  it('lista: obra em 100% não cobra o RDO de hoje', async () => {
+    const { h, id } = await emExecucao();
+    const row = async () => (await listar(h)).rows.find((item: any) => item.id === id).progress;
+    expect((await row()).todayReport).toBe('nenhum');
+    await rdo(h, id, { date: day(-1), crew: [{ name: 'João', role: 'Alpinista N1', hours: 8 }], progress: [{ step: 0, percent: 100 }, { step: 1, percent: 100 }] }).expect(201);
+    expect(await row()).toMatchObject({ done: 100, todayReport: null });
+    // a tela do encarregado mostra o avanço de cada RDO (o cartão do celular)
+    expect((await api().get('/service-reports').set(h).expect(200)).body.rows[0]).toMatchObject({ date: day(-1), done: 100 });
   });
 
   it('RDO: a tela do encarregado lista as obras em andamento; permissões e isolamento', async () => {

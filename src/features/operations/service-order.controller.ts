@@ -69,7 +69,7 @@ export class ServiceOrderController {
   }
 
   @Permissions('list_ordens_de_servico') @Get('options')
-  options(@Req() req: Request) { return this.orders.options(actorOf(req)); }
+  options(@Req() req: Request, @Query('orderId') orderId?: string) { return this.orders.options(actorOf(req), Number(orderId) > 0 ? Number(orderId) : null); }
 
   /** Resultado de todas as obras (orçado × realizado × projeção): só com a permissão de custos. */
   @Permissions('list_ordens_de_servico') @Get('results')

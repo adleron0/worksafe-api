@@ -5,7 +5,8 @@ import { recordFlowEvent } from 'src/common/flow/flow';
 import type { PricingSnapshot } from 'src/features/commercial/commercial.service';
 import { computeBase, professionalCost } from 'src/features/commercial/pricing/engine';
 import { OrderActor, ordersVisibleTo } from './service-order.service';
-import { stepsOn } from './order-schedule';
+import { Schedule, donePercent, stepsOn } from './order-schedule';
+import { shiftOf, shiftsClash } from 'src/features/hr/allocation';
 
 /**
  * RDO — relatório diário de obra.
@@ -268,6 +269,7 @@ export class DailyReportService {
     ]);
     const orderIds = [...new Set([...rows.map((row) => row.orderId), ...running.map((order) => order.id)])];
     const orders = await this.prisma.service_Order.findMany({ where: { id: { in: orderIds } } });
+    const scheduleOf = new Map(orders.map((order) => [order.id, order.schedule as Schedule | null]));
     const customers = await this.prisma.customer.findMany({ where: { id: { in: orders.map((order) => order.customerId) } }, select: { id: true, name: true } });
     const customerName = new Map(customers.map((customer) => [customer.id, customer.name]));
     const orderOf = new Map(orders.map((order) => [order.id, { id: order.id, number: order.number, title: order.title, status: order.status, customer: customerName.get(order.customerId) ?? '' }]));
@@ -277,7 +279,11 @@ export class DailyReportService {
     return {
       today: now,
       running: running.map((order) => ({ ...orderOf.get(order.id)!, startedAt: iso(order.startedAt), plannedEnd: iso(order.plannedEnd), location: order.location, todayReports: todays.filter((report) => report.orderId === order.id) })),
-      rows: rows.map((row) => ({ ...this.brief(row, names), order: orderOf.get(row.orderId) ?? null })),
+      // avanço da obra até aquele RDO (cada RDO guarda o avanço acumulado de todas as etapas): o cartão do celular mostra
+      rows: rows.map((row) => ({
+        ...this.brief(row, names), order: orderOf.get(row.orderId) ?? null,
+        done: donePercent(scheduleOf.get(row.orderId), new Map(((row.progress as unknown as StepProgress[]) ?? []).map((item) => [item.step, item.percent]))),
+      })),
     };
   }
 
@@ -699,6 +705,7 @@ export class DailyReportService {
       const outside = crew.filter((member) => (member.employeeId ? !ids.has(member.employeeId) : !names.has(norm(member.name))));
       if (outside.length) out.push(`Fora da equipe escalada na OS: ${outside.map((member) => member.name).join(', ')}.`);
     }
+    out.push(...(await this.sameDayClashes(row, crew)));
     for (const item of occurrences) {
       if (!item.description?.trim()) out.push(`Ocorrência de ${item.type.replace('_', ' ')} sem descrição.`);
       if (item.type === 'acidente') out.push('Acidente registrado: confira se a CAT e a investigação foram feitas.');
@@ -714,6 +721,36 @@ export class DailyReportService {
       }
     }
     if (row.returnedAt) out.push(`Devolvido para correção: ${row.returnNote}`);
+    return out;
+  }
+
+  /**
+   * Mesma pessoa em outro RDO do mesmo dia, numa parte do dia que se cruza com
+   * esta (dia inteiro cruza com qualquer uma; manhã só com manhã). É só aviso:
+   * meio período em cada obra é legítimo, e quem confere decide. A pessoa é a
+   * mesma pelo cadastro de funcionários, ou pelo nome quando é avulsa.
+   */
+  private async sameDayClashes(row: Service_DailyReport, crew: CrewMember[]): Promise<string[]> {
+    if (!crew.length) return [];
+    const others = await this.prisma.service_DailyReport.findMany({
+      where: { companyId: row.companyId, date: row.date, inactiveAt: null, id: { not: row.id } },
+      select: { orderId: true, shift: true, crew: true }, take: 200,
+    });
+    const clashing = others.filter((other) => shiftsClash(shiftOf(other.shift), shiftOf(row.shift)));
+    if (!clashing.length) return [];
+    const orders = await this.prisma.service_Order.findMany({ where: { id: { in: [...new Set(clashing.map((other) => other.orderId))] } }, select: { id: true, number: true } });
+    const numberOf = new Map(orders.map((order) => [order.id, order.number]));
+    const same = (a: CrewMember, b: CrewMember) => (a.employeeId && b.employeeId ? a.employeeId === b.employeeId : !a.employeeId && !b.employeeId && norm(a.name) === norm(b.name));
+    const out: string[] = [];
+    for (const member of crew) {
+      const where = clashing.filter((other) => ((other.crew as unknown as CrewMember[]) ?? []).some((item) => same(member, item)));
+      if (!where.length) continue;
+      const labels = [...new Set(where.map((other) => {
+        const shift = other.shift !== 'integral' ? ` (${(SHIFT_LABEL[other.shift] ?? other.shift).toLowerCase()})` : '';
+        return other.orderId === row.orderId ? `em outro RDO desta OS${shift}` : `no RDO da ${numberOf.get(other.orderId) ?? 'outra OS'}${shift}`;
+      }))];
+      out.push(`${member.name} também está ${labels.join(' e ')} no mesmo dia: confira se não está em dois lugares ao mesmo tempo.`);
+    }
     return out;
   }
 
