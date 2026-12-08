@@ -110,7 +110,7 @@ export class LedgerService {
 
   private payableSort(view: string, query: Query) {
     const fallback: [string, 'asc' | 'desc'] = view === 'pagas' ? ['paidAt', 'desc'] : view === 'excluidas' || view === 'todas' ? ['dueDate', 'desc'] : ['dueDate', 'asc'];
-    return ordering(query, ['dueDate', 'paidAt', 'value', 'createdAt', 'description', 'id'], fallback);
+    return ordering(query, ['dueDate', 'paidAt', 'accrualDate', 'value', 'createdAt', 'description', 'id'], fallback);
   }
 
   private readonly payableInclude = {
@@ -287,7 +287,7 @@ export class LedgerService {
 
   private receivableSort(view: string, query: Query) {
     const fallback: [string, 'asc' | 'desc'] = view === 'recebidas' ? ['paidAt', 'desc'] : ['abertas', 'atrasadas', 'hoje', 'semana', 'depois'].includes(view) ? ['dueDate', 'asc'] : ['dueDate', 'desc'];
-    return ordering(query, ['dueDate', 'paidAt', 'value', 'createdAt', 'id', 'invoiceIssuedAt'], fallback);
+    return ordering(query, ['dueDate', 'paidAt', 'accrualDate', 'value', 'createdAt', 'id', 'invoiceIssuedAt'], fallback);
   }
 
   private readonly receivableInclude = {
