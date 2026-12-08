@@ -93,7 +93,7 @@ export class FiscalReceivedService {
       let cancelled = 0;
       let seen = 0;
       for (let round = 0; round < 20; round++) {
-        const { docs, done, errors } = await client.fromNsu(nsu);
+        const { docs, done, errors } = await client.fromNsu(nsu, emitter.cnpj);
         if (errors.length) throw new BadRequestException(errors.map((e) => `${e.code}: ${e.description}`).join(' '));
         for (const doc of docs) {
           seen++;

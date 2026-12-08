@@ -188,10 +188,11 @@ export class AdnClient {
   }
 
   /** Lote de documentos a partir do NSU (exclusivo do último lido). */
-  async fromNsu(nsu: number): Promise<{ docs: DistributedDoc[]; done: boolean; errors: SefinMessage[] }> {
+  async fromNsu(nsu: number, cnpjConsulta?: string): Promise<{ docs: DistributedDoc[]; done: boolean; errors: SefinMessage[] }> {
     let response;
     try {
-      response = await this.http.get(`/DFe/${nsu}`, { params: { lote: true } });
+      // sem cnpjConsulta, o ADN responde 400 REJEICAO sem erro nenhum (TipoConsulta InscricaoCertificado) desde nov/2026
+      response = await this.http.get(`/DFe/${nsu}`, { params: { ...(cnpjConsulta ? { cnpjConsulta } : {}), lote: true } });
     } catch (error) {
       throw new SefinTransportError(`Sem resposta da distribuição: ${(error as Error).message}`);
     }

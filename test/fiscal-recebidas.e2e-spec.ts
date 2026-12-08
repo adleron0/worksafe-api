@@ -59,7 +59,7 @@ describe('Área fiscal — notas recebidas e pacote do contador (e2e)', () => {
   it('baixa as recebidas, ignora as próprias, reconhece o fornecedor e não duplica', async () => {
     const { company, h } = await cenario();
     const supplier = await testDb().financial_Supplier.create({ data: { companyId: company.id, name: 'EPI Center', document: FORN } });
-    nock(ADN).get('/DFe/0').query({ lote: 'true' }).reply(200, {
+    nock(ADN).get('/DFe/0').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(200, {
       StatusProcessamento: 'DOCUMENTOS_LOCALIZADOS',
       LoteDFe: [
         { NSU: 1, ChaveAcesso: K1, TipoDocumento: 'NFSE', ArquivoXml: packXml(xml(K1, '5', FORN, 'EPI Center Ltda', CNPJ, '<tribFed><vRetIRRF>15.00</vRetIRRF><vRetCSLL>10.00</vRetCSLL></tribFed><tribMun><tpRetISSQN>2</tpRetISSQN></tribMun>')) },
@@ -67,7 +67,7 @@ describe('Área fiscal — notas recebidas e pacote do contador (e2e)', () => {
         { NSU: 3, ChaveAcesso: K2, TipoDocumento: 'NFSE', ArquivoXml: packXml(xml(K2, '6', '99888777000166', 'Oficina Nova', CNPJ)) },
       ],
     });
-    nock(ADN).get('/DFe/3').query({ lote: 'true' }).reply(404, { StatusProcessamento: 'NENHUM_DOCUMENTO_LOCALIZADO', Erros: [{ Codigo: 'E2220', Descricao: 'Nenhum documento localizado' }] });
+    nock(ADN).get('/DFe/3').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(404, { StatusProcessamento: 'NENHUM_DOCUMENTO_LOCALIZADO', Erros: [{ Codigo: 'E2220', Descricao: 'Nenhum documento localizado' }] });
     const sync = (await api().post('/fiscal/received/sync').set(h).expect(200)).body;
     expect(sync).toMatchObject({ created: 2, seen: 3, lastNsu: 3 });
 
@@ -82,17 +82,17 @@ describe('Área fiscal — notas recebidas e pacote do contador (e2e)', () => {
     expect(String(x.text ?? x.body)).toContain(K1);
 
     // segunda busca começa do último NSU e não duplica
-    nock(ADN).get('/DFe/3').query({ lote: 'true' }).reply(404, {});
+    nock(ADN).get('/DFe/3').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(404, {});
     expect((await api().post('/fiscal/received/sync').set(h).expect(200)).body).toMatchObject({ created: 0, lastNsu: 3 });
   });
 
   it('lança conta a pagar (fornecedor novo pelo CNPJ), ignora e monta o pacote do contador', async () => {
     const { company, h } = await cenario();
-    nock(ADN).get('/DFe/0').query({ lote: 'true' }).reply(200, { LoteDFe: [
+    nock(ADN).get('/DFe/0').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(200, { LoteDFe: [
       { NSU: 7, ChaveAcesso: K2, TipoDocumento: 'NFSE', ArquivoXml: packXml(xml(K2, '6', '99888777000166', 'Oficina Nova', CNPJ)) },
       { NSU: 8, ChaveAcesso: K1, TipoDocumento: 'NFSE', ArquivoXml: packXml(xml(K1, '5', FORN, 'EPI Center Ltda', CNPJ)) },
     ] });
-    nock(ADN).get('/DFe/8').query({ lote: 'true' }).reply(404, {});
+    nock(ADN).get('/DFe/8').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(404, {});
     await api().post('/fiscal/received/sync').set(h).expect(200);
     const rows = (await api().get('/fiscal/received').set(h).expect(200)).body.data;
     const oficina = rows.find((r: any) => r.accessKey === K2);

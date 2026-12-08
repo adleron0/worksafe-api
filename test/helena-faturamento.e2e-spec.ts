@@ -206,13 +206,13 @@ describe('Helena: faturamento dos 12 meses por trás dos panos (e2e)', () => {
     // produção já tinha lido as recebidas até o NSU 5: as emitidas pelo CNPJ ficaram para trás
     await testDb().fiscal_Settings.updateMany({ where: { companyId: company.id }, data: { receivedLastNsu: 5 } });
     await note('2026-10', 1000, KSYS); // a do sistema também aparece na distribuição: não conta duas vezes
-    nock(ADN).get('/DFe/0').query({ lote: 'true' }).reply(200, { LoteDFe: [
+    nock(ADN).get('/DFe/0').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(200, { LoteDFe: [
       { NSU: 1, ChaveAcesso: KOWN1, TipoDocumento: 'NFSE', ArquivoXml: packXml(nfse(KOWN1, '501', CNPJ, '11222333000181', '2026-10-15', 3000, '<trib><tribMun><tpRetISSQN>2</tpRetISSQN></tribMun></trib>')) },
       { NSU: 2, ChaveAcesso: KSYS, TipoDocumento: 'NFSE', ArquivoXml: packXml(nfse(KSYS, '12', CNPJ, '11222333000181', '2026-10-20', 1000)) },
       { NSU: 3, ChaveAcesso: KFORN, TipoDocumento: 'NFSE', ArquivoXml: packXml(nfse(KFORN, '5', '11222333000181', CNPJ, '2026-10-05', 800)) },
       { NSU: 6, ChaveAcesso: KOWN2, TipoDocumento: 'NFSE', ArquivoXml: packXml(nfse(KOWN2, '502', CNPJ, '11222333000181', '2026-11-03', 2000)) },
     ] });
-    nock(ADN).get('/DFe/6').query({ lote: 'true' }).reply(404, {});
+    nock(ADN).get('/DFe/6').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(404, {});
     const sync = (await api().post('/fiscal/received/sync').set(h).expect(200)).body;
     expect(sync).toMatchObject({ issued: 2, created: 0, lastNsu: 6 }); // a recebida do NSU 3 já tinha sido lida antes
     const settings = await testDb().fiscal_Settings.findFirstOrThrow({ where: { companyId: company.id } });
@@ -238,8 +238,8 @@ describe('Helena: faturamento dos 12 meses por trás dos panos (e2e)', () => {
     expect(month.warnings.join(' ')).toContain('diferente da soma das notas');
 
     // cancelamento distribuído depois: sai do faturamento
-    nock(ADN).get('/DFe/6').query({ lote: 'true' }).reply(200, { LoteDFe: [{ NSU: 7, ChaveAcesso: KOWN2, TipoDocumento: 'EVENTO', ArquivoXml: packXml(cancelEvent(KOWN2)) }] });
-    nock(ADN).get('/DFe/7').query({ lote: 'true' }).reply(404, {});
+    nock(ADN).get('/DFe/6').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(200, { LoteDFe: [{ NSU: 7, ChaveAcesso: KOWN2, TipoDocumento: 'EVENTO', ArquivoXml: packXml(cancelEvent(KOWN2)) }] });
+    nock(ADN).get('/DFe/7').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(404, {});
     expect((await api().post('/fiscal/received/sync').set(h).expect(200)).body).toMatchObject({ cancelled: 1, issued: 0 });
     expect((await testDb().fiscal_IssuedElsewhere.findFirstOrThrow({ where: { accessKey: KOWN2 } })).status).toBe('cancelada');
     const after = (await api().get('/fiscal/revenue?month=2026-12').set(h).expect(200)).body;
@@ -250,16 +250,16 @@ describe('Helena: faturamento dos 12 meses por trás dos panos (e2e)', () => {
     const { company, h } = await cenario({ cert: true });
     await testDb().fiscal_Settings.updateMany({ where: { companyId: company.id }, data: { environment: 'restrita', receivedLastNsu: 4, issuedNsuEnvironment: 'restrita', issuedLastNsu: 4 } });
     const KEY = '35' + '9'.repeat(48);
-    nock(ADN).get('/DFe/0').query({ lote: 'true' }).reply(200, { LoteDFe: [
+    nock(ADN).get('/DFe/0').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(200, { LoteDFe: [
       { NSU: 1, ChaveAcesso: KEY, TipoDocumento: 'NFSE', ArquivoXml: packXml(nfse(KEY, '777', CNPJ, '11222333000181', '2026-09-10', 1500)) },
     ] });
-    nock(ADN).get('/DFe/1').query({ lote: 'true' }).reply(400, 'Requisicao invalida: NSU fora do intervalo');
+    nock(ADN).get('/DFe/1').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(400, 'Requisicao invalida: NSU fora do intervalo');
     const res = (await api().post('/fiscal/received/sync').set(h).expect(400)).body;
     expect(JSON.stringify(res)).toContain('NSU fora do intervalo'); // o motivo do 400 aparece
-    nock(ADN).get('/DFe/0').query({ lote: 'true' }).reply(200, { LoteDFe: [
+    nock(ADN).get('/DFe/0').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(200, { LoteDFe: [
       { NSU: 1, ChaveAcesso: KEY, TipoDocumento: 'NFSE', ArquivoXml: packXml(nfse(KEY, '777', CNPJ, '11222333000181', '2026-09-10', 1500)) },
     ] });
-    nock(ADN).get('/DFe/1').query({ lote: 'true' }).reply(404, {});
+    nock(ADN).get('/DFe/1').query({ cnpjConsulta: CNPJ, lote: 'true' }).reply(404, {});
     // a nota do lote antes do erro já ficou guardada: reler não duplica
     expect((await api().post('/fiscal/received/sync').set(h).expect(200)).body).toMatchObject({ issued: 0, seen: 1 });
     const stored = await testDb().fiscal_IssuedElsewhere.findMany({ where: { companyId: company.id } });
