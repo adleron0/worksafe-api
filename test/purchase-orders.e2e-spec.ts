@@ -99,7 +99,8 @@ describe('Pedidos de compra (e2e)', () => {
     const hidden = await api().get(`/purchase-orders/${second.id}`).set(auth(company.id, BASE)).expect(200);
     expect(hidden.body.budget).toBeNull();
     // a obra enxerga o comprometido (só o aprovado conta) e o que ainda espera aprovação
-    const os = await api().get(`/purchase-orders/service-order/${order.id}`).set(auth(company.id)).expect(200);
+    const os = await api().get(`/purchase-orders/service-order/${order.id}`).set(auth(company.id, [...APPROVER, 'all_ordens_de_servico'])).expect(200);
+    expect(os.body.seesValues).toBe(true);
     expect(os.body.committed).toBe(700);
     expect(os.body.pending).toBe(400);
     expect(os.body.rows).toHaveLength(2);
@@ -148,6 +149,43 @@ describe('Pedidos de compra (e2e)', () => {
     const list = await api().get('/purchase-orders').set(auth(company.id)).expect(200);
     expect(list.body.total).toBe(0);
     expect(list.body.summary.cancelado.count).toBe(1);
+  });
+
+  it('compras da OS: só de OS que a pessoa enxerga, e sem preço para quem não vê custos nem compras', async () => {
+    const { company, order, db } = await cenario();
+    const first = (await criar(company.id, novo({ serviceOrderId: order.id })).expect(201)).body;
+    await mover(company.id, first.id, { status: 'aprovado' }).expect(200);
+    const path = `/purchase-orders/service-order/${order.id}`;
+    const OBRA = ['list_ordens_de_servico'];
+
+    // quem só lista as OS (sem ver todas) e não está na obra: a OS não existe para ele
+    await api().get(path).set(auth(company.id, OBRA)).expect(404);
+    // com "ver todas", vê os pedidos e a situação, mas nenhum valor
+    const blind = await api().get(path).set(auth(company.id, [...OBRA, 'all_ordens_de_servico'])).expect(200);
+    expect(blind.body.seesValues).toBe(false);
+    expect(blind.body.committed).toBeNull();
+    expect(blind.body.pending).toBeNull();
+    expect(blind.body.byGroup).toEqual([]);
+    expect(blind.body.rows).toHaveLength(1);
+    expect(blind.body.rows[0].total).toBeNull();
+    expect(blind.body.rows[0].status).toBe('aprovado');
+
+    // escalado na obra (pelo usuário) passa a enxergar a OS, ainda sem valores
+    await db.service_Order.update({ where: { id: order.id }, data: { team: [{ name: 'Encarregado', role: 'Supervisor', userId }] } });
+    const team = await api().get(path).set(auth(company.id, OBRA)).expect(200);
+    expect(team.body.seesValues).toBe(false);
+
+    // custos, aprovação de compras ou a lista de pedidos de compra mostram os valores
+    for (const extra of ['view_custos_comercial', 'approve_pedidos_de_compra', 'list_pedidos_de_compra']) {
+      const seen = await api().get(path).set(auth(company.id, [...OBRA, extra])).expect(200);
+      expect(seen.body.seesValues).toBe(true);
+      expect(seen.body.committed).toBe(700);
+      expect(seen.body.rows[0].total).toBe(700);
+    }
+
+    // outra empresa não vê
+    const other = await makeCompany();
+    await api().get(path).set(auth(other.id, [...OBRA, 'all_ordens_de_servico', 'view_custos_comercial'])).expect(404);
   });
 
   it('cadastro rápido de fornecedor e isolamento entre empresas', async () => {
