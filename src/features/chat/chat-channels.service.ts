@@ -7,7 +7,8 @@ import { ChatInstagramService } from './chat-instagram.service';
 import { ChatMedia, ChatMediaService } from './chat-media.service';
 import { TAG_COLORS } from './chat-library.service';
 import { Prisma } from '@prisma/client';
-import { BOT_MODES, phoneDigits, SECTORS, TERMS, TERMS_VERSION, normalizeSettings, spDayStart, phoneKey, phoneVariants } from './chat.settings';
+import { ChatSectorsService } from './chat-sectors.service';
+import { BOT_MODES, phoneDigits, TERMS, TERMS_VERSION, normalizeSettings, spDayStart, phoneKey, phoneVariants } from './chat.settings';
 
 export interface ChatActor { userId: number; companyId: number; permissions: string[] }
 
@@ -21,7 +22,7 @@ export class ChatChannelsService {
   /** Último QR recebido pelo webhook (o Evolution troca a cada ~40 s). */
   private readonly qrCache = new Map<number, { qr: string; at: number }>();
 
-  constructor(private readonly prisma: PrismaService, private readonly provider: EvolutionProvider, private readonly events: ChatEventsService, private readonly instagram: ChatInstagramService, private readonly media: ChatMediaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly provider: EvolutionProvider, private readonly events: ChatEventsService, private readonly instagram: ChatInstagramService, private readonly media: ChatMediaService, private readonly sectors: ChatSectorsService) {}
 
   webhookUrl(channelId: number): string {
     const base = (process.env.CHAT_WEBHOOK_BASE || process.env.WEBHOOK_URL || 'https://api.worksafebrasil.com.br').replace(/\/+$/, '');
@@ -29,11 +30,12 @@ export class ChatChannelsService {
   }
 
   async meta(companyId: number) {
-    const [bots, users] = await Promise.all([
+    const [bots, users, sectors] = await Promise.all([
       this.prisma.ai_Bot.findMany({ where: { companyId, active: true } as any, select: { id: true, name: true, persona: true, role: true, avatar: true, key: true }, orderBy: { name: 'asc' } }).catch(() => []),
       this.prisma.user.findMany({ where: { companyId, active: true } as any, select: { id: true, name: true, imageUrl: true } as any, orderBy: { name: 'asc' } }).catch(() => []),
+      this.sectors.options(companyId),
     ]);
-    return { sectors: SECTORS, botModes: BOT_MODES, terms: TERMS, defaults: normalizeSettings({}), bots, users, serverReady: this.provider.ready(), tagColors: TAG_COLORS };
+    return { sectors, botModes: BOT_MODES, terms: TERMS, defaults: normalizeSettings({}), bots, users, serverReady: this.provider.ready(), tagColors: TAG_COLORS };
   }
 
   private async load(companyId: number, id: number) {
@@ -73,7 +75,7 @@ export class ChatChannelsService {
     await this.instagram.ensureChannel(actor.companyId).catch((error) => this.logger.warn(`Canal do Instagram: ${error?.message}`));
     const all = actor.permissions.includes('todas_conversas') || actor.permissions.includes('canais_conversas');
     const channels = await this.prisma.chat_Channel.findMany({
-      where: { companyId: actor.companyId, active: true, ...(all ? {} : { members: { some: { userId: actor.userId } } }) },
+      where: { companyId: actor.companyId, active: true, ...(all ? {} : { OR: [{ members: { some: { userId: actor.userId } } }, { sector: { members: { some: { userId: actor.userId } } } }] }) },
       include: { members: { select: { userId: true } } },
       orderBy: { id: 'asc' },
     });
@@ -110,10 +112,9 @@ export class ChatChannelsService {
       if (!name) throw new BadRequestException('Dê um nome para o número (ex.: WhatsApp Serviços).');
       data.name = name.slice(0, 120);
     }
-    if (body.sector !== undefined) {
-      const sector = body.sector ? String(body.sector) : null;
-      if (sector && !SECTORS.some((s) => s.id === sector)) throw new BadRequestException('Setor inválido');
-      data.sector = sector;
+    if (body.sectorId !== undefined) {
+      if (!body.sectorId) throw new BadRequestException('Escolha o setor para onde as conversas deste número vão.');
+      data.sectorId = Number(body.sectorId);
     }
     if (body.botMode !== undefined) {
       if (!BOT_MODES.some((m) => m.id === body.botMode)) throw new BadRequestException('Modo do bot inválido');
@@ -140,9 +141,20 @@ export class ChatChannelsService {
     if (!bot) throw new BadRequestException('Bot não encontrado');
   }
 
+  /** Aceita também o código do setor (`sector: 'financeiro'`), como antes dos setores cadastrados. */
+  private async sectorKey(companyId: number, body: Record<string, unknown>) {
+    if (body.sectorId !== undefined || !body.sector) return body;
+    const sector = await this.sectors.byKey(companyId, String(body.sector));
+    if (!sector) throw new BadRequestException('Setor inválido');
+    return { ...body, sectorId: sector.id };
+  }
+
   async create(actor: ChatActor, body: Record<string, unknown>) {
+    body = await this.sectorKey(actor.companyId, body);
     const data = this.clean(body, false);
     await this.assertBot(actor.companyId, data.defaultBotId);
+    if (data.sectorId) await this.sectors.assert(actor.companyId, data.sectorId);
+    else data.sectorId = await this.sectors.fallback(actor.companyId);
     const count = await this.prisma.chat_Channel.count({ where: { companyId: actor.companyId } });
     const channel = await this.prisma.chat_Channel.create({
       data: { companyId: actor.companyId, type: 'whatsapp', provider: 'evolution', color: COLORS[count % COLORS.length], settings: normalizeSettings({}) as any, ...data } as any,
@@ -153,8 +165,10 @@ export class ChatChannelsService {
 
   async update(actor: ChatActor, id: number, body: Record<string, unknown>) {
     const current = await this.load(actor.companyId, id);
+    body = await this.sectorKey(actor.companyId, body);
     const data = this.clean(body, true);
     await this.assertBot(actor.companyId, data.defaultBotId);
+    if (data.sectorId) await this.sectors.assert(actor.companyId, data.sectorId);
     await this.prisma.chat_Channel.update({ where: { id }, data: data as any });
     if (body.memberIds !== undefined) await this.saveMembers(actor.companyId, id, body.memberIds);
     return this.get(actor, id);

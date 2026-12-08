@@ -2,7 +2,6 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ChatActor } from './chat-channels.service';
 import { ChatEventsService } from './chat-events.service';
-import { SECTORS } from './chat.settings';
 
 /**
  * Respostas rápidas ("/" na conversa) e etiquetas das conversas.
@@ -34,9 +33,14 @@ export class ChatLibraryService {
     if (!shortcut) throw new BadRequestException('Dê um atalho (ex.: orcamento). É o que se digita depois da barra.');
     if (!text) throw new BadRequestException('Escreva o texto da resposta.');
     if (text.length > 4000) throw new BadRequestException('O texto passou de 4.000 caracteres.');
-    const sector = body.sector ? String(body.sector) : null;
-    if (sector && !SECTORS.some((s) => s.id === sector)) throw new BadRequestException('Setor inválido');
-    return { shortcut, title: title || shortcut, text, sector };
+    const sectorId = body.sectorId ? Number(body.sectorId) : null;
+    return { shortcut, title: title || shortcut, text, sectorId };
+  }
+
+  private async assertSector(companyId: number, sectorId: number | null) {
+    if (!sectorId) return;
+    const sector = await this.prisma.chat_Sector.findFirst({ where: { id: sectorId, companyId, inactiveAt: null } });
+    if (!sector) throw new BadRequestException('Setor inválido');
   }
 
   private async assertFree(companyId: number, shortcut: string, id?: number) {
@@ -47,6 +51,7 @@ export class ChatLibraryService {
   async createReply(actor: ChatActor, body: Record<string, unknown>) {
     this.assertReply(actor);
     const data = this.cleanReply(body);
+    await this.assertSector(actor.companyId, data.sectorId);
     await this.assertFree(actor.companyId, data.shortcut);
     const { companyId, inactiveAt, ...row } = await this.prisma.chat_QuickReply.create({ data: { ...data, companyId: actor.companyId, createdByUserId: actor.userId } });
     return row;
@@ -57,6 +62,7 @@ export class ChatLibraryService {
     const found = await this.prisma.chat_QuickReply.findFirst({ where: { id, companyId: actor.companyId, inactiveAt: null } });
     if (!found) throw new NotFoundException('Resposta não encontrada');
     const data = this.cleanReply({ ...found, ...body });
+    if (data.sectorId !== found.sectorId) await this.assertSector(actor.companyId, data.sectorId);
     await this.assertFree(actor.companyId, data.shortcut, id);
     const { companyId, inactiveAt, ...row } = await this.prisma.chat_QuickReply.update({ where: { id }, data });
     return row;

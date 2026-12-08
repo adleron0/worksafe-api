@@ -69,6 +69,10 @@ describe('Conversas fase 5: bots (e2e)', () => {
   });
   afterEach(() => nock.cleanAll());
 
+  const sectorKey = async (conversationId: number) => {
+    const row = await testDb().chat_Conversation.findUniqueOrThrow({ where: { id: conversationId }, include: { sector: true } });
+    return row.sector?.key ?? null;
+  };
   const auth = (companyId: number, permissions: string[] = PERMS, sub = userId) => {
     const payload = { sub, companyId, permissions, profile: 'admin' };
     return { Authorization: `Bearer ${jwt.sign({ data: encryptPayload(payload) }, { secret: process.env.JWT_ACCESS_SECRET, expiresIn: '5m' })}` };
@@ -190,7 +194,9 @@ describe('Conversas fase 5: bots (e2e)', () => {
     await db.chat_Message.updateMany({ where: { conversationId: conv.id, direction: 'out' }, data: { sentAt: new Date(Date.now() - 13 * 3600000) } });
     await inbound(channelId, secret, 'T2', 'Treinamento de NR-35 para 5 pessoas');
     const after = await db.chat_Conversation.findUniqueOrThrow({ where: { id: conv.id } });
-    expect(after).toMatchObject({ sector: 'treinamentos', botId: null, status: 'aberta' });
+    expect(after).toMatchObject({ botId: null, status: 'aberta' });
+    expect(await sectorKey(conv.id)).toBe('treinamentos');
+    expect(await db.chat_Ticket.findFirstOrThrow({ where: { conversationId: conv.id, endedAt: null } })).toMatchObject({ origin: 'transferencia', status: 'fila' });
     const note = await db.chat_Message.findFirstOrThrow({ where: { conversationId: conv.id, direction: 'note', origin: 'bot' }, orderBy: { id: 'desc' } });
     expect(note.text).toMatch(/passou a conversa para Treinamentos\. Quer turma de NR-35/);
 
@@ -228,7 +234,8 @@ describe('Conversas fase 5: bots (e2e)', () => {
     ]);
     await api().post(`/chat/conversations/${conv.id}/bot`).set(auth(company.id)).send({ botId: bot.id }).expect(200);
     await bots.idle();
-    expect(await db.chat_Conversation.findUniqueOrThrow({ where: { id: conv.id } })).toMatchObject({ botId: null, sector: 'comercial' });
+    expect(await db.chat_Conversation.findUniqueOrThrow({ where: { id: conv.id } })).toMatchObject({ botId: null });
+    expect(await sectorKey(conv.id)).toBe('comercial');
 
     await api().post(`/chat/conversations/${conv.id}/bot`).set(auth(company.id)).send({ botId: bot.id }).expect(200);
     await bots.idle();
@@ -296,7 +303,8 @@ describe('Conversas fase 5: bots (e2e)', () => {
     await igWebhook(dm('ig-in-2', 'Quero inscrever 5 pessoas da minha empresa')).expect(200);
     await bridge.idle();
     await bots.idle();
-    expect(await db.chat_Conversation.findUniqueOrThrow({ where: { id: conv.id } })).toMatchObject({ botId: null, sector: 'treinamentos' });
+    expect(await db.chat_Conversation.findUniqueOrThrow({ where: { id: conv.id } })).toMatchObject({ botId: null });
+    expect(await sectorKey(conv.id)).toBe('treinamentos');
 
     // sem a permissão do Direct para quem conectou, o bot não responde e avisa
     await db.userPermission.deleteMany({ where: { userId, permission: { name: 'instagram_mensagens_bots' } } });

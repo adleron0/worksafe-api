@@ -153,15 +153,16 @@ describe('Conversas fase 6: saúde e métricas (e2e)', () => {
     nock(EVO).post(/\/message\/sendText\/.*/).reply(201, { key: { id: 'MOUT1' } });
     await api().post(`/chat/conversations/${c1.id}/messages`).set(auth(company.id)).send({ text: 'Fazemos sim! Para quando?' }).expect(200);
     await sendQueue();
-    await db.chat_Conversation.update({ where: { id: c2.id }, data: { sector: 'treinamentos' } });
-    await db.chat_Conversation.update({ where: { id: c1.id }, data: { sector: 'treinamentos', assignedUserId: userId } });
+    const treinamentos = await db.chat_Sector.findFirstOrThrow({ where: { companyId: company.id, key: 'treinamentos' } });
+    await db.chat_Conversation.update({ where: { id: c2.id }, data: { sectorId: treinamentos.id } });
+    await db.chat_Conversation.update({ where: { id: c1.id }, data: { sectorId: treinamentos.id, assignedUserId: userId } });
 
     const m = (await api().get('/chat/metrics?days=7').set(auth(company.id)).expect(200)).body;
     expect(m.totals).toMatchObject({ conversations: 2, inbound: 3, outHuman: 1, newContacts: 2 });
     expect(m.firstResponse).toMatchObject({ turns: 2, answered: 1, unanswered: 1 });
     expect(m.firstResponse.medianSec).toBeGreaterThanOrEqual(590);
     expect(m.firstResponse.medianSec).toBeLessThan(700);
-    expect(m.bySector).toEqual([expect.objectContaining({ sector: 'treinamentos', conversations: 2, inbound: 3, outbound: 2, unanswered: 1, medianSec: expect.any(Number) })]);
+    expect(m.bySector).toEqual([expect.objectContaining({ sector: treinamentos.id, name: 'Treinamentos', conversations: 2, inbound: 3, outbound: 2, unanswered: 1, medianSec: expect.any(Number) })]);
     expect(m.byUser).toEqual([expect.objectContaining({ userId, messages: 1, conversations: 1, firstResponses: 1, open: 1 })]);
     expect(m.byChannel).toEqual([expect.objectContaining({ channelId: id, conversations: 2, inbound: 3 })]);
     expect(m.byDay).toHaveLength(7);

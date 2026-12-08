@@ -13,7 +13,9 @@ import { ChatEventsService } from './chat-events.service';
 import { ChatInstagramService } from './chat-instagram.service';
 import { ChatSendService } from './chat-send.service';
 import { chatHooks } from './chat.hooks';
-import { SECTORS, normalizeSettings, outOfHours, previewOf } from './chat.settings';
+import { normalizeSettings, outOfHours, previewOf } from './chat.settings';
+import { ChatSectorsService } from './chat-sectors.service';
+import { ChatTicketsService } from './chat-tickets.service';
 
 /**
  * Bots nas Conversas (WhatsApp e Instagram). O modo vem do número (Chat_Channel.botMode):
@@ -59,6 +61,8 @@ export class ChatBotService implements OnModuleInit {
     private readonly deps: ToolDeps,
     private readonly instagram: ChatInstagramService,
     private readonly cache: CacheService,
+    private readonly sectors: ChatSectorsService,
+    private readonly tickets: ChatTicketsService,
   ) {}
 
   onModuleInit() {
@@ -287,7 +291,7 @@ export class ChatBotService implements OnModuleInit {
       conversation.botId = base.bot.id;
     }
     const name = base.bot.persona ?? base.bot.name;
-    const sectors = SECTORS.map((s) => `${s.id} (${s.name})`).join(', ');
+    const sectors = (await this.sectors.options(conversation.companyId)).map((s) => `${s.key} (${s.name})`).join(', ');
     const task = mode === 'triagem'
       ? `Você faz a TRIAGEM: cumprimente (se ainda não cumprimentou), entenda em poucas palavras o que o cliente quer e então use conversa_encaminhar com o setor certo e um resumo. Não resolva o assunto nem passe preço. Se precisar de uma informação para saber o setor, pergunte com conversa_responder (uma pergunta curta). Setores: ${sectors}.`
       : `Você ATENDE esta conversa sozinho(a): responda com conversa_responder, uma mensagem curta por vez. Use conversa_encaminhar (com setor e resumo) quando: o cliente pedir para falar com uma pessoa; o assunto for dinheiro (desconto, negociação, cobrança, pagamento); você não tiver certeza da resposta. Nunca invente preço, data ou vaga. Setores: ${sectors}.`;
@@ -338,18 +342,21 @@ export class ChatBotService implements OnModuleInit {
   private async toolRoute(ctx: ToolContext, input: { setor?: string; resumo?: string; motivo?: string }) {
     const conversation = await this.conversationOf(ctx);
     const bot = ctx.botId ? await this.prisma.ai_Bot.findUnique({ where: { id: ctx.botId } }) : null;
-    await this.handOver(conversation, input, bot);
-    return { message: `Conversa passada para ${input.setor ? SECTORS.find((s) => s.id === input.setor)?.name ?? input.setor : 'a equipe'}.` };
+    const sector = await this.handOver(conversation, input, bot);
+    return { message: `Conversa passada para ${sector?.name ?? 'a equipe'}.` };
   }
 
-  /** O bot sai: setor (se veio), sem bot, aberta, com uma nota para quem pegar. */
+  /** O bot sai: setor (se veio), sem bot, aberta, com uma nota para quem pegar. Mudou de setor = novo atendimento na fila dele. */
   private async handOver(conversation: Conversation, input: { setor?: string; resumo?: string; motivo?: string }, bot: Ai_Bot | null) {
-    const sector = input.setor && SECTORS.some((s) => s.id === input.setor) ? input.setor : null;
-    await this.prisma.chat_Conversation.update({ where: { id: conversation.id }, data: { botId: null, status: 'aberta', ...(sector ? { sector } : {}) } });
+    const sector = await this.sectors.byKey(conversation.companyId, input.setor);
+    const moved = !!sector && sector.id !== conversation.sectorId;
+    await this.prisma.chat_Conversation.update({ where: { id: conversation.id }, data: { botId: null, status: 'aberta', ...(moved ? { sectorId: sector.id, assignedUserId: null } : {}) } });
+    if (moved) await this.tickets.moved(conversation, { sectorId: sector.id, assignedUserId: null }, null);
     const name = bot ? bot.persona ?? bot.name : 'O bot';
-    const where = sector ? ` para ${SECTORS.find((s) => s.id === sector)!.name}` : '';
+    const where = sector ? ` para ${sector.name}` : '';
     const text = `${name} passou a conversa${where}. ${input.resumo ?? ''}${input.motivo ? ` (motivo: ${input.motivo})` : ''}`.trim();
     await this.note(conversation, text, bot?.id ?? null);
+    return sector;
   }
 
   private async note(conversation: { id: number; companyId: number; channelId: number; assignedUserId: number | null }, text: string, botId: number | null = null) {

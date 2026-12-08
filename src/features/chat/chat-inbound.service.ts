@@ -7,6 +7,7 @@ import { ChatSendService } from './chat-send.service';
 import { ChatEventsService } from './chat-events.service';
 import { ChatBotService } from './chat-bot.service';
 import { ChatMediaService, MEDIA_TYPES } from './chat-media.service';
+import { ChatTicketsService } from './chat-tickets.service';
 
 type Json = Record<string, any>;
 
@@ -56,6 +57,7 @@ export class ChatInboundService {
     private readonly events: ChatEventsService,
     private readonly media: ChatMediaService,
     private readonly bot: ChatBotService,
+    private readonly tickets: ChatTicketsService,
   ) {}
 
   async handle(channel: Chat_Channel, body: Json) {
@@ -176,7 +178,7 @@ export class ChatInboundService {
     let conversation = await this.prisma.chat_Conversation.findUnique({ where: { channelId_contactId: { channelId: channel.id, contactId: contact.id } } });
     if (!conversation) {
       conversation = await this.prisma.chat_Conversation
-        .create({ data: { companyId: channel.companyId, channelId: channel.id, contactId: contact.id, sector: channel.sector } })
+        .create({ data: { companyId: channel.companyId, channelId: channel.id, contactId: contact.id, sectorId: channel.sectorId } })
         .catch(async (error) => {
           if ((error as Prisma.PrismaClientKnownRequestError).code === 'P2002') return this.prisma.chat_Conversation.findUniqueOrThrow({ where: { channelId_contactId: { channelId: channel.id, contactId: contact!.id } } });
           throw error;
@@ -241,9 +243,14 @@ export class ChatInboundService {
         data: {
           lastMessageAt: sentAt, lastMessagePreview: previewOf(type, text), lastDirection: fromMe ? 'out' : 'in',
           ...(fromMe ? { unread: 0 } : { unread: { increment: 1 }, status: 'aberta' }),
-          ...(reopened ? { resolvedAt: null, sector: conversation.sector ?? channel.sector } : {}),
+          ...(reopened ? { resolvedAt: null, sectorId: conversation.sectorId ?? channel.sectorId } : {}),
         },
       });
+      // cliente escreveu: conversa nova ou que voltou ganha atendimento (protocolo)
+      if (!fromMe && (reopened || !conversation.ticketId)) {
+        const sectorId = conversation.sectorId ?? channel.sectorId;
+        await this.tickets.open({ ...conversation, sectorId }, reopened ? 'volta' : 'entrada', { sectorId, assignedUserId: conversation.assignedUserId });
+      }
       if (hasFile) this.media.fetchWhatsApp(created.id);
       if (fromMe) await this.bot.onHumanReply(conversation.id, null); // respondeu pelo celular
       this.events.emit({

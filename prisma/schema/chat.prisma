@@ -10,8 +10,8 @@ model Chat_Channel {
   name                  String    @db.VarChar(120)
   /// cor do selo do canal na caixa (hex)
   color                 String?   @db.VarChar(20)
-  /// setor para onde caem as conversas novas (comercial, servicos, treinamentos…)
-  sector                String?   @db.VarChar(40)
+  /// entrada "direto": setor para onde caem as conversas novas
+  sectorId              Int?
   defaultBotId          Int?
   /// desligado | sugere | triagem | atende
   botMode               String    @default("sugere") @db.VarChar(20)
@@ -41,6 +41,7 @@ model Chat_Channel {
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
+  sector        Chat_Sector?         @relation(fields: [sectorId], references: [id], onDelete: SetNull)
   members       Chat_ChannelMember[]
   contacts      Chat_Contact[]
   conversations Chat_Conversation[]
@@ -48,7 +49,8 @@ model Chat_Channel {
   @@index([companyId, active])
 }
 
-/// Quem da equipe vê e responde as conversas de um canal.
+/// Quem da equipe pode usar o número para iniciar conversas (quem vê as
+/// conversas é decidido pelo setor e pelo atendimento, ver Chat_Sector).
 model Chat_ChannelMember {
   id        Int          @id @default(autoincrement())
   channelId Int
@@ -101,8 +103,11 @@ model Chat_Conversation {
   contactId          Int
   /// aberta | aguardando | resolvida
   status             String       @default("aberta") @db.VarChar(20)
-  sector             String?      @db.VarChar(40)
+  /// setor (fila) da conversa; null = ainda na trilha de entrada (só a visão geral vê)
+  sectorId           Int?
   assignedUserId     Int?
+  /// atendimento aberto agora (null quando resolvida)
+  ticketId           Int?
   /// bot no controle da conversa (fase dos bots)
   botId              Int?
   /// negociação aberta a partir da conversa (fase 4)
@@ -116,13 +121,16 @@ model Chat_Conversation {
   updatedAt          DateTime     @updatedAt
   channel            Chat_Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
   contact            Chat_Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  sector             Chat_Sector? @relation(fields: [sectorId], references: [id], onDelete: SetNull)
 
   messages Chat_Message[]
   tags     Chat_ConversationTag[]
+  tickets  Chat_Ticket[]
 
   @@unique([channelId, contactId])
   @@index([companyId, status, lastMessageAt])
   @@index([assignedUserId])
+  @@index([sectorId, status])
 }
 
 model Chat_Message {
@@ -168,7 +176,7 @@ model Chat_QuickReply {
   title           String    @db.VarChar(120)
   text            String    @db.Text
   /// só aparece para o setor (null = todos)
-  sector          String?   @db.VarChar(40)
+  sectorId        Int?
   uses            Int       @default(0)
   createdByUserId Int?
   createdAt       DateTime  @default(now())
@@ -239,4 +247,68 @@ model Chat_ChannelEvent {
   createdAt DateTime @default(now())
 
   @@index([channelId, createdAt])
+}
+
+/// Setor de atendimento (Comercial, Financeiro, Treinamentos…): tem equipe e
+/// é a fila das conversas. Quem vê o quê (plano 02, seção 2.2):
+/// - conversa na fila do setor, sem dono: a equipe do setor;
+/// - com atendente: ele, os responsáveis do setor (ou a equipe toda, se
+///   `teamSeesAll`) e quem tem a visão geral (`todas_conversas`).
+model Chat_Sector {
+  id          Int       @id @default(autoincrement())
+  companyId   Int
+  /// código curto usado pelos bots (comercial, financeiro…)
+  key         String    @db.VarChar(40)
+  name        String    @db.VarChar(60)
+  color       String?   @db.VarChar(20)
+  /// a equipe toda vê as conversas dos colegas (padrão: só o atendente e os responsáveis)
+  teamSeesAll Boolean   @default(false)
+  order       Int       @default(0)
+  inactiveAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  members       Chat_SectorMember[]
+  channels      Chat_Channel[]
+  conversations Chat_Conversation[]
+
+  @@unique([companyId, key])
+  @@index([companyId, inactiveAt])
+}
+
+/// Equipe do setor. role: atende | responsavel (vê tudo do setor e redistribui).
+model Chat_SectorMember {
+  id       Int         @id @default(autoincrement())
+  sectorId Int
+  userId   Int
+  role     String      @default("atende") @db.VarChar(20)
+  sector   Chat_Sector @relation(fields: [sectorId], references: [id], onDelete: Cascade)
+
+  @@unique([sectorId, userId])
+  @@index([userId])
+}
+
+/// Atendimento (protocolo): cada vez que a conversa entra numa fila nasce um.
+/// A conversa com o cliente é uma só; os atendimentos são os trechos dela
+/// (Recepção → Financeiro → Treinamentos), com tempos para as métricas.
+model Chat_Ticket {
+  id             Int               @id @default(autoincrement())
+  companyId      Int
+  conversationId Int
+  sectorId       Int?
+  assignedUserId Int?
+  /// fila | atendendo | transferido | resolvido
+  status         String            @default("fila") @db.VarChar(20)
+  /// entrada (conversa nova) | volta (cliente voltou) | transferencia | inicio (a empresa puxou a conversa)
+  origin         String            @default("entrada") @db.VarChar(20)
+  startedAt      DateTime          @default(now())
+  assignedAt     DateTime?
+  firstReplyAt   DateTime?
+  endedAt        DateTime?
+  endedByUserId  Int?
+  conversation   Chat_Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, startedAt])
+  @@index([sectorId, status])
+  @@index([companyId, startedAt])
 }

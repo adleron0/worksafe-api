@@ -18,6 +18,7 @@ import { MAX_OUT } from './chat-media.service';
 import { ChatMetricsService } from './chat-metrics.service';
 import { ChatCloudService } from './chat-cloud.service';
 import { ChatTranscribeService } from './chat-transcribe.service';
+import { ChatSectorsService } from './chat-sectors.service';
 
 type Json = Record<string, any>;
 
@@ -41,6 +42,7 @@ export class ChatController {
     private readonly library: ChatLibraryService,
     private readonly actions: ChatActionsService,
     private readonly bots: ChatBotService,
+    private readonly sectors: ChatSectorsService,
   ) {}
 
   private seeing(req: Request) {
@@ -67,6 +69,26 @@ export class ChatController {
 
   @Get('meta')
   meta(@Req() req: Request) { return this.channels.meta(this.seeing(req).companyId); }
+
+  // ---------------------------------------------------------------- setores
+
+  @Get('sectors')
+  sectorsList(@Req() req: Request) { return this.sectors.list(this.seeing(req)); }
+
+  @Get('sectors/:id')
+  sectorGet(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.sectors.get(this.seeing(req), id); }
+
+  @Post('sectors')
+  sectorCreate(@Req() req: Request, @Body() body: Json) { return this.sectors.create(this.seeing(req), body); }
+
+  @Put('sectors/order')
+  sectorOrder(@Req() req: Request, @Body() body: Json) { return this.sectors.reorder(this.seeing(req), body?.ids); }
+
+  @Patch('sectors/:id')
+  sectorUpdate(@Req() req: Request, @Param('id', ParseIntPipe) id: number, @Body() body: Json) { return this.sectors.update(this.seeing(req), id, body); }
+
+  @Delete('sectors/:id')
+  sectorRemove(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.sectors.remove(this.seeing(req), id); }
 
   /** Escritório dos bots: clientes esperando resposta (recepção). */
   @Get('visitors')
@@ -135,6 +157,10 @@ export class ChatController {
   get(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Query('before') before?: string) {
     return this.conversations.get(this.seeing(req), id, before ? Number(before) : undefined);
   }
+
+  /** Por onde a conversa passou (atendimentos com protocolo, setor e quem atendeu). */
+  @Get('conversations/:id/tickets')
+  tickets(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.conversations.ticketHistory(this.seeing(req), id); }
 
   @Patch('conversations/:id')
   patch(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.conversations.update(this.seeing(req), id, body ?? {}); }

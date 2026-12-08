@@ -5,6 +5,7 @@ import type Redis from 'ioredis';
 import { CacheService } from 'src/common/cache/cache.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ChatActor } from './chat-channels.service';
+import { ChatAccess, ChatSectorsService } from './chat-sectors.service';
 
 /**
  * Tempo real da caixa de entrada (SSE).
@@ -40,8 +41,12 @@ interface Client {
   res: Response;
   companyId: number;
   userId: number;
+  permissions: string[];
   all: boolean;
+  /** números que a pessoa usa (avisos de conexão) */
   channelIds: Set<number>;
+  /** setores e papéis (quem vê cada conversa) */
+  access: ChatAccess;
   refreshedAt: number;
 }
 
@@ -59,7 +64,7 @@ export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
   private seq = 0;
   private ping: NodeJS.Timeout | null = null;
 
-  constructor(private readonly cache: CacheService, private readonly prisma: PrismaService) {}
+  constructor(private readonly cache: CacheService, private readonly prisma: PrismaService, private readonly sectors: ChatSectorsService) {}
 
   onModuleInit() {
     try {
@@ -115,13 +120,19 @@ export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async visibleChannels(actor: { companyId: number; userId: number }) {
-    const rows = await this.prisma.chat_ChannelMember.findMany({ where: { userId: actor.userId, channel: { companyId: actor.companyId, active: true } }, select: { channelId: true } });
-    return new Set(rows.map((r) => r.channelId));
+    const rows = await this.prisma.chat_Channel.findMany({
+      where: { companyId: actor.companyId, active: true, OR: [{ members: { some: { userId: actor.userId } } }, { sector: { members: { some: { userId: actor.userId } } } }] },
+      select: { id: true },
+    });
+    return new Set(rows.map((r) => r.id));
   }
 
   async open(actor: ChatActor, res: Response) {
     const all = actor.permissions.includes('todas_conversas');
-    const client: Client = { id: ++this.seq, res, companyId: actor.companyId, userId: actor.userId, all, channelIds: all ? new Set() : await this.visibleChannels(actor), refreshedAt: Date.now() };
+    const client: Client = {
+      id: ++this.seq, res, companyId: actor.companyId, userId: actor.userId, permissions: actor.permissions, all,
+      channelIds: all ? new Set() : await this.visibleChannels(actor), access: await this.sectors.access(actor), refreshedAt: Date.now(),
+    };
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -144,15 +155,36 @@ export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
       contactName: event.contactName ?? null, preview: event.preview ?? null, assignedUserId: event.assignedUserId ?? null,
       channelStatus: event.channelStatus ?? null, channelName: event.channelName ?? null, changed: !!event.changed,
     })}\n\n`;
+    // quem não vê a conversa só fica sabendo que "alguma conversa mudou" (para a fila sair da tela dele), sem nome nem prévia
+    const bare = event.kind === 'conversation' ? `event: chat\ndata: ${JSON.stringify({ kind: 'conversation', channelId: null, conversationId: event.conversationId ?? null, inbound: false, contactName: null, preview: null, assignedUserId: null, channelStatus: null, channelName: null, changed: false })}\n\n` : null;
+    // a conversa como está agora (setor e dono), lida uma vez por evento
+    let conversation: { sectorId: number | null; assignedUserId: number | null } | null | undefined;
+    const current = async () => {
+      if (conversation === undefined) {
+        conversation = event.conversationId
+          ? await this.prisma.chat_Conversation.findUnique({ where: { id: event.conversationId }, select: { sectorId: true, assignedUserId: true } }).catch(() => null)
+          : null;
+      }
+      return conversation;
+    };
     for (const client of this.clients.values()) {
       if (client.companyId !== event.companyId) continue;
       if (!client.all) {
         if (Date.now() - client.refreshedAt > REFRESH_MS || event.kind === 'channel') {
           client.refreshedAt = Date.now();
           client.channelIds = await this.visibleChannels(client).catch(() => client.channelIds);
+          client.access = await this.sectors.access(client).catch(() => client.access);
         }
-        const mine = event.assignedUserId && event.assignedUserId === client.userId;
-        if (event.channelId && !client.channelIds.has(event.channelId) && !mine) continue;
+        // quem acabou de passar a conversa adiante recebe o aviso para tirá-la da lista
+        const mine = !!event.assignedUserId && event.assignedUserId === client.userId;
+        if (!mine) {
+          const conv = await current();
+          const visible = conv ? this.sectors.sees(client.userId, client.access, conv) : !event.channelId || client.channelIds.has(event.channelId);
+          if (!visible) {
+            if (bare && conv) client.res.write(bare);
+            continue;
+          }
+        }
       }
       client.res.write(payload);
     }

@@ -8,6 +8,8 @@ import { ChatMedia, ChatMediaService } from './chat-media.service';
 import { chatHooks } from './chat.hooks';
 import { signText } from './chat.settings';
 import { signerOf } from './chat-signature';
+import { ChatTicketsService } from './chat-tickets.service';
+import { ChatSectorsService } from './chat-sectors.service';
 
 /**
  * Instagram Direct na caixa única.
@@ -32,6 +34,8 @@ export class ChatInstagramService implements OnModuleInit, OnModuleDestroy {
     private readonly instagram: InstagramMessagesService,
     private readonly media: ChatMediaService,
     private readonly events: ChatEventsService,
+    private readonly tickets: ChatTicketsService,
+    private readonly sectors: ChatSectorsService,
   ) {}
 
   onModuleInit() {
@@ -82,6 +86,7 @@ export class ChatInstagramService implements OnModuleInit, OnModuleDestroy {
       data: {
         companyId, type: 'instagram', provider: 'meta', name: 'Instagram', color: '#E52127', status, statusReason: reason, statusAt: new Date(),
         connectedAt: new Date(), phone: connector.username, profileName: connector.name ?? connector.username, botMode: 'desligado', historyDays: 0,
+        sectorId: await this.sectors.fallback(companyId),
         // o bot do canal age com as permissões de quem conectou a conta
         termsAcceptedByUserId: connector.connectedByUserId ?? null, termsAcceptedAt: connector.connectedByUserId ? new Date() : null, termsVersion: connector.connectedByUserId ? 'instagram' : null,
       },
@@ -137,7 +142,7 @@ export class ChatInstagramService implements OnModuleInit, OnModuleDestroy {
     let conversation = await this.prisma.chat_Conversation.findUnique({ where: { channelId_contactId: { channelId: channel.id, contactId: contact.id } } });
     if (!conversation) {
       conversation = await this.prisma.chat_Conversation
-        .create({ data: { companyId: row.companyId, channelId: channel.id, contactId: contact.id, sector: channel.sector } })
+        .create({ data: { companyId: row.companyId, channelId: channel.id, contactId: contact.id, sectorId: channel.sectorId } })
         .catch(async (error) => {
           if ((error as Prisma.PrismaClientKnownRequestError).code === 'P2002') return this.prisma.chat_Conversation.findUniqueOrThrow({ where: { channelId_contactId: { channelId: channel.id, contactId: contact!.id } } });
           throw error;
@@ -173,6 +178,11 @@ export class ChatInstagramService implements OnModuleInit, OnModuleDestroy {
         ...(inbound && !opts.quiet && conversation.status === 'resolvida' ? { status: 'aberta', resolvedAt: null } : {}),
       },
     });
+    const back = inbound && !opts.quiet && conversation.status === 'resolvida';
+    if (inbound && !opts.quiet && (back || !conversation.ticketId)) {
+      const sectorId = conversation.sectorId ?? channel.sectorId;
+      await this.tickets.open(conversation, back ? 'volta' : 'entrada', { sectorId, assignedUserId: conversation.assignedUserId });
+    }
     if (media?.state === 'pending' && media.sourceUrl) this.media.fetchUrl(message.id);
     if (!opts.quiet && origin === 'webhook') chatHooks.botInbound?.(conversation.id, message.id);
     if (!opts.quiet && !inbound && origin === 'phone') chatHooks.botHumanReply?.(conversation.id);
