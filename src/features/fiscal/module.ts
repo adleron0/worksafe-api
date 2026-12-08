@@ -9,12 +9,15 @@ import { FiscalController } from './fiscal.controller';
 import { FiscalInvoiceService } from './invoice.service';
 import { FiscalSettingsService } from './settings.service';
 import { FiscalTaxCheckService } from './tax-check.service';
+import { EXTERNAL_INVOICES } from './external-invoice';
 
 /** Área fiscal: NFS-e pelo padrão nacional (worksafe/nfse-planejamento). */
 @Module({
   imports: [PrivateStorageModule, EmailModule, CommercialModule],
   controllers: [FiscalController],
-  providers: [FiscalSettingsService, FiscalInvoiceService, InvoiceOriginService, FiscalTrainingJob, FiscalReceivedService, FiscalTaxCheckService],
+  providers: [FiscalSettingsService, FiscalInvoiceService, InvoiceOriginService, FiscalTrainingJob, FiscalReceivedService, FiscalTaxCheckService,
+    // o comercial registra a NF externa ao faturar sem importar o módulo fiscal (que já importa o comercial)
+    { provide: EXTERNAL_INVOICES, useExisting: FiscalInvoiceService }],
   exports: [FiscalSettingsService, FiscalInvoiceService, FiscalTrainingJob, FiscalReceivedService, FiscalTaxCheckService],
 })
 export class FiscalModule {}

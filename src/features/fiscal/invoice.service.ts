@@ -14,6 +14,7 @@ import { parseEventXml, parseNfseXml } from './nfse-xml';
 import { SefinClient, SefinMessage, SefinResult, SefinTransportError } from './sefin.client';
 import { FiscalActor, FiscalSettingsService } from './settings.service';
 import { signXml } from './xml-signer';
+import { BillingExternalInput, invoiceByNumber, issuedElsewhereFor, linkIssuedElsewhere } from './external-invoice';
 import { InvoiceOriginService, originAreaOf, originOf, ResolvedOrigin } from './invoice.origin';
 import { CompanyEntityService } from 'src/features/company-entity/entity.service';
 import { DocumentService } from 'src/features/commercial/document.service';
@@ -409,28 +410,115 @@ export class FiscalInvoiceService {
     return { ok: true };
   }
 
-  /** Nota emitida fora do sistema: só o registro (número, data, arquivo), para entrar nos vínculos e no saldo. */
+  /**
+   * Nota emitida fora do sistema: só o registro (número, data, arquivo), para entrar nos vínculos e no saldo.
+   * Se a mesma nota já chegou pelo ambiente nacional, as duas viram uma só (o faturamento do mês conta uma vez).
+   */
   async registerExternal(actor: FiscalActor, body: Record<string, unknown>) {
     const number = clean(body.number, 20);
     if (!number) throw new BadRequestException('Informe o número da nota');
     const issuedAt = dateOnly(body.issuedAt) ?? todayBr();
     const built = await this.build(actor.companyId, { ...body, description: body.description || `Nota ${number} emitida fora do sistema` });
     const created = await this.prisma.$transaction(async (tx) => {
-      const row = await tx.fiscal_Invoice.create({
-        data: {
-          ...this.dataOf(built), companyId: actor.companyId, provider: 'externa', status: 'autorizada', environment: 'producao',
-          number, issuedAt: noonUtc(issuedAt), externalUrl: clean(body.externalUrl) || null, accessKey: digits(body.accessKey).length === 50 ? digits(body.accessKey) : null,
-          createdByUserId: actor.userId, issuedByUserId: actor.userId,
-          ...(built.origin ? { links: { create: built.origin.links } } : {}),
-        },
+      const same = await invoiceByNumber(tx, actor.companyId, built.entityId, number);
+      if (same) throw new BadRequestException(`A nota nº ${same.number} já está no sistema${(same.origin as { auto?: string } | null)?.auto === 'faturamento' ? ' (registrada ao faturar a parcela)' : ''}.`);
+      const out = await this.storeExternal(tx, actor, built, {
+        number, issuedAt, externalUrl: clean(body.externalUrl) || null, accessKey: digits(body.accessKey),
+        links: built.origin?.links ?? [],
       });
-      await tx.fiscal_InvoiceEvent.create({ data: { invoiceId: row.id, kind: 'emitida', detail: { externa: true }, userId: actor.userId } });
-      await this.createReceivable(tx, actor, row.id);
-      return row;
+      await this.createReceivable(tx, actor, out.id);
+      return out;
     });
     // nota emitida fora para uma parcela ou boletim: fatura a origem com o número dela
     if (built.origin) await this.billOrigin(actor, created.id);
-    return this.get(actor.companyId, created.id);
+    return { ...(await this.get(actor.companyId, created.id)), warnings: created.warnings };
+  }
+
+  /**
+   * Grava a NF externa (autorizada, produção) e, se a mesma nota já foi lida do
+   * ambiente nacional, liga as duas. Comum ao registro à mão e ao faturamento.
+   */
+  private async storeExternal(tx: Tx, actor: FiscalActor, built: Awaited<ReturnType<FiscalInvoiceService['build']>>, opts: {
+    number: string; issuedAt: string; externalUrl?: string | null; accessKey?: string | null;
+    links: Prisma.Fiscal_InvoiceLinkCreateManyInvoiceInput[]; origin?: Record<string, unknown>;
+  }): Promise<{ id: number; warnings: string[] }> {
+    const accessKey = opts.accessKey && opts.accessKey.length === 50 ? opts.accessKey : null;
+    const data = this.dataOf(built);
+    const row = await tx.fiscal_Invoice.create({
+      data: {
+        ...data, companyId: actor.companyId, provider: 'externa', status: 'autorizada', environment: 'producao',
+        number: opts.number, issuedAt: noonUtc(opts.issuedAt), externalUrl: opts.externalUrl ?? null, accessKey,
+        createdByUserId: actor.userId, issuedByUserId: actor.userId,
+        ...(opts.origin ? { origin: opts.origin as Prisma.InputJsonValue } : {}),
+        ...(opts.links.length ? { links: { createMany: { data: opts.links } } } : {}),
+      },
+    });
+    await tx.fiscal_InvoiceEvent.create({ data: { invoiceId: row.id, kind: 'emitida', detail: { externa: true, ...(opts.origin?.auto ? { auto: String(opts.origin.auto) } : {}) }, userId: actor.userId } });
+    const issued = await issuedElsewhereFor(tx, actor.companyId, built.entityId, opts.number, accessKey);
+    const warnings = issued ? await linkIssuedElsewhere(tx, row.id, issued, actor.userId) : [];
+    return { id: row.id, warnings };
+  }
+
+  /**
+   * "Já emiti fora: registrar o número" ao faturar parcelas: a nota entra na área
+   * fiscal como externa, ligada às parcelas e às contas a receber. Mesma nota já
+   * no sistema (outra parcela da NF global, registro à mão): só se liga a ela.
+   * Chamado pelo ContractService.billMany (pelo token EXTERNAL_INVOICES).
+   */
+  async registerFromBilling(actor: { companyId: number; userId: number }, input: BillingExternalInput): Promise<{ invoiceId: number | null; warnings: string[] }> {
+    const contract = await this.prisma.commercial_Contract.findFirst({
+      where: { id: input.contractId, companyId: actor.companyId },
+      select: { id: true, number: true, title: true, customerId: true, entityId: true, kind: true },
+    });
+    if (!contract || !input.installments.length) return { invoiceId: null, warnings: [] };
+    const total = round2(input.installments.reduce((s, i) => s + i.amount, 0));
+    const recordIds = input.installments.map((i) => i.financialRecordId);
+    const links = input.installments.map((i) => ({ amount: i.amount, contractId: contract.id, installmentId: i.installmentId, financialRecordId: i.financialRecordId }));
+    const attach = async (tx: Tx, invoiceId: number, issuedAt: Date | null) => {
+      await tx.financialRecords.updateMany({ where: { id: { in: recordIds }, companyId: actor.companyId }, data: { fiscalInvoiceId: invoiceId, ...(issuedAt ? { invoiceIssuedAt: issuedAt } : {}) } });
+      await tx.financial_Retention.updateMany({ where: { financialRecordId: { in: recordIds } }, data: { fiscalInvoiceId: invoiceId } });
+    };
+
+    // a mesma nota já está no sistema: só liga as parcelas a ela
+    const entityId = contract.entityId ?? (await this.entityFor(actor.companyId, {}));
+    const same = await invoiceByNumber(this.prisma as unknown as Tx, actor.companyId, entityId, input.number);
+    if (same) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.fiscal_InvoiceLink.createMany({ data: links.map((l) => ({ ...l, invoiceId: same.id })) });
+        await attach(tx, same.id, same.issuedAt);
+        const origin = (same.origin ?? {}) as { auto?: string; issuedElsewhereId?: number; installmentIds?: number[] };
+        if (origin.auto === 'faturamento') {
+          const grow = origin.issuedElsewhereId ? {} : { grossValue: round2(Number(same.grossValue) + total), netValue: round2(Number(same.netValue) + total - input.retentions.reduce((s, r) => s + r.value, 0)) };
+          await tx.fiscal_Invoice.update({ where: { id: same.id }, data: { ...grow, origin: { ...origin, installmentIds: [...(origin.installmentIds ?? []), ...input.installments.map((i) => i.installmentId)] } as Prisma.InputJsonValue } });
+        }
+      });
+      return { invoiceId: same.id, warnings: [] };
+    }
+
+    const services = await this.prisma.fiscal_ServiceCode.findMany({ where: { companyId: actor.companyId, inactiveAt: null }, orderBy: [{ isDefault: 'desc' }, { id: 'asc' }] });
+    const forEntity = services.filter((s) => !s.entityIds.length || s.entityIds.includes(entityId));
+    const pool = forEntity.length ? forEntity : services;
+    const rental = contract.kind === 'locacao';
+    const service = (rental ? pool.find((s) => isRentalCode(s.nationalCode)) : pool.find((s) => !isRentalCode(s.nationalCode))) ?? pool[0];
+    if (!service) return { invoiceId: null, warnings: ['A nota foi registrada no faturamento, mas não entrou em Notas fiscais: cadastre um serviço fiscal em Fiscal → Serviços fiscais.'] };
+    const iss = input.retentions.find((r) => r.tax === 'iss');
+    const federal = Object.fromEntries(input.retentions.filter((r) => r.tax !== 'iss' && (FEDERAL_TAXES as readonly string[]).includes(r.tax)).map((r) => [r.tax, { rate: r.rate ?? null, value: r.value }]));
+    const built = await this.build(actor.companyId, {
+      entityId, takerKind: 'cliente', customerId: contract.customerId, serviceCodeId: service.id, grossValue: total, competence: input.issuedAt,
+      issWithheld: !!iss, ...(iss ? { issRate: iss.rate ?? round2((iss.value / (total || 1)) * 100) } : {}), retentions: federal,
+      description: `${contract.title} — NF ${input.number} emitida fora do sistema.`, reference: `Contrato ${contract.number}`,
+    });
+    const out = await this.prisma.$transaction(async (tx) => {
+      const stored = await this.storeExternal(tx, actor, built, {
+        number: input.number, issuedAt: input.issuedAt, links,
+        origin: { kind: 'installments', contractId: contract.id, installmentIds: input.installments.map((i) => i.installmentId), auto: 'faturamento', area: (['servico', 'treinamento', 'locacao'] as string[]).includes(contract.kind) ? contract.kind : null, label: `${contract.number} · NF ${input.number} registrada ao faturar` },
+      });
+      const fresh = await tx.fiscal_Invoice.findUniqueOrThrow({ where: { id: stored.id }, select: { issuedAt: true } });
+      await attach(tx, stored.id, fresh.issuedAt);
+      await tx.fiscal_Invoice.update({ where: { id: stored.id }, data: { originBilledAt: new Date() } });
+      return stored;
+    });
+    return { invoiceId: out.id, warnings: out.warnings };
   }
 
   // ------------------------------------------------------------------ emissão

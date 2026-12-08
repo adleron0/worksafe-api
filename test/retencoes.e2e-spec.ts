@@ -225,7 +225,8 @@ describe('Retenção de impostos no faturamento (e2e)', () => {
     expect(contract).toMatchObject({ retentionRates: {}, retentionRatesFrom: null, retained: 0 });
     const [a, b] = contract.installments;
     // contrato sem alíquotas: a primeira nota com retenção ensina (IR só em valor não vira alíquota)
-    await faturar(h, contract.id, a.id, { invoiceNumber: 'NF-31', retentions: [{ tax: 'iss', rate: 5 }, { tax: 'inss', rate: 11 }, { tax: 'ir', value: 100 }] }).expect(201);
+    const first = (await faturar(h, contract.id, a.id, { invoiceNumber: 'NF-31', retentions: [{ tax: 'iss', rate: 5 }, { tax: 'inss', rate: 11 }, { tax: 'ir', value: 100 }] }).expect(201)).body;
+    expect(first.warnings).toEqual([expect.stringContaining('cadastre um serviço fiscal')]);
     let fresh = (await api().get(`/commercial/contracts/${contract.id}`).set(h).expect(200)).body;
     expect(fresh).toMatchObject({ retentionRates: { iss: 5, inss: 11 }, retentionRatesFrom: null });
     // card "Retido (impostos)": ISS 514,73 + INSS 1.132,40 + IR 100
@@ -238,7 +239,7 @@ describe('Retenção de impostos no faturamento (e2e)', () => {
     fresh = (await api().get(`/commercial/contracts/${contract.id}`).set(h).expect(200)).body;
     // INSS só em valor mantém a alíquota que havia
     expect(fresh.retentionRates).toEqual({ iss: 2, inss: 11 });
-    // NF registrada à mão conta no "Com nota" e no saldo a notar do contrato, sem virar documento fiscal
+    // sem serviço fiscal cadastrado a NF registrada não entra em Notas fiscais: conta no "Com nota" e no saldo pelo próprio registro
     const summary = (await api().get(`/fiscal/contracts/${contract.id}/summary`).set(auth(company.id, [...ALL, 'view_nfse'])).expect(200)).body;
     expect(summary.registered.map((r: any) => [r.number, r.amount])).toEqual([['NF-31', a.value], ['NF-33', b.value]]);
     expect(summary).toMatchObject({ invoiced: Math.round((a.value + b.value) * 100) / 100, balance: Math.round((contract.value - a.value - b.value) * 100) / 100, invoices: [] });

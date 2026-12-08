@@ -6,6 +6,8 @@ import { contractPlanOf, parsePlan } from './measurement.plan';
 import { netWith, parseRates, parseRetentions, ratesFromOf, ratesOf, saveContractRates, saveRatesOf, writeRetentions } from 'src/features/financial/retention.service';
 import { isRentalCode, serviceDefaultsOf } from 'src/features/fiscal/invoice.calc';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
+import { EXTERNAL_INVOICES, ExternalInvoices, releaseAutoExternal } from 'src/features/fiscal/external-invoice';
 import { CommercialContractStatus, Prisma, financialRecordsStatus, paymentMethods } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { assertNoAuthorizedInvoice, attachToInvoice, coverageInvoice } from 'src/features/fiscal/fiscal.guards';
@@ -59,7 +61,7 @@ type ContractRow = Prisma.Commercial_ContractGetPayload<{ include: typeof FULL }
 @Injectable()
 export class ContractService {
   constructor(private readonly prisma: PrismaService, private readonly cache: CacheService, private readonly wallet: SellerWalletService,
-    private readonly orders: ServiceOrderService, private readonly measurements: MeasurementService) {}
+    private readonly orders: ServiceOrderService, private readonly measurements: MeasurementService, private readonly moduleRef: ModuleRef) {}
 
   // ------------------------------------------------------------------ criação
 
@@ -672,12 +674,26 @@ export class ContractService {
       return out;
     });
     if (covering) await attachToInvoice(this.prisma, covering.id, recordIds.map((recordId, index) => ({ id: recordId, amount: values[index] })), covering.issuedAtDate);
+    // "já emiti fora": a nota entra em Notas fiscais como externa (a emitida pelo sistema já existe e chama com fromInvoiceId)
+    const warnings: string[] = [];
+    if (!covering && blank(body.fromInvoiceId)) {
+      try {
+        const externals = this.moduleRef.get<ExternalInvoices>(EXTERNAL_INVOICES, { strict: false });
+        const out = await externals.registerFromBilling(actor, {
+          contractId: id, number: invoiceNumber, issuedAt: invoiceDate, retentions,
+          installments: chosen.map((inst, index) => ({ installmentId: inst.id, financialRecordId: recordIds[index], amount: values[index] })),
+        });
+        warnings.push(...out.warnings);
+      } catch (error) {
+        warnings.push(`O faturamento foi feito, mas a nota não entrou em Notas fiscais: ${error instanceof Error ? error.message : 'erro desconhecido'}`);
+      }
+    }
     for (const recordId of recordIds) await this.wallet.syncRecordSafe(recordId);
     if (deposits.some((d) => d > 0)) {
       const fresh = await this.prisma.commercial_Contract.findUnique({ where: { id }, select: { depositRecordId: true } });
       if (fresh?.depositRecordId) await this.wallet.syncRecordSafe(fresh.depositRecordId);
     }
-    return { ...(await this.get(actor, id)), financialRecordId: recordIds[0], financialRecordIds: recordIds };
+    return { ...(await this.get(actor, id)), financialRecordId: recordIds[0], financialRecordIds: recordIds, warnings };
   }
 
   /** Alíquotas que o cliente deste contrato costuma reter (sugeridas ao faturar). */
@@ -701,6 +717,8 @@ export class ContractService {
     if (deposit > 0) await assertDepositOpen(this.prisma, id);
     const depositRecordId = await this.prisma.$transaction(async (tx) => {
       if (record) await tx.financialRecords.update({ where: { id: record.id }, data: { inactiveAt: new Date(), status: 'cancelled' } });
+      // NF externa criada por este faturamento: solta a parcela (sem outras, sai e a nota do ambiente nacional volta a contar)
+      await releaseAutoExternal(tx, actor.companyId, record?.id ?? null, installmentId);
       await tx.commercial_ContractInstallment.update({ where: { id: installmentId }, data: { financialRecordId: null, billedAt: null, depositValue: null, billedEarly: false, billedEarlyReason: null } });
       // a caução retida nesta nota volta
       return removeDeposit(tx, id, deposit);
