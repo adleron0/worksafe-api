@@ -197,29 +197,77 @@ export const WRITE_TOOLS: ToolDefinition[] = [
   {
     name: 'nova_turma_rascunho',
     title: 'Preparando a nova turma',
-    description: 'Abre uma nova turma copiando uma turma anterior (curso, preço, local, vagas, textos) com novas datas. A turma nasce FECHADA e fora do site; publicar é outra ação, com confirmação.',
-    inputSchema: obj({ turmaModeloId: int('Id da turma a copiar (de listar_turmas)'), inicio: str('Início (AAAA-MM-DD)'), fim: str('Fim (AAAA-MM-DD)'), nome: str('Nome da nova turma (opcional)'), imagemUrl: str('Imagem da turma (opcional, já no WorkSafe); sem ela, usa a da turma modelo') }, ['turmaModeloId', 'inicio', 'fim']),
+    description: 'Abre uma nova turma com novas datas. Com turmaModeloId, copia a turma anterior (curso, preço, local, vagas, textos); sem turma anterior, use cursoId (de listar_cursos) e a turma nasce do cadastro do curso. Preço, vagas e local informados valem por cima da cópia. A turma nasce FECHADA e fora do site; publicar é outra ação, com confirmação.',
+    inputSchema: obj({
+      turmaModeloId: int('Id da turma a copiar (de listar_turmas). Use quando o curso já teve turma'),
+      cursoId: int('Id do curso (de listar_cursos). Use quando o curso ainda não tem turma para copiar'),
+      inicio: str('Início (AAAA-MM-DD)'), fim: str('Fim (AAAA-MM-DD)'),
+      nome: str('Nome da nova turma (opcional)'),
+      preco: num('Valor por aluno em reais (opcional; na cópia, troca o da turma modelo)'),
+      vagas: int('Número de vagas (opcional)'),
+      local: str('Endereço do local (opcional)'), cidade: str('Cidade (opcional)'), uf: str('UF, duas letras (opcional)'),
+      imagemUrl: str('Imagem da turma (opcional, já no WorkSafe); sem ela, usa a da turma modelo ou a do curso'),
+    }, ['inicio', 'fim']),
     permissions: ['create_classes'],
     risk: 'draft',
     run: async (ctx, input, deps) => {
       if (!isDate(input.inicio) || !isDate(input.fim) || input.fim < input.inicio) throw new ToolRefusal('Informe início e fim válidos (AAAA-MM-DD), com o fim depois do início');
       if (input.inicio < todayBr()) throw new ToolRefusal('A turma nova não pode começar no passado');
       if (input.imagemUrl && !ImageIntakeService.ownUrl(input.imagemUrl)) throw new ToolRefusal('A imagem precisa já estar no WorkSafe (suba antes com link_para_enviar_imagens)');
-      const source = await deps.prisma.courseClass.findFirst({ where: { id: positiveInt(input.turmaModeloId) ?? 0, companyId: ctx.companyId } });
-      if (!source) throw new ToolRefusal('Turma modelo não encontrada');
-      const { id: _id, createdAt: _c, updatedAt: _u, inactiveAt: _i, faq, whyUs, ...rest } = source as any;
+      const modelId = positiveInt(input.turmaModeloId);
+      const courseId = positiveInt(input.cursoId);
+      if (!modelId && !courseId) throw new ToolRefusal('Informe a turma modelo (turmaModeloId) ou, se o curso ainda não teve turma, o curso (cursoId)');
+      const price = input.preco === undefined || input.preco === null ? undefined : Number(input.preco);
+      if (price !== undefined && (!Number.isFinite(price) || price < 0)) throw new ToolRefusal('Preço inválido');
+      const seats = input.vagas === undefined || input.vagas === null ? undefined : positiveInt(input.vagas);
+      if (input.vagas !== undefined && input.vagas !== null && !seats) throw new ToolRefusal('Número de vagas inválido');
+      const uf = text(input.uf, 2)?.toUpperCase();
+      if (uf && !/^[A-Z]{2}$/.test(uf)) throw new ToolRefusal('UF inválida (duas letras)');
+      // só o que a pessoa informou vale por cima da cópia
+      const overrides: Record<string, unknown> = {};
+      if (price !== undefined) Object.assign(overrides, { price: Math.round(price * 100) / 100, discountPrice: null });
+      if (seats) Object.assign(overrides, { maxSubscriptions: seats, unlimitedSubscriptions: false });
+      if (text(input.local, 255)) overrides.address = text(input.local, 255);
+      if (text(input.cidade, 255)) overrides.city = text(input.cidade, 255);
+      if (uf) overrides.state = uf;
       const start = new Date(`${input.inicio}T12:00:00Z`);
       const end = new Date(`${input.fim}T12:00:00Z`);
-      const created = await deps.prisma.courseClass.create({
-        data: {
-          ...rest, faq: faq ?? undefined, whyUs: whyUs ?? undefined,
-          name: text(input.nome, 200) || source.name, initialDate: start, finalDate: end, imageUrl: input.imagemUrl || source.imageUrl,
-          active: false, openClass: false, allowSubscriptions: false, allowCheckout: false, landingPagesDates: null,
-          periodSubscriptionsInitialDate: null, periodSubscriptionsFinalDate: null,
-        },
-      });
+      // fechada = fora do site e sem inscrição (openClass/allowSubscriptions). `active` fica true como nas
+      // turmas da tela: false aqui deixava a turma "Inativa" sem estar arquivada, e o Reabrir dava 409.
+      const closed = { active: true, openClass: false, allowSubscriptions: false, allowCheckout: false, landingPagesDates: null, periodSubscriptionsInitialDate: null, periodSubscriptionsFinalDate: null };
+
+      let data: Record<string, unknown>;
+      let origem: string;
+      if (modelId) {
+        const source = await deps.prisma.courseClass.findFirst({ where: { id: modelId, companyId: ctx.companyId } });
+        if (!source) throw new ToolRefusal('Turma modelo não encontrada');
+        if (courseId && courseId !== source.courseId) throw new ToolRefusal('A turma modelo é de outro curso: para outro curso, use só o cursoId');
+        const { id: _id, createdAt: _c, updatedAt: _u, inactiveAt: _i, faq, whyUs, ...rest } = source as any;
+        data = { ...rest, faq: faq ?? undefined, whyUs: whyUs ?? undefined, name: text(input.nome, 100) || source.name, imageUrl: input.imagemUrl || source.imageUrl };
+        origem = `cópia da turma ${source.id}`;
+      } else {
+        const course = await deps.prisma.course.findFirst({ where: { id: courseId!, companyId: ctx.companyId, inactiveAt: null } });
+        if (!course) throw new ToolRefusal('Curso não encontrado');
+        const certificate = await deps.prisma.couseCertificate.findFirst({ where: { courseId: course.id, companyId: ctx.companyId, active: true }, orderBy: { id: 'desc' }, select: { id: true } });
+        const days = Math.round((end.getTime() - start.getTime()) / 86400000) + 1;
+        data = {
+          companyId: ctx.companyId, entityId: course.entityId ?? undefined, courseId: course.id, certificateId: certificate?.id ?? null,
+          name: (text(input.nome, 100) || course.name).slice(0, 100),
+          hoursDuration: course.hoursDuration, daysDuration: days, description: course.description,
+          gradeTheory: course.gradeTheory, gradePracticle: course.gradePracticle,
+          faq: course.faq ?? undefined, imageUrl: input.imagemUrl || course.imageUrl,
+        };
+        origem = 'nova, a partir do cadastro do curso';
+      }
+      const created = await deps.prisma.courseClass.create({ data: { ...data, ...overrides, initialDate: start, finalDate: end, ...closed } as any });
       await evict(CLASSES_CACHE);
-      return { id: created.id, nome: created.name, inicio: iso(created.initialDate), fim: iso(created.finalDate), situacao: 'fechada e fora do site', link: `/treinamentos/turmas/${created.id}` };
+      const faltando = [created.price === null && 'preço', created.maxSubscriptions === null && !created.unlimitedSubscriptions && 'vagas', !created.address && 'local'].filter(Boolean);
+      return {
+        id: created.id, nome: created.name, inicio: iso(created.initialDate), fim: iso(created.finalDate), origem,
+        preco: created.price === null ? null : brl(created.price), vagas: created.maxSubscriptions, local: [created.address, created.city, created.state].filter(Boolean).join(', ') || null,
+        ...(faltando.length ? { faltaPreencher: faltando } : {}),
+        situacao: 'fechada e fora do site', link: `/treinamentos/turmas/${created.id}`,
+      };
     },
   },
 

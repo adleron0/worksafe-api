@@ -164,7 +164,7 @@ describe('Bots de IA (e2e)', () => {
     const run = await waitRun(company.id, runId);
     expect(run.steps.map((step: any) => [step.tool, step.status])).toEqual([['nova_turma_rascunho', 'ok'], ['publicar_turma', 'pending']]);
     const created = await db.courseClass.findUnique({ where: { id: newId } });
-    expect(created).toMatchObject({ name: 'NR-35 Janeiro', active: false, openClass: false, courseId: turma.courseId, companyId: company.id });
+    expect(created).toMatchObject({ name: 'NR-35 Janeiro', active: true, inactiveAt: null, openClass: false, allowSubscriptions: false, courseId: turma.courseId, companyId: company.id });
 
     const view = (await api().get(`/ai/conversations/${conversation.id}`).set(auth(company.id)).expect(200)).body;
     expect(view.pendingActions).toHaveLength(1);
@@ -190,6 +190,39 @@ describe('Bots de IA (e2e)', () => {
     expect(after.messages[after.messages.length - 1]).toMatchObject({ role: 'notice', text: expect.stringContaining('Ação confirmada') });
     const statuses = (await db.ai_ToolCall.findMany({ orderBy: { id: 'asc' } })).map((row) => [row.tool, row.status]);
     expect(statuses).toEqual([['nova_turma_rascunho', 'ok'], ['publicar_turma', 'pending'], ['publicar_turma', 'ok']]);
+  });
+
+  it('turma nova pelo curso (sem turma anterior) e cópia com preço, vagas e local trocados', async () => {
+    const { company, turma, db } = await cenario();
+    const course2 = await makeCourse(company.id, { name: 'APH', hoursDuration: 16 } as any);
+    const bot = await botOf(company.id, 'treinamentos');
+    const conversation = (await api().post(`/ai/bots/${bot.id}/conversations`).set(auth(company.id)).expect(201)).body;
+    const start = new Date(Date.now() + 40 * 86400000).toISOString().slice(0, 10);
+    const end = new Date(Date.now() + 44 * 86400000).toISOString().slice(0, 10);
+    const results: any[] = [];
+    const grab = (req: any) => results.push(JSON.parse(req.messages[req.messages.length - 1].results[0].content));
+    FakeProvider.script([
+      () => ({ toolCalls: [{ name: 'nova_turma_rascunho', input: { cursoId: course2.id, inicio: start, fim: end, preco: 400, vagas: 15, local: 'Rua A, 10', cidade: 'Vitória', uf: 'es' } }] }),
+      (req) => { grab(req); return { toolCalls: [{ name: 'nova_turma_rascunho', input: { cursoId: course2.id, inicio: start, fim: end } }] }; },
+      (req) => { grab(req); return { toolCalls: [{ name: 'nova_turma_rascunho', input: { turmaModeloId: turma.id, inicio: start, fim: end, preco: 250.5, vagas: 8 } }] }; },
+      (req) => { grab(req); return { toolCalls: [{ name: 'nova_turma_rascunho', input: { turmaModeloId: turma.id, cursoId: course2.id, inicio: start, fim: end } }] }; },
+      (req) => { grab(req); return { toolCalls: [{ name: 'nova_turma_rascunho', input: { inicio: start, fim: end } }] }; },
+      () => ({ text: 'ok' }),
+    ]);
+    const { runId } = (await api().post(`/ai/conversations/${conversation.id}/messages`).set(auth(company.id)).send({ text: 'Abre turma de APH' }).expect(201)).body;
+    const run = await waitRun(company.id, runId);
+    expect(run.steps.map((step: any) => step.status)).toEqual(['ok', 'ok', 'ok', 'refused', 'refused']);
+
+    const aph = await db.courseClass.findUnique({ where: { id: results[0].id } });
+    expect(aph).toMatchObject({ courseId: course2.id, companyId: company.id, name: 'APH', hoursDuration: 16, daysDuration: 5, maxSubscriptions: 15, unlimitedSubscriptions: false, address: 'Rua A, 10', city: 'Vitória', state: 'ES', active: true, inactiveAt: null, openClass: false, allowSubscriptions: false, allowCheckout: false });
+    expect(Number(aph!.price)).toBe(400);
+    expect(results[0]).toMatchObject({ origem: 'nova, a partir do cadastro do curso', situacao: 'fechada e fora do site' });
+    expect(results[0].faltaPreencher).toBeUndefined();
+    expect(results[1].faltaPreencher).toEqual(['preço', 'vagas', 'local']);
+
+    const copy = await db.courseClass.findUnique({ where: { id: results[2].id } });
+    expect(copy).toMatchObject({ courseId: turma.courseId, maxSubscriptions: 8, discountPrice: null, openClass: false });
+    expect(Number(copy!.price)).toBe(250.5);
   });
 
   it('cancelar a ação e ação expirada', async () => {
