@@ -18,6 +18,7 @@ import { addDeposit, assertDepositOpen, depositOf, removeDeposit } from './depos
 import { WorkProgress, workProgressOf, workStateOf } from './work-progress';
 import { syncProgressReminders } from './progress-measurement';
 import { ownProposalIds } from './ownership';
+import { lockContract } from './locks';
 import { ServiceOrderService } from 'src/features/operations/service-order.service';
 
 type Body = Record<string, any>;
@@ -167,6 +168,14 @@ export class ContractService {
   private async byId(companyId: number, id: number): Promise<ContractRow> {
     const row = await this.prisma.commercial_Contract.findFirst({ where: { id, companyId }, include: FULL });
     if (!row) throw new NotFoundException('Contrato não encontrado');
+    return row;
+  }
+
+  /** A venda, se a pessoa pode vê-la: sem a permissão de ver todas, só as das propostas dela ("só as minhas" vale em toda rota). */
+  private async ownedById(actor: ContractActor, id: number): Promise<ContractRow> {
+    const row = await this.byId(actor.companyId, id);
+    const own = await ownProposalIds(this.prisma, { ...actor, seesAll: actor.seesAll !== false });
+    if (own && !own.includes(row.proposalId)) throw new NotFoundException('Contrato não encontrado');
     return row;
   }
 
@@ -384,14 +393,11 @@ export class ContractService {
   }
 
   async get(actor: ContractActor, id: number) {
-    const row = await this.byId(actor.companyId, id);
-    const own = await ownProposalIds(this.prisma, { ...actor, seesAll: actor.seesAll !== false });
-    if (own && !own.includes(row.proposalId)) throw new NotFoundException('Contrato não encontrado');
-    return this.present(row);
+    return this.present(await this.ownedById(actor, id));
   }
 
   async document(actor: ContractActor, id: number) {
-    const row = await this.byId(actor.companyId, id);
+    const row = await this.ownedById(actor, id);
     if (!row.documentHtml) throw new NotFoundException('Este contrato não tem documento: o aceite foi registrado sem envio pelo sistema');
     return { html: row.documentHtml, hash: row.documentHash };
   }
@@ -412,7 +418,7 @@ export class ContractService {
    * aceite na maioria das vendas e o que o financeiro cita na nota fiscal.
    */
   async setCustomerOrder(actor: ContractActor, id: number, body: Body, file?: { location?: string; originalname?: string }) {
-    await this.byId(actor.companyId, id);
+    await this.ownedById(actor, id);
     await this.prisma.commercial_Contract.update({ where: { id }, data: this.customerOrderData(body, file) });
     // com o pedido em mãos, a ordem de serviço que esperava por ele segue para a mobilização
     await this.orders.onCustomerOrder(id, actor.userId);
@@ -553,7 +559,7 @@ export class ContractService {
   // ------------------------------------------------------------------ alteração
 
   async update(actor: ContractActor, id: number, body: Body) {
-    const row = await this.byId(actor.companyId, id);
+    const row = await this.ownedById(actor, id);
     const startDate = 'startDate' in body ? (blank(body.startDate) ? null : dateOf(body.startDate, 'Início')) : iso(row.startDate);
     const endDate = 'endDate' in body ? (blank(body.endDate) ? null : dateOf(body.endDate, 'Conclusão')) : iso(row.endDate);
     if (startDate && endDate && endDate < startDate) throw new BadRequestException('A conclusão não pode ser antes do início');
@@ -565,15 +571,19 @@ export class ContractService {
   }
 
   async setStatus(actor: ContractActor, id: number, body: Body) {
-    const row = await this.byId(actor.companyId, id);
+    const row = await this.ownedById(actor, id);
     const target = String(body.status) as CommercialContractStatus;
     if (!STATUSES.includes(target)) throw new BadRequestException('Situação inválida');
     if (target === row.status) return this.get(actor, id);
-    if (target === 'cancelado') {
-      const open = await this.prisma.financialRecords.count({ where: { contractId: id, inactiveAt: null, status: { notIn: [...PAID, 'cancelled'] } } });
-      if (open > 0) throw new ConflictException(`Há ${open} conta(s) a receber em aberto deste contrato: desfaça o faturamento ou dê baixa antes de cancelar`);
-    }
-    await this.prisma.commercial_Contract.update({ where: { id }, data: { status: target, statusNote: clean(body.note, 500) || null } });
+    await this.prisma.$transaction(async (tx) => {
+      // com a venda travada: ninguém fatura entre a conferência e o cancelamento
+      await lockContract(tx, id);
+      if (target === 'cancelado') {
+        const open = await tx.financialRecords.count({ where: { contractId: id, inactiveAt: null, status: { notIn: [...PAID, 'cancelled'] } } });
+        if (open > 0) throw new ConflictException(`Há ${open} conta(s) a receber em aberto deste contrato: desfaça o faturamento ou dê baixa antes de cancelar`);
+      }
+      await tx.commercial_Contract.update({ where: { id }, data: { status: target, statusNote: clean(body.note, 500) || null } });
+    });
     return this.get(actor, id);
   }
 
@@ -594,7 +604,7 @@ export class ContractService {
    * rateadas entre as parcelas pelo valor de cada uma.
    */
   async billMany(actor: ContractActor, id: number, body: Body) {
-    const row = await this.byId(actor.companyId, id);
+    const row = await this.ownedById(actor, id);
     if (row.status !== 'vigente') throw new ConflictException(`Contrato ${row.status}: não recebe faturamento novo`);
     const ids = [...new Set((Array.isArray(body.installmentIds) ? body.installmentIds : []).map(Number).filter((n: number) => Number.isInteger(n) && n > 0))] as number[];
     if (!ids.length) throw new BadRequestException('Escolha as parcelas da nota');
@@ -644,6 +654,9 @@ export class ContractService {
     if (chosen.length === 1 && netRaw !== null && deposits[0] > 0 && netRaw > values[0] - deposits[0]) throw new BadRequestException('Valor líquido deve ficar abaixo do valor da parcela menos a caução');
 
     const recordIds = await this.prisma.$transaction(async (tx) => {
+      // venda travada até o fim: cancelamento e caução não se cruzam com este faturamento
+      const status = await lockContract(tx, id);
+      if (status !== 'vigente') throw new ConflictException(`Contrato ${status}: não recebe faturamento novo`);
       const out: number[] = [];
       // "guardar estas retenções para o contrato": o próximo faturamento já vem com elas
       await saveContractRates(tx, id, retentions, saveRatesOf(body));
@@ -713,7 +726,7 @@ export class ContractService {
 
   /** Alíquotas que o cliente deste contrato costuma reter (sugeridas ao faturar). */
   async setRetentionRates(actor: ContractActor, id: number, body: Body) {
-    await this.byId(actor.companyId, id);
+    await this.ownedById(actor, id);
     const rates = parseRates(body.rates);
     await this.prisma.commercial_Contract.update({ where: { id }, data: { retentionRates: rates ? (rates as Prisma.InputJsonValue) : Prisma.JsonNull } });
     return this.get(actor, id);
@@ -721,7 +734,7 @@ export class ContractService {
 
   /** Desfaz o faturamento de uma parcela que ainda não foi paga: o título sai do Contas a Receber. */
   async unbill(actor: ContractActor, id: number, installmentId: number) {
-    const row = await this.byId(actor.companyId, id);
+    const row = await this.ownedById(actor, id);
     const installment = row.installments.find((inst) => inst.id === installmentId);
     if (!installment) throw new NotFoundException('Parcela não encontrada');
     if (!installment.financialRecordId) throw new ConflictException('Esta parcela ainda não foi faturada');
@@ -731,6 +744,13 @@ export class ContractService {
     const deposit = Number(installment.depositValue ?? 0);
     if (deposit > 0) await assertDepositOpen(this.prisma, id);
     const depositRecordId = await this.prisma.$transaction(async (tx) => {
+      await lockContract(tx, id);
+      // relida com a venda travada: outra pessoa pode ter desfeito ou recebido nesse meio-tempo
+      const current = await tx.commercial_ContractInstallment.findUnique({ where: { id: installmentId }, select: { financialRecordId: true } });
+      if (current?.financialRecordId !== installment.financialRecordId) throw new ConflictException('Esta parcela mudou enquanto você mexia nela: atualize a tela');
+      if (record && PAID.includes((await tx.financialRecords.findUnique({ where: { id: record.id }, select: { status: true } }))?.status ?? 'waiting')) {
+        throw new ConflictException('Esta parcela já foi paga: estorne a baixa em Contas a Receber antes de desfazer o faturamento');
+      }
       if (record) await tx.financialRecords.update({ where: { id: record.id }, data: { inactiveAt: new Date(), status: 'cancelled' } });
       // NF externa criada por este faturamento: solta a parcela (sem outras, sai e a nota do ambiente nacional volta a contar)
       await releaseAutoExternal(tx, actor.companyId, record?.id ?? null, installmentId);
@@ -754,7 +774,7 @@ export class ContractService {
 
   /** Cria a turma fechada (sem checkout, ligada ao cliente) de um item de treinamento do contrato. */
   async createClass(actor: ContractActor, id: number, index: number, body: Body) {
-    const row = await this.byId(actor.companyId, id);
+    const row = await this.ownedById(actor, id);
     if (row.status === 'cancelado') throw new ConflictException('Contrato cancelado');
     const slots = ((row.classes as unknown as ClassSlot[]) ?? []).map((slot) => ({ ...slot, classIds: [...(slot.classIds ?? [])] }));
     const slot = slots[index];
@@ -769,6 +789,13 @@ export class ContractService {
     const name = (clean(body.name, 100) || `${course.name} — ${row.customer.name}`).slice(0, 100);
 
     const created = await this.prisma.$transaction(async (tx) => {
+      // com a venda travada, confere de novo a vaga do item: dois cliques não criam turma a mais
+      if ((await lockContract(tx, id)) === 'cancelado') throw new ConflictException('Contrato cancelado');
+      const fresh = await tx.commercial_Contract.findUniqueOrThrow({ where: { id }, select: { classes: true } });
+      const freshSlots = ((fresh.classes as unknown as ClassSlot[]) ?? []).map((item) => ({ ...item, classIds: [...(item.classIds ?? [])] }));
+      if (!freshSlots[index] || freshSlots[index].classIds.length >= Math.max(1, Math.ceil(freshSlots[index].quantity))) throw new ConflictException('Todas as turmas deste item já foram criadas');
+      slots.splice(0, slots.length, ...freshSlots);
+      const slot = slots[index];
       const klass = await tx.courseClass.create({ data: {
         companyId: actor.companyId, customerId: row.customerId, courseId: course.id, name, classCode: row.number,
         // turma fechada: fora do site, sem venda e sem inscrição pública

@@ -15,6 +15,7 @@ type Body = Record<string, any>;
 const KINDS: CommercialProposalKind[] = ['servico', 'treinamento', 'locacao'];
 const CODE_TTL_MINUTES = 15;
 const CODE_MAX_ATTEMPTS = 5;
+const CODE_RESEND_SECONDS = 60;
 
 // ---------------------------------------------------------------- padrões
 
@@ -586,6 +587,10 @@ export class DocumentService {
   async requestCode(key: string) {
     const row = await this.openForDecision(key);
     if (!this.codeRequired(row)) return { required: false };
+    // um código por minuto: pedir de novo zera as tentativas, então sem esse intervalo dava para chutar sem limite
+    if (row.acceptCodeExpiresAt && row.acceptCodeExpiresAt.getTime() - CODE_TTL_MINUTES * 60000 + CODE_RESEND_SECONDS * 1000 > Date.now()) {
+      throw new BadRequestException('Um código acabou de ser enviado. Confira o e-mail ou aguarde um minuto para pedir outro.');
+    }
     const code = String(randomInt(0, 1000000)).padStart(6, '0');
     await this.send(row.contactEmail!, `Código de confirmação — proposta ${row.number}`,
       `<p>Use o código abaixo para confirmar o aceite da proposta ${escape(row.number)}:</p><p style="font-size:24px;letter-spacing:4px"><strong>${code}</strong></p><p>O código vale por ${CODE_TTL_MINUTES} minutos. Se você não pediu este código, ignore este e-mail.</p>`);
@@ -607,17 +612,18 @@ export class DocumentService {
     if (body.declaration !== true) throw new BadRequestException('É preciso declarar que tem poderes para representar a empresa');
     if (body.termsAccepted !== true) throw new BadRequestException('É preciso concordar com os termos da proposta');
     // quem aceita tem de ter lido exatamente este documento
-    if (!blank(body.hash) && body.hash !== row.frozenHash) throw new ConflictException('O documento mudou. Recarregue a página.');
+    if (row.frozenHash ? body.hash !== row.frozenHash : !blank(body.hash)) throw new ConflictException('O documento mudou. Recarregue a página.');
 
     const required = this.codeRequired(row);
     if (required) {
       if (!row.acceptCodeHash || !row.acceptCodeExpiresAt) throw new BadRequestException('Peça o código de confirmação');
       if (row.acceptCodeExpiresAt.getTime() < Date.now()) throw new BadRequestException('O código venceu. Peça um novo.');
-      if (row.acceptCodeAttempts >= CODE_MAX_ATTEMPTS) throw new BadRequestException('Muitas tentativas. Peça um novo código.');
-      if (sha256(`${row.id}:${String(body.code ?? '').replace(/\D/g, '')}`) !== row.acceptCodeHash) {
-        await this.prisma.commercial_Proposal.update({ where: { id: row.id }, data: { acceptCodeAttempts: { increment: 1 } } });
-        throw new BadRequestException('Código incorreto');
-      }
+      // a tentativa é gasta antes de conferir, de uma vez só no banco: pedidos em paralelo não passam do limite
+      const spent = await this.prisma.commercial_Proposal.updateMany({
+        where: { id: row.id, acceptCodeHash: row.acceptCodeHash, acceptCodeAttempts: { lt: CODE_MAX_ATTEMPTS } }, data: { acceptCodeAttempts: { increment: 1 } },
+      });
+      if (!spent.count) throw new BadRequestException('Muitas tentativas. Peça um novo código.');
+      if (sha256(`${row.id}:${String(body.code ?? '').replace(/\D/g, '')}`) !== row.acceptCodeHash) throw new BadRequestException('Código incorreto');
     }
 
     await this.prisma.$transaction(async (tx) => {

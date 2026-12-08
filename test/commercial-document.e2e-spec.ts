@@ -196,6 +196,7 @@ describe('Comercial — documento, link público e aceite (e2e)', () => {
     await post(aceite({ declaration: false })).expect(400);
     await post(aceite({ termsAccepted: undefined })).expect(400);
     await post(aceite({ hash: 'a'.repeat(64) })).expect(409); // leu outro documento
+    await post(aceite()).expect(409); // sem dizer qual documento leu
     expect((await testDb().commercial_Proposal.findUniqueOrThrow({ where: { id: proposal.id } })).status).toBe('visualizada');
 
     const done = (await post(aceite({ hash })).expect(201)).body;
@@ -223,8 +224,9 @@ describe('Comercial — documento, link público e aceite (e2e)', () => {
     const key = (await enviar(h, proposal.id)).publicKey;
     const view = (await api().get(pub(key)).expect(200)).body;
     expect(view).toMatchObject({ requiresCode: true, codeEmail: 'ma***@alfa.local' });
+    const hash = view.hash;
 
-    await ppost(`${pub(key)}/accept`).send(aceite()).expect(400); // sem pedir o código
+    await ppost(`${pub(key)}/accept`).send(aceite({ hash })).expect(400); // sem pedir o código
     const asked = (await ppost(`${pub(key)}/code`).expect(201)).body;
     expect(asked).toEqual({ required: true, sentTo: 'ma***@alfa.local' });
     expect(sent).toHaveLength(1);
@@ -236,9 +238,11 @@ describe('Comercial — documento, link público e aceite (e2e)', () => {
     expect(JSON.stringify(stored)).not.toContain(code);
 
     const wrong = code === '000000' ? '000001' : '000000';
-    await ppost(`${pub(key)}/accept`).send(aceite({ code: wrong })).expect(400);
+    await ppost(`${pub(key)}/accept`).send(aceite({ hash, code: wrong })).expect(400);
     expect((await testDb().commercial_Proposal.findUniqueOrThrow({ where: { id: proposal.id } })).acceptCodeAttempts).toBe(1);
-    await ppost(`${pub(key)}/accept`).send(aceite({ code })).expect(201);
+    // pedir outro código logo em seguida é recusado (pedir zera as tentativas)
+    await ppost(`${pub(key)}/code`).expect(400);
+    await ppost(`${pub(key)}/accept`).send(aceite({ hash, code })).expect(201);
     const evidence = (await api().get(`/commercial/proposals/${proposal.id}`).set(h)).body.events.find((e: any) => e.type === 'aceita');
     expect(evidence.codeVerified).toBe(true);
   });
@@ -247,15 +251,19 @@ describe('Comercial — documento, link público e aceite (e2e)', () => {
     const { h, proposal } = await cenario();
     withEmail();
     const key = (await enviar(h, proposal.id)).publicKey;
+    const hash = (await api().get(pub(key)).expect(200)).body.hash;
     await ppost(`${pub(key)}/code`).expect(201);
     const code = sent[0].html.match(/<strong>(\d{6})<\/strong>/)![1];
     const wrong = code === '999999' ? '999998' : '999999';
-    for (let i = 0; i < 5; i++) await ppost(`${pub(key)}/accept`).send(aceite({ code: wrong })).expect(400);
-    const blocked = await ppost(`${pub(key)}/accept`).send(aceite({ code })).expect(400); // nem o certo passa mais
+    // em paralelo: as tentativas são gastas no banco, uma a uma, e não passam de 5
+    const tries = await Promise.all(Array.from({ length: 8 }, () => ppost(`${pub(key)}/accept`).send(aceite({ hash, code: wrong }))));
+    expect(tries.every((r) => r.status === 400)).toBe(true);
+    expect((await testDb().commercial_Proposal.findUniqueOrThrow({ where: { id: proposal.id } })).acceptCodeAttempts).toBe(5);
+    const blocked = await ppost(`${pub(key)}/accept`).send(aceite({ hash, code })).expect(400); // nem o certo passa mais
     expect(JSON.stringify(blocked.body)).toContain('Muitas tentativas');
 
     await testDb().commercial_Proposal.update({ where: { id: proposal.id }, data: { acceptCodeAttempts: 0, acceptCodeExpiresAt: new Date(Date.now() - 1000) } });
-    const expired = await ppost(`${pub(key)}/accept`).send(aceite({ code })).expect(400);
+    const expired = await ppost(`${pub(key)}/accept`).send(aceite({ hash, code })).expect(400);
     expect(JSON.stringify(expired.body)).toContain('venceu');
   });
 

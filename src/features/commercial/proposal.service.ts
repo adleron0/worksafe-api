@@ -7,7 +7,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { ActivityService } from './activity.service';
 import { CommercialService, PricingSnapshot } from './commercial.service';
 import { ContractService } from './contract.service';
-import { installmentValues, workMarksProblem } from './installments';
+import { installmentValues, installmentsProblem, workMarksProblem } from './installments';
 import { ProposalImage, Schedule } from './document.blocks';
 import { DocumentData, DocumentService, ITEMS_MODES, ItemsMode, VARIABLES, renderDocument, sanitizeBody, sha256 } from './document.service';
 import { computeBase, price, PriceInput, PriceItemInput, PriceResult, PricingError, professionalCost, resolveRentalTax, resolveTax, round2 } from './pricing/engine';
@@ -19,6 +19,7 @@ import { RentalTerms, periodsEnd, rentalAvailability, rentalTermsOf } from 'src/
 type Body = Record<string, any>;
 type Tx = Prisma.TransactionClient;
 import { proposalsVisibleTo } from './ownership';
+import { claimProposal } from './locks';
 
 export interface Actor { userId: number; companyId: number; canSeeCosts: boolean; seesAll: boolean }
 
@@ -578,13 +579,14 @@ export class ProposalService {
   private async persist(tx: Tx, companyId: number, id: number, draft: Draft, snapshot: PricingSnapshot, result: ReturnType<ProposalService['calc']>) {
     const t = result.totals;
     const { sections, installments, images, schedule, rental, measurement, ...header } = draft;
-    await tx.commercial_Proposal.update({ where: { id }, data: {
+    // só rascunho é gravado: se, no meio do caminho, a proposta foi enviada ou aceita, nada muda
+    await claimProposal(tx, id, ['rascunho'], {
       ...header, rental: rental ? (rental as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
       measurement: measurement ? (measurement as unknown as Prisma.InputJsonValue) : Prisma.JsonNull, images: images as unknown as Prisma.InputJsonValue, schedule: schedule as unknown as Prisma.InputJsonValue, validUntil: header.validUntil ? asDate(header.validUntil) : null, referenceDate: asDate(header.referenceDate),
       snapshot: snapshot as unknown as Prisma.InputJsonValue,
       totalCost: round2(t.cost), totalSuggested: round2(t.suggested), totalNet: round2(t.net), totalTax: round2(t.tax), total: round2(t.total),
       profit: round2(t.profit), commission: round2(t.commission),
-    } });
+    });
     await tx.commercial_ProposalSection.deleteMany({ where: { proposalId: id } });
     await tx.commercial_ProposalInstallment.deleteMany({ where: { proposalId: id } });
     for (const [s, section] of sections.entries()) {
@@ -989,6 +991,13 @@ export class ProposalService {
   }
 
   async create(actor: Actor, body: Body) {
+    const prepared = await this.prepareNew(actor, body);
+    const { id } = await this.prisma.$transaction((tx) => this.insertNew(tx, actor, prepared));
+    return this.get(actor, id);
+  }
+
+  /** Monta e calcula uma proposta nova, sem gravar (a gravação é `insertNew`, dentro de uma transação). */
+  private async prepareNew(actor: Actor, body: Body) {
     const snapshot = await this.snapshotFor(actor, body);
     // Sem seções no corpo, a proposta nasce com as do tipo escolhido.
     const kind = (KINDS.includes(body.kind) ? body.kind : 'servico') as CommercialProposalKind;
@@ -999,17 +1008,17 @@ export class ProposalService {
     if (!this.explicitCommission(actor, body)) await this.applyCommissionDefault(actor.companyId, draft, snapshot);
     await this.assertRefs(actor.companyId, draft);
     await this.fill(actor.companyId, draft, snapshot);
-    const result = this.calc(draft, snapshot);
-    const id = await this.prisma.$transaction(async (tx) => {
-      const numbering = await this.nextNumber(tx, actor.companyId);
-      const created = await tx.commercial_Proposal.create({ data: {
-        companyId: actor.companyId, ...numbering, kind: draft.kind, customerId: draft.customerId, title: draft.title,
-        referenceDate: asDate(draft.referenceDate), snapshot: {}, createdByUserId: actor.userId || null,
-      } });
-      await this.persist(tx, actor.companyId, created.id, draft, snapshot, result);
-      return created.id;
-    });
-    return this.get(actor, id);
+    return { draft, snapshot, result: this.calc(draft, snapshot) };
+  }
+
+  private async insertNew(tx: Tx, actor: Actor, { draft, snapshot, result }: Awaited<ReturnType<ProposalService['prepareNew']>>) {
+    const numbering = await this.nextNumber(tx, actor.companyId);
+    const created = await tx.commercial_Proposal.create({ data: {
+      companyId: actor.companyId, ...numbering, kind: draft.kind, customerId: draft.customerId, title: draft.title,
+      referenceDate: asDate(draft.referenceDate), snapshot: {}, createdByUserId: actor.userId || null,
+    } });
+    await this.persist(tx, actor.companyId, created.id, draft, snapshot, result);
+    return { id: created.id, number: created.number };
   }
 
   async update(actor: Actor, id: number, body: Body) {
@@ -1028,7 +1037,13 @@ export class ProposalService {
   }
 
   /** Copia uma proposta existente para outra linha. `revisionOf` faz a cópia virar a revisão seguinte. */
-  private async copy(actor: Actor, source: ProposalRow, revisionOf?: ProposalRow, dealDiscount?: number) {
+  private async copy(actor: Actor, source: ProposalRow, revisionOf?: ProposalRow, dealDiscount?: number, revisableFrom: readonly CommercialProposalStatus[] = [...SENT, 'recusada', 'expirada']) {
+    const { write } = await this.prepareCopy(actor, source, revisionOf, dealDiscount, revisableFrom);
+    return this.prisma.$transaction(write);
+  }
+
+  /** Monta a cópia (ou revisão) fora da transação; `write` grava dentro da transação de quem chama. */
+  private async prepareCopy(actor: Actor, source: ProposalRow, revisionOf?: ProposalRow, dealDiscount?: number, revisableFrom: readonly CommercialProposalStatus[] = [...SENT, 'recusada', 'expirada']) {
     const draft = this.draftOf(source);
     // a revisão continua na negociação (com o desconto conjunto, ou o novo, se veio); a cópia nasce fora dela
     draft.dealDiscount = revisionOf ? dealDiscount ?? draft.dealDiscount : 0;
@@ -1037,7 +1052,7 @@ export class ProposalService {
       : await this.commercial.snapshot(actor.companyId, draft.referenceDate, draft.taxRegime, draft.costBaseId).catch(() => this.commercial.snapshot(actor.companyId, draft.referenceDate, draft.taxRegime));
     await this.fill(actor.companyId, draft, snapshot);
     const result = this.calc(draft, snapshot);
-    return this.prisma.$transaction(async (tx) => {
+    const write = async (tx: Tx) => {
       let numbering: { year: number; sequence: number; number: string; revision?: number; rootId?: number };
       if (revisionOf) {
         const rootId = revisionOf.rootId ?? revisionOf.id;
@@ -1046,7 +1061,8 @@ export class ProposalService {
         const revision = (last._max.revision ?? 0) + 1;
         const root = rootId === revisionOf.id ? revisionOf : await tx.commercial_Proposal.findUniqueOrThrow({ where: { id: rootId } });
         numbering = { year: root.year, sequence: root.sequence, number: `${root.number}-R${revision}`, revision, rootId };
-        await tx.commercial_Proposal.update({ where: { id: revisionOf.id }, data: { status: 'substituida' } });
+        // só substitui se ela ainda puder ser revisada: se o cliente aceitou nesse meio-tempo, a revisão não nasce
+        await claimProposal(tx, revisionOf.id, revisableFrom, { status: 'substituida' });
         await this.documents.event(revisionOf, 'revisada', { userId: actor.userId || null, note: `Substituída por ${numbering.number}` }, tx);
       } else {
         numbering = await this.nextNumber(tx, actor.companyId);
@@ -1058,7 +1074,8 @@ export class ProposalService {
       } });
       await this.persist(tx, actor.companyId, created.id, { ...draft, title: revisionOf ? draft.title : `${draft.title} (cópia)`.slice(0, 200) }, snapshot, result);
       return created.id;
-    });
+    };
+    return { write };
   }
 
   /**
@@ -1066,6 +1083,13 @@ export class ProposalService {
    * (mesma fotografia de preço). Devolve o total novo.
    */
   async setDealDiscount(companyId: number, id: number, value: number): Promise<number> {
+    const { write, total } = await this.prepareDealDiscount(companyId, id, value);
+    await this.prisma.$transaction(write);
+    return total;
+  }
+
+  /** Monta a gravação do desconto conjunto num rascunho; `write` grava na transação de quem chama. */
+  async prepareDealDiscount(companyId: number, id: number, value: number) {
     const row = await this.prisma.commercial_Proposal.findFirst({ where: { id, companyId }, include: FULL });
     if (!row) throw new NotFoundException('Proposta não encontrada');
     if (row.status !== 'rascunho') throw new ConflictException(`A ${row.number} não está em rascunho: precisa de revisão para mudar o valor`);
@@ -1074,15 +1098,20 @@ export class ProposalService {
     const snapshot = JSON.parse(JSON.stringify(row.snapshot)) as PricingSnapshot;
     await this.fill(companyId, draft, snapshot);
     const result = this.calc(draft, snapshot);
-    await this.prisma.$transaction((tx) => this.persist(tx, companyId, id, draft, snapshot, result));
-    return round2(result.totals.total);
+    return { write: (tx: Tx) => this.persist(tx, companyId, id, draft, snapshot, result), total: round2(result.totals.total) };
   }
 
   /** Proposta já enviada: nasce a revisão em rascunho com o desconto conjunto novo (precisa ser enviada de novo). */
   async reviseWithDealDiscount(actor: Actor, id: number, value: number): Promise<number> {
+    const { write } = await this.prepareDealRevision(actor, id, value);
+    return this.prisma.$transaction(write);
+  }
+
+  /** Monta a revisão com o desconto conjunto novo; `write` grava na transação de quem chama. */
+  async prepareDealRevision(actor: Actor, id: number, value: number) {
     const source = await this.byId(actor, id);
     if (!SENT.includes(source.status)) throw new ConflictException(`A ${source.number} não está enviada`);
-    return this.copy(actor, source, source, round2(Math.max(0, value)));
+    return this.prepareCopy(actor, source, source, round2(Math.max(0, value)), SENT);
   }
 
   /** Base do rateio: o valor da proposta sem o desconto conjunto (com o desconto dela própria). */
@@ -1126,15 +1155,11 @@ export class ProposalService {
         const problem = planProblem(plan);
         if (problem) throw new BadRequestException(problem);
       } else if (!row.installments.length) throw new BadRequestException('Defina as condições de pagamento antes de enviar');
-      const total = Number(row.total);
-      const planned = installmentValues(total, row.installments.map((inst) => ({
+      const problem = row.kind !== 'locacao' && !plan ? installmentsProblem(Number(row.total), row.installments.map((inst) => ({
         percent: inst.percent === null ? null : Number(inst.percent), amount: inst.amount === null ? null : Number(inst.amount),
-      }))).reduce((sum, value) => sum + value, 0);
-      if (row.kind !== 'locacao' && !plan && Math.abs(planned - total) > 0.005) {
-        throw new BadRequestException('As parcelas não somam o total da proposta');
-      }
-      const marks = workMarksProblem(row.installments.map((inst) => ({ dueRule: inst.dueRule, workPercent: inst.workPercent === null ? null : Number(inst.workPercent) })));
-      if (row.kind !== 'locacao' && !plan && marks) throw new BadRequestException(marks);
+        dueRule: inst.dueRule, workPercent: inst.workPercent === null ? null : Number(inst.workPercent),
+      }))) : null;
+      if (problem) throw new BadRequestException(problem);
     }
     // "Enviar por e-mail": o link segue para o e-mail do contato DESTA proposta, exatamente como está nela.
     const notify = target === 'enviada' && (body.notify === true || body.notify === 'true');
@@ -1152,11 +1177,12 @@ export class ProposalService {
     }
     const note = clean(body.note, 500) || null;
     await this.prisma.$transaction(async (tx) => {
-      await tx.commercial_Proposal.update({ where: { id }, data: {
+      // muda só se continuar como foi lida; ao enviar, também só se ninguém salvou depois (o documento congelado é o que está gravado)
+      await claimProposal(tx, id, allowed[target]!, {
         status: target, statusNote: note,
         ...(frozen ? { ...frozen, sentAt: new Date() } : {}),
         ...(target === 'aceita' || target === 'recusada' ? { decidedAt: new Date() } : {}),
-      } });
+      }, target === 'enviada' ? row.updatedAt : undefined);
       await this.documents.event(row, target, { userId: actor.userId || null, note, documentHash: frozen?.frozenHash ?? row.frozenHash }, tx);
       // aceite registrado à mão também vira contrato
       if (target === 'aceita') {
@@ -1213,24 +1239,25 @@ export class ProposalService {
       internalNotes: 'Venda rápida: registrada sem proposta enviada ao cliente.',
       sections: [{ title: 'Treinamentos', kind: 'treinamento', items: [item(finalValue)] }],
     });
-    const created = await this.create(actor, draftBody(value));
-    const id = Number(created.id);
+    // tudo é montado antes e gravado de uma vez: ou nasce a proposta aceita com a venda, ou nada
+    let prepared = await this.prepareNew(actor, draftBody(value));
     // imposto "por fora" (regime híbrido) entra no total: ajusta o item para o total bater com o valor combinado
-    const stored = await this.prisma.commercial_Proposal.findUniqueOrThrow({ where: { id }, select: { total: true } });
-    if (Number(stored.total) > 0 && Math.abs(Number(stored.total) - value) > 0.005) {
-      await this.update(actor, id, draftBody(round2((value * value) / Number(stored.total))));
-    }
-    const row = await this.byId(actor, id);
-    if (!row.installments.length) throw new BadRequestException('Defina as condições de pagamento');
+    const first = round2(prepared.result.totals.total);
+    if (first > 0 && Math.abs(first - value) > 0.005) prepared = await this.prepareNew(actor, draftBody(round2((value * value) / first)));
+    const total = round2(prepared.result.totals.total);
+    if (!prepared.draft.installments.length) throw new BadRequestException('Defina as condições de pagamento');
+    const problem = installmentsProblem(total, prepared.draft.installments);
+    if (problem) throw new BadRequestException(problem);
     const note = clean(body.note, 500) || 'Venda rápida';
-    const contract = await this.prisma.$transaction(async (tx) => {
-      await tx.commercial_Proposal.update({ where: { id }, data: { status: 'aceita', statusNote: note, decidedAt: new Date() } });
-      await this.documents.event(row, 'aceita', { userId: actor.userId || null, note }, tx);
-      const made = await this.contracts.createFromProposal(tx, id, { manual: true, quick: true, userId: actor.userId || null, note, at: new Date().toISOString() });
+    const out = await this.prisma.$transaction(async (tx) => {
+      const created = await this.insertNew(tx, actor, prepared);
+      await claimProposal(tx, created.id, ['rascunho'], { status: 'aceita', statusNote: note, decidedAt: new Date() });
+      await this.documents.event({ id: created.id, companyId: actor.companyId }, 'aceita', { userId: actor.userId || null, note }, tx);
+      const made = await this.contracts.createFromProposal(tx, created.id, { manual: true, quick: true, userId: actor.userId || null, note, at: new Date().toISOString() });
       if (klass) await this.contracts.attachClass(tx, actor.companyId, made.id, klass.id, actor.userId || null);
-      return made;
+      return { ...created, contract: made };
     });
-    return { proposalId: id, proposalNumber: row.number, contractId: contract.id, contractNumber: contract.number, total: Number(row.total) };
+    return { proposalId: out.id, proposalNumber: out.number, contractId: out.contract.id, contractNumber: out.contract.number, total };
   }
 
   async setActive(actor: Actor, id: number, active: boolean) {

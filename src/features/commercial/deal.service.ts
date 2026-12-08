@@ -357,16 +357,22 @@ export class DealService {
   // ------------------------------------------------------------------ desconto
 
   /** Grava o plano: rascunho recalcula na hora; enviada vira revisão (se autorizado); aceita não muda. */
-  private async applyPlan(actor: Actor, plan: PlanRow[], reviseSent: boolean) {
+  private async applyPlan(actor: Actor, plan: PlanRow[], reviseSent: boolean, after?: (tx: Prisma.TransactionClient) => Promise<unknown>) {
     const toRevise = plan.filter((r) => r.action === 'revisar');
     if (toRevise.length && !reviseSent) {
       throw new ConflictException(`${toRevise.map((r) => r.number).join(', ')} já ${toRevise.length === 1 ? 'foi enviada' : 'foram enviadas'}: o valor só muda numa revisão (que precisa ser enviada de novo). Confirme para criar as revisões.`);
     }
+    // tudo é montado antes e gravado numa transação só: ou todas as propostas mudam, ou nenhuma
     const revised: string[] = [];
+    const writes: Array<(tx: Prisma.TransactionClient) => Promise<unknown>> = [];
     for (const row of plan) {
-      if (row.action === 'gravar') await this.proposals.setDealDiscount(actor.companyId, row.id, row.planned);
-      if (row.action === 'revisar') { await this.proposals.reviseWithDealDiscount(actor, row.id, row.planned); revised.push(row.number); }
+      if (row.action === 'gravar') writes.push((await this.proposals.prepareDealDiscount(actor.companyId, row.id, row.planned)).write);
+      if (row.action === 'revisar') { writes.push((await this.proposals.prepareDealRevision(actor, row.id, row.planned)).write); revised.push(row.number); }
     }
+    await this.prisma.$transaction(async (tx) => {
+      for (const write of writes) await write(tx);
+      if (after) await after(tx);
+    }, { timeout: 30000 });
     return revised;
   }
 
@@ -375,8 +381,8 @@ export class DealService {
     const deal = await this.byId(actor, id);
     const proposals = await this.proposalsOf(deal.id);
     if (deal.discountEnabled && !conditionHolds(deal, proposals)) fail('A condição do desconto já não vale (uma proposta exigida foi perdida). Mude a condição ou retire o desconto.');
-    const revised = await this.applyPlan(actor, planDiscount(deal, proposals, this.base), body.reviseSent === true || body.reviseSent === 'true');
-    await this.prisma.commercial_Deal.update({ where: { id }, data: { discountAppliedAt: deal.discountEnabled ? new Date() : null, breach: Prisma.DbNull } });
+    const revised = await this.applyPlan(actor, planDiscount(deal, proposals, this.base), body.reviseSent === true || body.reviseSent === 'true',
+      (tx) => tx.commercial_Deal.update({ where: { id }, data: { discountAppliedAt: deal.discountEnabled ? new Date() : null, breach: Prisma.DbNull } }));
     return { ...(await this.get(actor, id)), revised };
   }
 
