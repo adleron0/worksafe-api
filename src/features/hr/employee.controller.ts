@@ -1,8 +1,10 @@
-import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Put, Query, Req } from '@nestjs/common';
-import { Request } from 'express';
+import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Put, Query, Req, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import * as multer from 'multer';
+import { Request, Response } from 'express';
 import { Permissions } from 'src/auth/decorators/permissions.decorator';
 import { permissionsOf } from 'src/features/commercial/proposal.controller';
-import { DOCUMENTS_VIEW_PERMISSION, EmployeeDocumentService } from './document.service';
+import { DOCUMENTS_VIEW_PERMISSION, DOCUMENT_MAX_BYTES, EmployeeDocumentService, UploadedDocument } from './document.service';
 import { EmployeeActor, EmployeeService, OCCURRENCES_VIEW_PERMISSION, OCCURRENCES_WRITE_PERMISSION, PERSONAL_PERMISSION } from './employee.service';
 
 const actorOf = (req: Request): EmployeeActor => {
@@ -16,6 +18,8 @@ const actorOf = (req: Request): EmployeeActor => {
   };
 };
 type Json = Record<string, unknown>;
+/** O anexo passa pela memória da API até o armazenamento privado: nunca vai para o bucket público. */
+const UPLOAD = { storage: multer.memoryStorage(), limits: { fileSize: DOCUMENT_MAX_BYTES } };
 
 /** Funcionários (RH): cadastro, funções e histórico. */
 @Controller('employees')
@@ -36,6 +40,31 @@ export class EmployeeController {
   /** Profissionais (funções) para o RH: nome, salário e quantos exercem. Sem custo hora (dado do Comercial). */
   @Permissions('list_profissionais|list_comercial') @Get('professionals')
   professionals(@Req() req: Request) { return this.employees.professionals(actorOf(req)); }
+
+  /** Ausências de todos (férias, atestado, licença, folga, falta...): a lista do menu Pessoas. */
+  @Permissions('view_funcionarios|view_alocacao') @Get('absences')
+  absences(@Req() req: Request, @Query() query: Record<string, string>) { return this.employees.absences(actorOf(req), query ?? {}); }
+
+  /** A mesma ausência para várias pessoas de uma vez (férias coletivas, recesso). */
+  @Permissions('update_ocorrencias_funcionarios') @Post('absences')
+  addAbsences(@Req() req: Request, @Body() body: Json) { return this.employees.addAbsences(actorOf(req), body ?? {}); }
+
+  /** Quem precisa ter férias programadas (estimativa pela admissão). */
+  @Permissions('view_funcionarios|view_alocacao') @Get('vacation-due')
+  vacationDue(@Req() req: Request, @Query() query: Record<string, string>) { return this.employees.vacationDue(actorOf(req), query ?? {}); }
+
+  /** Feriados nacionais (calculados) e os dias sem expediente da empresa. */
+  @Permissions('view_funcionarios|view_alocacao') @Get('holidays')
+  holidays(@Req() req: Request, @Query() query: Record<string, string>) { return this.employees.holidays(actorOf(req), query ?? {}); }
+
+  @Permissions('update_alocacao') @Post('holidays')
+  createHoliday(@Req() req: Request, @Body() body: Json) { return this.employees.createHoliday(actorOf(req), body ?? {}); }
+
+  @Permissions('update_alocacao') @Put('holidays/:holidayId')
+  updateHoliday(@Param('holidayId', ParseIntPipe) holidayId: number, @Req() req: Request, @Body() body: Json) { return this.employees.updateHoliday(actorOf(req), holidayId, body ?? {}); }
+
+  @Permissions('update_alocacao') @Delete('holidays/:holidayId')
+  removeHoliday(@Param('holidayId', ParseIntPipe) holidayId: number, @Req() req: Request) { return this.employees.removeHoliday(actorOf(req), holidayId); }
 
   @Permissions('list_funcionarios') @Get('options')
   options(@Req() req: Request) { return this.employees.options(actorOf(req)); }
@@ -74,6 +103,23 @@ export class EmployeeController {
   @Permissions('view_funcionarios') @Patch(':id/events/:eventId')
   endEvent(@Param('id', ParseIntPipe) id: number, @Param('eventId', ParseIntPipe) eventId: number, @Req() req: Request, @Body() body: Json) {
     return this.employees.endEvent(actorOf(req), id, eventId, body ?? {});
+  }
+
+  /** Anexo do registro (atestado, aviso de férias assinado): enviar pede lançar ocorrências; abrir, ver o histórico. */
+  @Permissions('view_funcionarios') @Post(':id/events/:eventId/file')
+  @UseInterceptors(FileInterceptor('file', UPLOAD))
+  attachEventFile(@Param('id', ParseIntPipe) id: number, @Param('eventId', ParseIntPipe) eventId: number, @Req() req: Request, @UploadedFile() file?: UploadedDocument) {
+    return this.employees.attachEventFile(actorOf(req), id, eventId, file);
+  }
+
+  @Permissions('view_funcionarios') @Get(':id/events/:eventId/file')
+  async eventFile(@Param('id', ParseIntPipe) id: number, @Param('eventId', ParseIntPipe) eventId: number, @Req() req: Request, @Res() res: Response, @Query('download') download?: string) {
+    const { body, fileName, mimeType } = await this.employees.eventFile(actorOf(req), id, eventId);
+    res.set({
+      'Content-Type': mimeType, 'Content-Length': String(body.length), 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': `${download === '1' ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+    });
+    res.end(body);
   }
 
   @Permissions('view_funcionarios') @Delete(':id/events/:eventId')

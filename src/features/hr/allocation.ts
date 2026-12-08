@@ -2,7 +2,7 @@ import { Prisma, ServiceOrderStatus } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { entityScope } from 'src/features/company-entity/entity-scope';
 import { DocumentIssue, documentIssues } from './document.queries';
-import { STATUS_LABEL } from './employee.service';
+import { HolidayDay, UNAVAILABLE_TYPES, eventLabel, nationalHolidaysBetween, shownLabel } from './absence';
 
 /**
  * Alocação: onde cada funcionário está escalado e quando está indisponível.
@@ -41,14 +41,19 @@ export interface ClassSpan {
   /** Turma de um CNPJ do grupo que o usuário não vê: conta como ocupado, sem nome. */
   hidden?: boolean;
 }
-export interface UnavailableSpan { employeeId: number; type: string; label: string; start: string; end: string | null }
+export interface UnavailableSpan {
+  /** Id do registro no histórico (a tela abre para editar quem pode lançar). */
+  eventId: number; employeeId: number; type: string; subtype: string | null;
+  /** Nome completo (para quem vê ocorrências); cada tela aplica `shownLabel` para quem não vê. */
+  label: string; start: string; end: string | null;
+  /** Ainda não começou (férias programadas, por exemplo). */
+  planned: boolean;
+}
 
 const iso = (value: Date | null | undefined) => (value ? value.toISOString().slice(0, 10) : null);
 const asDate = (value: string) => new Date(`${value}T00:00:00.000Z`);
 export const allocationToday = () => new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
 const later = (a: string, b: string) => (a > b ? a : b);
-const UNAVAILABLE_TYPES = ['ferias', 'afastamento', 'suspensao'];
-const UNAVAILABLE_LABEL: Record<string, string> = { ferias: 'Férias', afastamento: 'Afastamento', suspensao: 'Suspensão' };
 /** Dois períodos se cruzam? Fim em branco = sem data para acabar. */
 export const overlaps = (aStart: string, aEnd: string | null, bStart: string, bEnd: string | null) => aStart <= (bEnd ?? '9999-12-31') && bStart <= (aEnd ?? '9999-12-31');
 
@@ -186,7 +191,7 @@ export async function allocationWindow(prisma: Db, companyId: number, from: stri
     })),
     prisma.hr_EmployeeEvent.findMany({
       where: { companyId, inactiveAt: null, type: { in: UNAVAILABLE_TYPES }, startDate: { lte: asDate(to) }, OR: [{ endDate: null }, { endDate: { gte: asDate(from) } }] },
-      select: { employeeId: true, type: true, startDate: true, endDate: true },
+      select: { id: true, employeeId: true, type: true, subtype: true, startDate: true, endDate: true },
     }),
     prisma.hr_Activity.findMany({
       where: { companyId, inactiveAt: null, startDate: { lte: asDate(to) }, endDate: { gte: asDate(from) } },
@@ -205,7 +210,10 @@ export async function allocationWindow(prisma: Db, companyId: number, from: stri
       location: activity.location, placeId: activity.placeId, notes: activity.notes, start: iso(activity.startDate)!, end: iso(activity.endDate)!, shift: shiftOf(activity.shift),
     }))),
     classes,
-    unavailable: events.map((event): UnavailableSpan => ({ employeeId: event.employeeId, type: event.type, label: UNAVAILABLE_LABEL[event.type] ?? STATUS_LABEL.indisponivel, start: iso(event.startDate)!, end: iso(event.endDate) })),
+    unavailable: events.map((event): UnavailableSpan => ({
+      eventId: event.id, employeeId: event.employeeId, type: event.type, subtype: event.subtype, label: eventLabel(event.type, event.subtype),
+      start: iso(event.startDate)!, end: iso(event.endDate), planned: iso(event.startDate)! > today,
+    })),
   };
 }
 
@@ -246,8 +254,8 @@ export async function teamOptions(prisma: Db, companyId: number, input: { from: 
       ...window.classes.filter((span) => span.employeeId === employee.id).map((span) => ({ activityId: -span.classId, typeName: `${span.role === 'instrutor' ? 'Aula' : 'Treinamento'}: ${span.className}`, start: span.start, end: span.end, shift: span.shift })),
     ];
     const unavailable = window.unavailable.filter((span) => span.employeeId === employee.id && overlaps(span.start, span.end, from, to))
-      // o tipo (suspensão, afastamento) só aparece para quem pode ver o histórico; férias todos veem
-      .map((span) => ({ label: input.seesReason || span.type === 'ferias' ? span.label : STATUS_LABEL.indisponivel, start: span.start, end: span.end }));
+      // o tipo (atestado, suspensão, afastamento) só aparece para quem pode ver o histórico; férias, licença e folga todos veem
+      .map((span) => ({ label: shownLabel(span.type, span.subtype, !!input.seesReason), start: span.start, end: span.end }));
     return {
       id: employee.id, name: employee.name, userId: employee.userId,
       roles: employee.roles.map((role) => ({ id: role.professional.id, name: role.professional.name, isPrimary: role.isPrimary })),
@@ -256,6 +264,21 @@ export async function teamOptions(prisma: Db, companyId: number, input: { from: 
       free: !unavailable.length && ![...busy, ...activities].some((item) => shiftsClash(item.shift, shift)),
     };
   });
+}
+
+/** Dias sem expediente numa janela: feriados nacionais (calculados) e os cadastrados pela empresa. */
+export async function holidaysBetween(prisma: Db, companyId: number, from: string, to: string): Promise<HolidayDay[]> {
+  const own = await prisma.hr_Holiday.findMany({
+    where: { companyId, inactiveAt: null, startDate: { lte: asDate(to) }, endDate: { gte: asDate(from) } }, orderBy: [{ startDate: 'asc' }, { id: 'asc' }], take: 500,
+  });
+  const out: HolidayDay[] = nationalHolidaysBetween(from, to);
+  for (const row of own) {
+    // um registro de vários dias (recesso) vira um dia por data dentro da janela
+    for (let day = later(iso(row.startDate)!, from); day <= iso(row.endDate)! && day <= to; day = iso(new Date(asDate(day).getTime() + 86400000))!) {
+      out.push({ date: day, name: row.name, kind: row.kind as HolidayDay['kind'], id: row.id });
+    }
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date) || a.name.localeCompare(b.name));
 }
 
 export interface WorkedDay { employeeId: number; date: string; orderId: number; hours: number }

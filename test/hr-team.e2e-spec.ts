@@ -164,7 +164,7 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     expect(res.undated.map((span: any) => [span.employeeId, span.number])).toEqual([[ana.id, 'OS-2026-0003']]);
     expect(res.worked).toEqual([{ employeeId: jose.id, date: day(-1), orderId: running.id, hours: 9 }]);
     // sem a permissão do histórico, o afastamento aparece só como indisponível
-    expect(res.unavailable).toEqual([{ employeeId: ana.id, start: day(1), end: null, label: 'Indisponível' }]);
+    expect(res.unavailable).toEqual([{ employeeId: ana.id, start: day(1), end: null, label: 'Indisponível', type: 'indisponivel', eventId: null, planned: true }]);
     const full = (await api().get(`/employees/allocation?from=${day(-5)}&to=${day(15)}`).set(auth(company.id, [...MAP, 'view_ocorrencias_funcionarios'])).expect(200)).body;
     expect(full.unavailable[0].label).toBe('Afastamento');
     // janela que não toca nada
