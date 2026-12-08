@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { pctOf } from 'src/common/money';
 
 /**
  * Retenção de impostos na nota (plano 08, fase 9).
@@ -60,7 +61,7 @@ export function parseRetentions(raw: unknown, base: number): RetentionInput[] {
     seen.add(tax);
     const rate = blank(item.rate) ? null : num(item.rate);
     if (rate !== null && (!Number.isFinite(rate) || rate < 0 || rate > 100)) throw new BadRequestException(`${TAX_LABEL[tax]}: alíquota deve ficar entre 0 e 100%`);
-    const value = blank(item.value) ? (rate === null ? null : round2((base * rate) / 100)) : round2(num(item.value));
+    const value = blank(item.value) ? (rate === null ? null : pctOf(base, rate)) : round2(num(item.value));
     if (value === null) throw new BadRequestException(`${TAX_LABEL[tax]}: informe a alíquota ou o valor retido`);
     if (!Number.isFinite(value) || value < 0) throw new BadRequestException(`${TAX_LABEL[tax]}: valor retido inválido`);
     if (value === 0) continue;

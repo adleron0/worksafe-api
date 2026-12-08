@@ -56,7 +56,13 @@ export class FiscalSettingsService {
     const found = await this.prisma.fiscal_Settings.findUnique({ where: { entityId: id } });
     if (found) return found;
     const entity = await this.prisma.company_Entity.findUnique({ where: { id }, select: { municipalRegistration: true } });
-    return this.prisma.fiscal_Settings.upsert({ where: { entityId: id }, create: { companyId, entityId: id, municipalRegistration: entity?.municipalRegistration?.slice(0, 15) ?? null }, update: {} });
+    try {
+      return await this.prisma.fiscal_Settings.upsert({ where: { entityId: id }, create: { companyId, entityId: id, municipalRegistration: entity?.municipalRegistration?.slice(0, 15) ?? null }, update: {} });
+    } catch (err) {
+      // primeira abertura da tela Fiscal: duas requisições criam ao mesmo tempo e a segunda bate na chave única (P2002); relê a da outra
+      if ((err as { code?: string })?.code !== 'P2002') throw err;
+      return this.prisma.fiscal_Settings.findUniqueOrThrow({ where: { entityId: id } });
+    }
   }
 
   /** Emitente da nota: o CNPJ do grupo (endereço, cidade, contato). */

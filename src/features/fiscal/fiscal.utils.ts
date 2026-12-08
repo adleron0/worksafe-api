@@ -74,19 +74,30 @@ export const isCnpj = (doc: string) => digits(doc).length === 14;
 
 /**
  * Acha "Cidade/UF", "Cidade - UF" ou "Cidade, UF" no texto livre do local da OS
- * (no fim ou entre partes separadas por "·", ";", "|" ou quebra de linha) e
- * confere na tabela do IBGE. Sem cidade reconhecida, nulo.
+ * e confere na tabela do IBGE. O texto é quebrado em partes ("·", ";", "|",
+ * quebra de linha); em cada parte, o que vem antes da UF é quebrado de novo por
+ * vírgula, travessão e " - ", e em cada pedaço (do último para trás, até dois)
+ * testa os finais de N, N−1… 1 palavras: "Canteiro Beta, Distrito Industrial —
+ * Cabo de Santo Agostinho/PE" acha o Cabo. Sem cidade reconhecida, nulo.
  */
 export function cityInText(text: string | null | undefined): { city: string; uf: string; ibge: string } | null {
   if (!text) return null;
   const parts = String(text).split(/[\n;|·]+/).map((p) => p.trim()).filter(Boolean).reverse();
   for (const part of parts) {
-    const m = part.match(/([^,/\-–]+?)\s*(?:\/|-|–|,)\s*([A-Za-z]{2})\s*\.?$/);
+    const m = part.match(/^(.*?)\s*(?:\/|-|–|—|,)\s*([A-Za-z]{2})\s*\.?$/);
     if (!m) continue;
-    const city = m[1].trim();
     const uf = m[2].toUpperCase();
-    const ibge = ibgeOf(city, uf);
-    if (ibge) return { city, uf, ibge };
+    const pieces = m[1].split(/\s+[-–—]\s+|[,–—/]/).map((p) => p.trim()).filter(Boolean).reverse().slice(0, 2);
+    for (const piece of pieces) {
+      const words = piece.split(/\s+/).filter(Boolean);
+      // o nome mais longo primeiro: "São Lourenço da Mata" antes de "Mata"
+      for (let n = Math.min(words.length, 7); n >= 1; n -= 1) {
+        const candidate = words.slice(-n).join(' ');
+        const ibge = ibgeOf(candidate, uf);
+        if (ibge) return { city: cityOfIbge(ibge)?.name ?? candidate, uf, ibge };
+      }
+    }
   }
   return null;
 }
+

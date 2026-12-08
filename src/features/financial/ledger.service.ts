@@ -323,9 +323,16 @@ export class LedgerService {
   private async receivableSummary(base: Prisma.FinancialRecordsWhereInput, query: Query, today: string) {
     const windows = dueWindows(today);
     const open = { status: { in: OPEN_RECEIVABLE }, inactiveAt: null };
+    // líquido (o que de fato vai entrar: nota − caução − retenções) em todos os cartões, como "Recebidas";
+    // o bruto vem junto, pequeno, embaixo
     const sum = async (where: Prisma.FinancialRecordsWhereInput) => {
-      const result = await this.prisma.financialRecords.aggregate({ where: { AND: [base, where] }, _count: { _all: true }, _sum: { value: true } });
-      return bucketOf(result._count._all, result._sum.value);
+      const [all, withNet] = await Promise.all([
+        this.prisma.financialRecords.aggregate({ where: { AND: [base, where] }, _count: { _all: true }, _sum: { value: true } }),
+        this.prisma.financialRecords.aggregate({ where: { AND: [base, where, { netValue: { not: null } }] }, _sum: { value: true, netValue: true } }),
+      ]);
+      const gross = Number(all._sum.value ?? 0);
+      const net = gross - Number(withNet._sum.value ?? 0) + Number(withNet._sum.netValue ?? 0);
+      return bucketOf(all._count._all, net, gross);
     };
     // os cartões seguem sempre o mesmo recorte da lista (filtros, busca e datas): sem filtro de data,
     // pagas/recebidas são todas as da lista, não só as do mês
@@ -333,7 +340,7 @@ export class LedgerService {
     const receivedWhere: Prisma.FinancialRecordsWhereInput = { status: 'received', inactiveAt: null };
     const receivedSum = async () => {
       const rows = await this.prisma.financialRecords.findMany({ where: { AND: [base, receivedWhere] }, select: { value: true, netValue: true, receivedValue: true } });
-      return bucketOf(rows.length, rows.reduce((acc, r) => acc + Number(r.receivedValue ?? r.netValue ?? r.value ?? 0), 0));
+      return bucketOf(rows.length, rows.reduce((acc, r) => acc + Number(r.receivedValue ?? r.netValue ?? r.value ?? 0), 0), rows.reduce((acc, r) => acc + Number(r.value ?? 0), 0));
     };
     const [overdue, dueToday, dueWeek, later, received, lost, openAll, all, excluded] = await Promise.all([
       sum({ ...open, dueDate: windows.overdue }), sum({ ...open, dueDate: windows.dueToday }),

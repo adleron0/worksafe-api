@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ibgeOf } from 'src/features/fiscal/fiscal.utils';
@@ -163,7 +163,11 @@ export class CompanyEntityService {
         neighborhood: c.neighborhood?.slice(0, 120) ?? null, email: c.financial_email || c.representative_email || null,
         phone: (c.financial_contact || c.representative_contact || '').slice(0, 30) || null,
       },
-    }).catch(() => undefined); // outra requisição criou ao mesmo tempo
+    }).catch((err: { code?: string; message?: string }) => {
+      // P2002 = outra requisição criou ao mesmo tempo (chave única): segue com a dela. Outro erro
+      // não derruba a tela (quem chamou relê e avisa "Cadastre o CNPJ"), mas fica no log
+      if (err?.code !== 'P2002') new Logger('CompanyEntity').warn(`CNPJ padrão não criado para a empresa ${companyId}: ${err?.message ?? err}`);
+    });
     // o que já existia sem CNPJ (base nova) fica com este, como a migração fez na base antiga
     for (const table of ENTITY_TABLES) {
       await this.prisma.$executeRawUnsafe(`UPDATE "${table}" SET "entityId" = ws_entity_default("companyId", NULL) WHERE "entityId" IS NULL AND "companyId" = $1`, companyId);

@@ -387,6 +387,8 @@ export class ContractService {
           record: record ? {
             id: record.id, status: record.status, dueDate: iso(record.dueDate), paidAt: record.paidAt, invoiceNumber: record.invoiceNumber,
             invoiceIssuedAt: iso(record.invoiceIssuedAt), hasInvoiceFile: Boolean(record.invoiceUrl), paid,
+            // líquido: o que entra (nota − caução − retenções); recebida = o valor da baixa
+            netValue: round2(Number(paid ? record.receivedValue ?? record.netValue ?? record.value ?? 0 : record.netValue ?? record.value ?? 0)),
           } : null,
         }];
       });
@@ -441,7 +443,12 @@ export class ContractService {
     rows.push(...measured);
     const summary: Record<string, { count: number; total: number }> = {};
     for (const stage of ['aguardando', 'liberada', 'faturada', 'recebida']) summary[stage] = { count: 0, total: 0 };
-    for (const row of rows) { summary[row.stage].count += 1; summary[row.stage].total = round2(summary[row.stage].total + row.value); }
+    // "Recebidas" soma o líquido que entrou, como o contas a receber; as demais etapas, o valor das notas
+    const amountOf = (row: (typeof rows)[number]) => {
+      const record = row.record as { netValue?: number | null } | null;
+      return row.stage === 'recebida' && record && record.netValue !== null && record.netValue !== undefined ? Number(record.netValue) : row.value;
+    };
+    for (const row of rows) { summary[row.stage].count += 1; summary[row.stage].total = round2(summary[row.stage].total + amountOf(row)); }
     return { rows, summary, recentDays };
   }
 

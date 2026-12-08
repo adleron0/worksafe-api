@@ -2,6 +2,7 @@ import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { classificationDefaults } from 'src/features/financial/classification';
 import { commissionFor } from './measurement.service';
+import { pctOf } from 'src/common/money';
 
 /**
  * Caução contratual das parcelas (plano 12): cada nota de parcela retém
@@ -22,7 +23,8 @@ const addDays = (value: string, days: number) => { const d = new Date(`${value}T
 /** Quanto da nota de uma parcela fica retido como caução. */
 export const depositOf = (contract: Pick<DepositContract, 'depositRate'>, value: number) => {
   const rate = Number(contract.depositRate ?? 0);
-  return rate > 0 ? round2(value * rate) : 0;
+  // em centavos, como as retenções: 5% de R$ 24.864,30 = R$ 1.243,22 aqui e no ISS
+  return rate > 0 ? pctOf(value, rate * 100) : 0;
 };
 
 async function dueOf(tx: Tx, contract: DepositContract) {

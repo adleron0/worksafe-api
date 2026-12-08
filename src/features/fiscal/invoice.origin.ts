@@ -301,7 +301,7 @@ export class InvoiceOriginService {
       origin: resolved.origin,
       originLabel: `${c.number} · ${resolved.label}`,
       originArea: area,
-      place: await this.placeOf(companyId, c.id, resolved.customerId),
+      ...(await this.placeOf(companyId, c.id, resolved.customerId).then(({ place, unparsed, location }) => ({ place, placeUnparsed: unparsed, placeLocation: location }))),
     };
   }
 
@@ -311,19 +311,27 @@ export class InvoiceOriginService {
    * ("Cabo de Santo Agostinho/PE", "Recife - PE") ou, sem isso, a cidade do
    * cadastro do cliente. Nulo = a tela usa a sede do CNPJ.
    */
-  async placeOf(companyId: number, contractId: number, customerId: number | null): Promise<{ city: string; uf: string; ibge: string; source: 'os' | 'cliente' } | null> {
+  async placeOf(companyId: number, contractId: number, customerId: number | null): Promise<{
+    place: { city: string; uf: string; ibge: string; source: 'os' | 'cliente' } | null;
+    // a OS tem local escrito, mas nenhuma cidade foi reconhecida nele: a tela pede para conferir
+    unparsed: boolean;
+    location: string | null;
+  }> {
     const os = await this.prisma.service_Order.findFirst({ where: { companyId, contractId }, select: { placeId: true, location: true } });
+    const location = os?.location?.trim() || null;
     if (os?.placeId) {
       const place = await this.prisma.company_Place.findFirst({ where: { id: os.placeId, companyId }, select: { city: true, state: true } });
       const ibge = place?.city ? ibgeOf(place.city, place.state) : null;
-      if (ibge && place?.city && place.state) return { city: place.city, uf: place.state.toUpperCase(), ibge, source: 'os' };
+      if (ibge && place?.city && place.state) return { place: { city: place.city, uf: place.state.toUpperCase(), ibge, source: 'os' }, unparsed: false, location };
     }
-    const fromText = cityInText(os?.location);
-    if (fromText) return { ...fromText, source: 'os' };
-    if (!customerId) return null;
+    const fromText = cityInText(location);
+    if (fromText) return { place: { ...fromText, source: 'os' }, unparsed: false, location };
+    const unparsed = Boolean(location);
+    if (!customerId) return { place: null, unparsed, location };
     const customer = await this.prisma.customer.findFirst({ where: { id: customerId, companyId }, select: { city: { select: { name: true } }, state: { select: { uf: true } } } });
     const ibge = customer?.city?.name ? ibgeOf(customer.city.name, customer.state?.uf) : null;
-    return ibge && customer?.city && customer.state ? { city: customer.city.name, uf: customer.state.uf.toUpperCase(), ibge, source: 'cliente' } : null;
+    const place = ibge && customer?.city && customer.state ? { city: customer.city.name, uf: customer.state.uf.toUpperCase(), ibge, source: 'cliente' as const } : null;
+    return { place, unparsed, location };
   }
 
   private async suggestSubscriptions(companyId: number, resolved: ResolvedOrigin) {

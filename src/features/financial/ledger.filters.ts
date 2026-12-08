@@ -101,8 +101,9 @@ export async function withDescendants(prisma: PrismaService, companyId: number, 
   return all.filter((a) => roots.some((r) => a.code === r.code || a.code.startsWith(`${r.code}.`))).map((a) => a.id);
 }
 
-export interface Bucket { count: number; total: number }
-export const bucketOf = (count: number, total: unknown): Bucket => ({ count, total: round(Number(total ?? 0)) });
+/** Cartão de resumo: quantidade e total. No contas a receber, `total` é o líquido e `gross` o bruto (valor das notas). */
+export interface Bucket { count: number; total: number; gross?: number }
+export const bucketOf = (count: number, total: unknown, gross?: unknown): Bucket => ({ count, total: round(Number(total ?? 0)), ...(gross === undefined ? {} : { gross: round(Number(gross ?? 0)) }) });
 
 /** As faixas de vencimento dos cartões (atrasada, hoje, 7 dias, depois). */
 export function dueWindows(today: string) {

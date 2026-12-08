@@ -130,7 +130,7 @@ export const FINANCE_TOOLS: ToolDefinition[] = [
   {
     name: 'fin_resumo',
     title: 'Montando o resumo financeiro',
-    description: 'Visão geral do financeiro: saldo de cada conta bancária e os cartões de contas a pagar e a receber (vencidas, hoje, na semana, depois, pagas/recebidas).',
+    description: 'Visão geral do financeiro: saldo de cada conta bancária e os cartões de contas a pagar e a receber (vencidas, hoje, na semana, depois, pagas/recebidas). No contas a receber, "total" é o LÍQUIDO (o que vai entrar: nota menos caução e impostos retidos pelo cliente) e "gross" é o bruto (valor das notas).',
     inputSchema: obj({}),
     permissions: LIST, risk: 'read',
     run: async (ctx, _input, deps) => {

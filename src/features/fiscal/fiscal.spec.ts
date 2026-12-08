@@ -5,6 +5,7 @@ import { join } from 'path';
 import { decryptCertificate, encryptCertificate, loadCertificate } from './certificate';
 import { buildCancelEvent, buildDps, dpsIdOf, dpsLayoutFor, DpsInput } from './dps.builder';
 import { cityInText, ibgeOf, money } from './fiscal.utils';
+import { pctOf } from '../../common/money';
 import { isNonIssCode, isRentalCode, issIncidenceIbge, municipalCodeFor, serviceDefaultsOf } from './invoice.calc';
 import { parseNfseXml } from './nfse-xml';
 import { packXml, parseSefinResponse, unpackXml } from './sefin.client';
@@ -282,5 +283,27 @@ describe('fiscal: incidência do ISS e código municipal (LC 116 art. 3º)', () 
     expect(cityInText('Galpão 3 da fábrica')).toBeNull();
     expect(cityInText('Cidade Inventada/PE')).toBeNull();
     expect(cityInText(null)).toBeNull();
+  });
+
+  it('lê travessão, vírgula e " - " antes da cidade (achado F12 do teste de usabilidade)', () => {
+    expect(cityInText('Canteiro Beta, Distrito Industrial — Cabo de Santo Agostinho/PE')).toEqual({ city: 'Cabo de Santo Agostinho', uf: 'PE', ibge: CABO });
+    expect(cityInText('Rod. PE-60, Suape - Ipojuca - PE')).toEqual({ city: 'Ipojuca', uf: 'PE', ibge: '2607208' });
+    expect(cityInText('Av. X, 100, Boa Viagem, Recife - PE')).toEqual({ city: 'Recife', uf: 'PE', ibge: RECIFE });
+    expect(cityInText('Distrito Industrial · Cabo de Santo Agostinho/PE')).toEqual({ city: 'Cabo de Santo Agostinho', uf: 'PE', ibge: CABO });
+    expect(cityInText('Canteiro Beta Cabo de Santo Agostinho/PE')).toEqual({ city: 'Cabo de Santo Agostinho', uf: 'PE', ibge: CABO });
+    // a cidade sem acento e com a UF minúscula também vale; o nome volta como no IBGE
+    expect(cityInText('Obra 7 – Jaboatao dos Guararapes, pe')).toEqual({ city: 'Jaboatão dos Guararapes', uf: 'PE', ibge: '2607901' });
+    expect(cityInText('Canteiro Beta, Distrito Industrial')).toBeNull();
+  });
+});
+
+describe('pctOf (porcentagem em centavos)', () => {
+  it('caução e ISS de 5% sobre o mesmo valor dão o mesmo centavo (F14)', () => {
+    expect(pctOf(24864.3, 5)).toBe(1243.22);
+    expect(pctOf(24864.3, 11)).toBe(2735.07);
+    expect(pctOf(100, 4.65)).toBe(4.65);
+    expect(pctOf(0.1, 5)).toBe(0.01);
+    expect(pctOf(1000, 0)).toBe(0);
+    expect(pctOf(1234.56, 0.0001)).toBe(0);
   });
 });
