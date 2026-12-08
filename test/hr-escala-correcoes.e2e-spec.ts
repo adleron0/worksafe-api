@@ -145,7 +145,7 @@ describe('Escala: correções (e2e)', () => {
   it('gatilho documento_vencendo: só a versão vigente, sem desligado, na antecedência do tipo e com permissão', async () => {
     const { db, company, jose, ana } = await cenario();
     const prisma = db as unknown as PrismaService;
-    const types = (await api().get('/hr-documents/types').set(auth(company.id)).expect(200)).body;
+    const types = (await api().get('/hr-documents/types').set(auth(company.id)).expect(200)).body.rows;
     const aso = types.find((type: any) => type.name.startsWith('ASO'));
     await db.hr_DocumentType.update({ where: { id: aso.id }, data: { warnDays: 10 } });
     const doc = (employeeId: number, expiry: number, extra: Record<string, any> = {}) => db.hr_EmployeeDocument.create({ data: {
@@ -166,7 +166,7 @@ describe('Escala: correções (e2e)', () => {
 
     // agendar o gatilho exige ver documentos
     const BOTS = ['usar_bots', 'agendar_bots'];
-    const body = { name: 'Vencimentos', kind: 'data', report: 'agenda_do_dia', frequency: 'event', eventType: 'documento_vencendo', channels: ['system'] };
+    const body = { name: 'Vencimentos', kind: 'ai', botId: 999999, prompt: 'Avise quem precisa renovar o documento', frequency: 'event', eventType: 'documento_vencendo', channels: ['system'] };
     const opts = (await api().get('/ai/schedules').set(auth(company.id, BOTS)).expect(200)).body;
     expect(opts.events.map((event: any) => event.key)).not.toContain('documento_vencendo');
     expect((await api().get('/ai/schedules').set(auth(company.id, [...BOTS, 'view_documentos_funcionarios'])).expect(200)).body.events.map((event: any) => event.key)).toContain('documento_vencendo');

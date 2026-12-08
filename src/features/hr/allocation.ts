@@ -122,7 +122,8 @@ export async function classSpans(prisma: Db, companyId: number, from: string, to
   const employees = await prisma.hr_Employee.findMany({ where: { companyId, inactiveAt: null, cpf: { not: null } }, select: { id: true, cpf: true } });
   if (!employees.length) return [];
   const employeeOfCpf = new Map(employees.map((employee) => [employee.cpf as string, employee.id]));
-  const classes = await entityScope.run(null, () => prisma.courseClass.findMany({
+  // o Prisma só consulta quando aguardado: o await precisa ficar dentro da caixa sem trava
+  const classes = await entityScope.run(null, async () => await prisma.courseClass.findMany({
     where: {
       companyId, inactiveAt: null, active: true,
       // um dia de folga de cada lado, por causa da hora: o corte certo é feito depois, pela data de Brasília
@@ -169,7 +170,7 @@ export async function allocationWindow(prisma: Db, companyId: number, from: stri
   const allowed = entityScope.allowed();
   const [orders, events, activities, classes] = await Promise.all([
     // todas as obras do grupo, sem a trava de CNPJ: quem está numa obra de outro CNPJ não está livre
-    entityScope.run(null, () => prisma.service_Order.findMany({
+    entityScope.run(null, async () => await prisma.service_Order.findMany({
       where: {
         companyId, ...ACTIVE_ORDER,
         AND: [
@@ -194,7 +195,8 @@ export async function allocationWindow(prisma: Db, companyId: number, from: stri
     classSpans(prisma, companyId, from, to, allowed),
   ]);
   if (orders.length === ORDER_LIMIT) warnLimit('obras', from, to);
-  const all = spansOf(orders, today, hiddenFor(allowed));
+  // a leitura vem das mais recentes para as mais antigas (por causa do teto); a resposta volta na ordem das OS
+  const all = spansOf([...orders].sort((a, b) => a.id - b.id), today, hiddenFor(allowed));
   return {
     spans: all.filter((span) => span.start && overlaps(span.start, span.end, from, to)),
     undated: all.filter((span) => !span.start),
