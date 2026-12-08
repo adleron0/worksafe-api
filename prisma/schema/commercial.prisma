@@ -539,6 +539,8 @@ model Commercial_Contract {
   depositReleaseDays Int     @default(0)
   // conta a receber da caução contratual acumulada nos boletins (liberada no fim da obra)
   depositRecordId Int?
+  // próxima medição combinada com o cliente (boletim por avanço): vira lembrete e rascunho na véspera
+  nextMeasurementAt DateTime? @db.Date
 
   installments Commercial_ContractInstallment[]
   measurements Commercial_Measurement[]
@@ -736,7 +738,7 @@ model Commercial_Measurement {
   contract   Commercial_Contract @relation(fields: [contractId], references: [id], onDelete: Cascade)
   // sequência dentro do contrato
   number     Int
-  // locacao | obra
+  // locacao | obra | avanco (boletim por avanço das parcelas: só ajuda, não fatura nem trava nada)
   source     String   @db.VarChar(10)
   rentalId   Int?
   periodStart DateTime? @db.Date
@@ -759,6 +761,12 @@ model Commercial_Measurement {
   decision     Json?
   financialRecordId Int?
   invoiceNumber     String? @db.VarChar(60)
+  // avanço: rascunho montado pelo sistema (marco atingido, data prevista ou combinada), à espera de revisão
+  auto           Boolean  @default(false)
+  // avanço: parcelas que o boletim mede (referência; a parcela continua sendo faturada como sempre)
+  installmentIds Int[]    @default([])
+  // avanço: % físico acumulado da obra no fim do período (0–100)
+  workPercent    Decimal? @db.Decimal(7, 4)
   createdByUserId Int?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @default(now()) @updatedAt

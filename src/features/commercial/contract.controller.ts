@@ -9,6 +9,7 @@ import { permissionsOf } from './proposal.controller';
 import { ContractActor, ContractService } from './contract.service';
 import { MeasurementService } from './measurement.service';
 import { WorkMeasurementService } from './work.service';
+import { ProgressMeasurementService } from './progress-measurement.service';
 import { Public } from 'src/auth/decorators/public.decorator';
 import { Throttle } from '@nestjs/throttler';
 
@@ -24,7 +25,10 @@ type Json = Record<string, unknown>;
  */
 @Controller('commercial/contracts')
 export class ContractController {
-  constructor(private readonly contracts: ContractService, private readonly measurements: MeasurementService, private readonly works: WorkMeasurementService) {}
+  constructor(
+    private readonly contracts: ContractService, private readonly measurements: MeasurementService, private readonly works: WorkMeasurementService,
+    private readonly progress: ProgressMeasurementService,
+  ) {}
 
   @Permissions('list_comercial') @Get()
   list(@Req() req: Request, @Query() query: Record<string, string>) { return this.contracts.list(actorOf(req), query ?? {}); }
@@ -149,6 +153,39 @@ export class ContractController {
     await this.works.releaseDeposit(actorOf(req), id, body ?? {});
     return this.contracts.get(actorOf(req), id);
   }
+
+  // ---------------------------------------------------------------- boletim por avanço (só ajuda: não fatura nem trava parcela)
+
+  @Permissions('list_comercial') @Get(':id/progress-measurements')
+  progressList(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.progress.list(actorOf(req), id); }
+
+  /** Sugestão de um boletim: etapas pelos RDOs fechados, parcelas a medir e valor (measurementId = rascunho em edição). */
+  @Permissions('list_comercial') @Get(':id/progress-measurements/suggestion')
+  progressSuggestion(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Query() query: Record<string, string>) { return this.progress.suggestion(actorOf(req), id, query ?? {}); }
+
+  @Permissions('update_comercial') @Post(':id/progress-measurements')
+  progressCreate(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.progress.create(actorOf(req), id, body ?? {}); }
+
+  /** Próxima medição combinada com o cliente (o aviso e o rascunho aparecem 2 dias antes). Antes de `:mid`. */
+  @Permissions('update_comercial') @Put(':id/progress-measurements/next')
+  progressNext(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.progress.setNext(actorOf(req), id, body ?? {}); }
+
+  @Permissions('update_comercial') @Put(':id/progress-measurements/:mid')
+  progressUpdate(@Param('id', ParseIntPipe) id: number, @Param('mid', ParseIntPipe) mid: number, @Req() req: Request, @Body() body: Json) { return this.progress.update(actorOf(req), id, mid, body ?? {}); }
+
+  @Permissions('update_comercial') @Delete(':id/progress-measurements/:mid')
+  progressRemove(@Param('id', ParseIntPipe) id: number, @Param('mid', ParseIntPipe) mid: number, @Req() req: Request) { return this.progress.remove(actorOf(req), id, mid); }
+
+  /** Rascunho, enviado (o usuário mandou) ou aprovado pelo cliente (registro). */
+  @Permissions('update_comercial') @Patch(':id/progress-measurements/:mid/status')
+  progressStatus(@Param('id', ParseIntPipe) id: number, @Param('mid', ParseIntPipe) mid: number, @Req() req: Request, @Body() body: Json) { return this.progress.setStatus(actorOf(req), id, mid, body ?? {}); }
+
+  /** Gera o link de leitura do cliente; quem envia é o usuário. */
+  @Permissions('update_comercial') @Post(':id/progress-measurements/:mid/link')
+  progressLink(@Param('id', ParseIntPipe) id: number, @Param('mid', ParseIntPipe) mid: number, @Req() req: Request) { return this.progress.link(actorOf(req), id, mid); }
+
+  @Permissions('list_comercial') @Get(':id/progress-measurements/:mid/report')
+  progressReport(@Param('id', ParseIntPipe) id: number, @Param('mid', ParseIntPipe) mid: number, @Req() req: Request) { return this.progress.report(actorOf(req), id, mid); }
 
   @Permissions('create_classes') @Post(':id/classes/:index')
   createClass(@Param('id', ParseIntPipe) id: number, @Param('index', ParseIntPipe) index: number, @Req() req: Request, @Body() body: Json) {

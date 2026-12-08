@@ -16,6 +16,7 @@ import { classificationDefaults } from 'src/features/financial/classification';
 import { installmentValues } from './installments';
 import { addDeposit, assertDepositOpen, depositOf, removeDeposit } from './deposit';
 import { WorkProgress, workProgressOf, workStateOf } from './work-progress';
+import { syncProgressReminders } from './progress-measurement';
 import { ownProposalIds } from './ownership';
 import { ServiceOrderService } from 'src/features/operations/service-order.service';
 
@@ -697,6 +698,7 @@ export class ContractService {
       const fresh = await this.prisma.commercial_Contract.findUnique({ where: { id }, select: { depositRecordId: true } });
       if (fresh?.depositRecordId) await this.wallet.syncRecordSafe(fresh.depositRecordId);
     }
+    await this.syncProgress(id);
     return { ...(await this.get(actor, id)), financialRecordId: recordIds[0], financialRecordIds: recordIds, warnings };
   }
 
@@ -739,7 +741,13 @@ export class ContractService {
     // o título saiu do Contas a Receber: a comissão prevista dele é cancelada
     if (record) await this.wallet.syncRecordSafe(record.id);
     if (depositRecordId) await this.wallet.syncRecordSafe(depositRecordId);
+    await this.syncProgress(id);
     return this.get(actor, id);
+  }
+
+  /** Avisos do boletim por avanço (parcela faturada resolve o aviso dela; desfeita, ele pode voltar). Nunca derruba o faturamento. */
+  private async syncProgress(contractId: number) {
+    try { await syncProgressReminders(this.prisma, contractId); } catch { /* aviso é ajuda: tenta de novo na rotina diária */ }
   }
 
   // ------------------------------------------------------------------ turma fechada

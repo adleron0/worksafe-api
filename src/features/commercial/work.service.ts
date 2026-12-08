@@ -410,11 +410,21 @@ export class WorkMeasurementService {
       return { date: iso(r.date), shift: r.shift, weather: r.weather, people: crew.length, hours: round2(crew.reduce((s, m) => s + (Number(m.hours) || 0), 0)), activities: r.activities ?? '' };
     });
     const lines = (row.lines as unknown as WorkLine[]) ?? [];
-    const billed = await this.prisma.commercial_Measurement.findMany({ where: { contractId: contract.id, source: 'obra', status: 'faturada', number: { lte: row.number } }, select: { lines: true } });
-    const measuredToDate = round2(billed.flatMap((m) => (m.lines as unknown as WorkLine[]) ?? []).filter((l) => l.kind === 'frente').reduce((s, l) => s + l.value, 0)
-      + (row.status === 'faturada' ? 0 : lines.filter((l) => l.kind === 'frente').reduce((s, l) => s + l.value, 0)));
+    let measuredToDate: number;
+    let prevWorkPercent: number | null = null;
+    if (row.source === 'avanco') {
+      // boletim por avanço: medido = soma dos boletins por avanço até este (não fatura nada)
+      const upTo = await this.prisma.commercial_Measurement.findMany({ where: { contractId: contract.id, source: 'avanco', number: { lte: row.number } }, orderBy: { number: 'asc' }, select: { value: true, workPercent: true } });
+      measuredToDate = round2(upTo.reduce((s, m) => s + Number(m.value), 0));
+      prevWorkPercent = upTo.length > 1 ? Number(upTo[upTo.length - 2].workPercent ?? 0) : 0;
+    } else {
+      const billed = await this.prisma.commercial_Measurement.findMany({ where: { contractId: contract.id, source: 'obra', status: 'faturada', number: { lte: row.number } }, select: { lines: true } });
+      measuredToDate = round2(billed.flatMap((m) => (m.lines as unknown as WorkLine[]) ?? []).filter((l) => l.kind === 'frente').reduce((s, l) => s + l.value, 0)
+        + (row.status === 'faturada' ? 0 : lines.filter((l) => l.kind === 'frente').reduce((s, l) => s + l.value, 0)));
+    }
     return {
-      id: row.id, label: measurementLabel(row.number), status: row.status, periodStart: start, periodEnd: end, notes: row.notes,
+      id: row.id, label: measurementLabel(row.number), status: row.status, source: row.source, periodStart: start, periodEnd: end, notes: row.notes,
+      workPercent: row.workPercent === null ? null : Number(row.workPercent), prevWorkPercent,
       contract: { id: contract.id, number: contract.number, title: contract.title, value: Number(contract.value), customer: contract.customer, customerOrderNumber: contract.customerOrderNumber },
       plan: plan ? { mobilization: plan.mobilization, depositRate: plan.depositRate } : null,
       lines, value: Number(row.value), invoiceValue: Number(row.invoiceValue ?? row.value), depositValue: Number(row.depositValue ?? 0),
@@ -429,6 +439,12 @@ export class WorkMeasurementService {
   async report(actor: MeasurementActor, contractId: number, id: number) {
     await this.contractOf(actor.companyId, contractId);
     const row = await this.byId(actor.companyId, contractId, id);
+    return this.paper(actor.companyId, row);
+  }
+
+  /** O boletim no papel com a marca da empresa (obra e avanço). */
+  async paper(companyId: number, row: Prisma.Commercial_MeasurementGetPayload<object>) {
+    const actor = { companyId };
     const entityId = (await this.prisma.commercial_Contract.findUnique({ where: { id: row.contractId }, select: { entityId: true } }))?.entityId ?? null;
     const [company, brand] = await Promise.all([
       this.companyName(actor.companyId, entityId),
@@ -448,7 +464,7 @@ export class WorkMeasurementService {
 
   private async byKey(key: string) {
     const row = await this.prisma.commercial_Measurement.findUnique({ where: { publicKey: String(key ?? '').slice(0, 40) } });
-    if (!row || row.source !== 'obra') throw new NotFoundException('Boletim de medição não encontrado');
+    if (!row || !['obra', 'avanco'].includes(row.source)) throw new NotFoundException('Boletim de medição não encontrado');
     return row;
   }
 
@@ -465,13 +481,15 @@ export class WorkMeasurementService {
     return {
       company: { name: company?.comercial_name ?? '', logoUrl: brand.logoUrl, color: brand.color },
       ...rest, contract: { number: contract.number, title: contract.title, value: contract.value, customer: { name: contract.customer.name } },
-      canDecide: row.status === 'enviada',
+      // o boletim por avanço é só leitura pelo link: a aprovação do cliente é registrada pelo usuário
+      canDecide: row.source === 'obra' && row.status === 'enviada',
     };
   }
 
   /** O cliente aprova ou contesta pelo link (nome, cargo, nota, IP e navegador ficam como evidência). */
   async decide(key: string, body: Body, meta: { ip: string | null; userAgent: string | null }) {
     const row = await this.byKey(key);
+    if (row.source !== 'obra') throw new GoneException('Este boletim é só para leitura.');
     if (row.status !== 'enviada') {
       if (row.status === 'aprovada' || row.status === 'faturada') throw new ConflictException('Este boletim já foi aprovado.');
       throw new GoneException('Este boletim não está mais aguardando aprovação.');

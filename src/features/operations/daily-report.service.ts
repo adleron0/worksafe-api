@@ -4,6 +4,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { recordFlowEvent } from 'src/common/flow/flow';
 import type { PricingSnapshot } from 'src/features/commercial/commercial.service';
 import { computeBase, professionalCost } from 'src/features/commercial/pricing/engine';
+import { syncProgressReminders } from 'src/features/commercial/progress-measurement';
 import { OrderActor, ordersVisibleTo } from './service-order.service';
 import { Schedule, donePercent, stepsOn } from './order-schedule';
 import { shiftOf, shiftsClash } from 'src/features/hr/allocation';
@@ -592,7 +593,10 @@ export class DailyReportService {
     const noReason = crew.find((member) => this.leftEarly(member, row) && !member.leaveReason);
     if (noReason) throw new BadRequestException(`Informe por que ${noReason.name} saiu antes.`);
     const saved = await this.prisma.service_DailyReport.update({ where: { id }, data: { status: 'fechado', closedAt: new Date(), closedByUserId: actor.userId || null, returnNote: null, returnedAt: null, returnedByUserId: null } });
-    return this.present(saved, await this.orderOf(actor, row.orderId));
+    const order = await this.orderOf(actor, row.orderId);
+    // o avanço mudou: avisa se a obra chegou ao % de uma parcela (boletim por avanço); erro aqui não impede o fechamento
+    if (order.contractId) await syncProgressReminders(this.prisma, order.contractId).catch(() => null);
+    return this.present(saved, order);
   }
 
   /** Reabre um RDO fechado para correção; o motivo fica no histórico. */
