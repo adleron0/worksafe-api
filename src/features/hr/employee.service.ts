@@ -2,7 +2,7 @@ import { entityField, entityFilter } from 'src/features/company-entity/entity.fi
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Hr_Employee, Hr_EmployeeEvent, Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { SHIFTS, allocationToday, allocationWindow, overlaps, workedDays } from './allocation';
+import { HIDDEN_ORDER, SHIFTS, Shift, allocationToday, allocationWindow, overlaps, shiftsClash, workedDays } from './allocation';
 
 /**
  * Funcionários: quem trabalha para a empresa, as funções que exerce e o
@@ -314,8 +314,12 @@ export class EmployeeService {
       if (!sites.has(key)) sites.set(key, { key, kind: 'local', placeKind: place.kind, name: place.name, latitude: place.latitude, longitude: place.longitude, groups: [] });
     }
     for (const span of spans) {
-      const order = orders.find((item) => item.id === span.orderId);
-      if (!order) continue;
+      const order = span.hidden ? null : orders.find((item) => item.id === span.orderId);
+      if (!order) {
+        // obra de um CNPJ que o usuário não vê: a pessoa está ocupada, sem dizer onde
+        put(null, { kind: 'obra', placeKind: null, name: HIDDEN_ORDER }, { key: 'os-oculta', label: HIDDEN_ORDER, detail: null, link: null }, personOf(span.employeeId, null, span.shift));
+        continue;
+      }
       const place = order.placeId ? placeOf.get(order.placeId) : null;
       const customer = customerOf.get(order.customerId);
       const own = order.latitude !== null && order.longitude !== null ? { latitude: order.latitude, longitude: order.longitude } : null;
@@ -332,13 +336,22 @@ export class EmployeeService {
     for (const span of classes) {
       const customer = span.customerId ? customerOf.get(span.customerId) : null;
       // turma aberta acontece no centro de treinamento: dá para saber qual quando a empresa tem um só
-      const ct = !span.customerId && onlyCt.length === 1 ? onlyCt[0] : null;
+      const ct = !span.hidden && !span.customerId && onlyCt.length === 1 ? onlyCt[0] : null;
       put(customer ?? ct, customer ? { kind: 'cliente', placeKind: null, name: customer.name } : { kind: 'local', placeKind: ct?.kind ?? null, name: ct?.name ?? '' },
-        { key: `c${span.classId}${span.role}`, label: `${span.role === 'instrutor' ? 'Aula' : 'Treinamento'}: ${span.className}`, detail: span.location, link: `/treinamentos/turmas/${span.classId}` }, personOf(span.employeeId, null, span.shift));
+        { key: span.hidden ? `c-oculta${span.role}` : `c${span.classId}${span.role}`, label: `${span.role === 'instrutor' ? 'Aula' : 'Treinamento'}: ${span.className}`, detail: span.location, link: span.hidden ? null : `/treinamentos/turmas/${span.classId}` }, personOf(span.employeeId, null, span.shift));
     }
 
     // quem não está em lugar nenhum: livre, ou indisponível (férias, afastamento, suspensão)
-    const busy = new Set<number>([...spans.map((span) => span.employeeId), ...activities.filter((span) => span.occupies).map((span) => span.employeeId), ...classes.map((span) => span.employeeId)]);
+    const occupied = [...spans, ...activities.filter((span) => span.occupies), ...classes];
+    const busy = new Set<number>(occupied.map((span) => span.employeeId));
+    // ocupado só em parte do dia (manhã numa obra, por exemplo): livre no resto
+    const PARTS: Shift[] = ['manha', 'tarde', 'noite'];
+    const freeParts = new Map<number, Shift[]>();
+    for (const employeeId of busy) {
+      const taken = occupied.filter((span) => span.employeeId === employeeId).map((span) => span.shift);
+      const open = PARTS.filter((part) => !taken.some((shift) => shiftsClash(shift, part)));
+      if (open.length) freeParts.set(employeeId, open);
+    }
     const away = new Map<number, string>();
     for (const span of window.unavailable) if (employeeOf.has(span.employeeId) && overlaps(span.start, span.end, day, day)) {
       away.set(span.employeeId, actor.seesOccurrences || span.type === 'ferias' ? span.label : STATUS_LABEL.indisponivel);
@@ -354,6 +367,8 @@ export class EmployeeService {
       // clientes com ponto e sem ninguém lá hoje: a tela mostra discretos, se pedido
       customers: customers.filter((customer) => !withPeople.has(`${customer.latitude!.toFixed(5)},${customer.longitude!.toFixed(5)}`)).map((customer) => ({ id: customer.id, name: customer.name, latitude: customer.latitude, longitude: customer.longitude })),
       free: employees.filter((employee) => !busy.has(employee.id) && !away.has(employee.id)).map(brief),
+      // livres em parte do dia: a parte em que estão livres (Manhã, Tarde, Noite)
+      partlyFree: employees.filter((employee) => freeParts.has(employee.id) && !away.has(employee.id)).map((employee) => ({ ...brief(employee), shifts: freeParts.get(employee.id)!.map((part) => SHIFTS.find((item) => item.id === part)!.name) })),
       unavailable: employees.filter((employee) => away.has(employee.id)).map((employee) => ({ ...brief(employee), label: away.get(employee.id)! })),
       noPoint: [...noPoint.values()],
       roles: [...new Map(employees.flatMap((employee) => employee.roles.map((role): [number, string] => [role.professional.id, role.professional.name]))).entries()].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),

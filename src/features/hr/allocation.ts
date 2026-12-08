@@ -1,5 +1,6 @@
 import { Prisma, ServiceOrderStatus } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { entityScope } from 'src/features/company-entity/entity-scope';
 import { DocumentIssue, documentIssues } from './document.queries';
 import { STATUS_LABEL } from './employee.service';
 
@@ -23,6 +24,8 @@ export interface AllocationSpan {
   employeeId: number; orderId: number; number: string; title: string; status: ServiceOrderStatus; role: string;
   /** null = a obra ainda não tem data marcada */
   start: string | null; end: string | null; shift: Shift;
+  /** Obra de um CNPJ do grupo que o usuário não vê: conta como ocupado, sem número nem título. */
+  hidden?: boolean;
 }
 /** Atividade fora de OS (aula, treinamento, atividade no CT...) de uma pessoa. */
 export interface ActivitySpan {
@@ -35,6 +38,8 @@ export interface ClassSpan {
   /** Turma fechada de um cliente (in company): acontece no cliente. */
   customerId: number | null;
   start: string; end: string; shift: Shift;
+  /** Turma de um CNPJ do grupo que o usuário não vê: conta como ocupado, sem nome. */
+  hidden?: boolean;
 }
 export interface UnavailableSpan { employeeId: number; type: string; label: string; start: string; end: string | null }
 
@@ -47,7 +52,20 @@ const UNAVAILABLE_LABEL: Record<string, string> = { ferias: 'Férias', afastamen
 /** Dois períodos se cruzam? Fim em branco = sem data para acabar. */
 export const overlaps = (aStart: string, aEnd: string | null, bStart: string, bEnd: string | null) => aStart <= (bEnd ?? '9999-12-31') && bStart <= (aEnd ?? '9999-12-31');
 
-type OrderRow = { id: number; number: string; title: string; status: ServiceOrderStatus; team: Prisma.JsonValue; plannedStart: Date | null; plannedEnd: Date | null; startedAt: Date | null; finishedAt: Date | null };
+type OrderRow = { id: number; number: string; title: string; status: ServiceOrderStatus; team: Prisma.JsonValue; plannedStart: Date | null; plannedEnd: Date | null; startedAt: Date | null; finishedAt: Date | null; entityId?: number | null };
+
+/** Rótulos de obra e turma de outro CNPJ do grupo (o usuário limitado não vê o que é, só que a pessoa está ocupada). */
+export const HIDDEN_ORDER = 'Obra de outro CNPJ do grupo';
+export const HIDDEN_CLASS = 'Turma de outro CNPJ do grupo';
+
+/**
+ * A pessoa trabalha para todos os CNPJs do grupo, então a disponibilidade dela
+ * precisa olhar as obras e turmas de todos. Lê sem a trava de CNPJ e marca o que
+ * o usuário não pode ver, para esconder o detalhe.
+ */
+function hiddenFor(allowed: number[] | null) {
+  return (entityId: number | null | undefined) => !!allowed && !(entityId != null && allowed.includes(entityId));
+}
 
 /** O período de uma obra para o mapa: datas reais quando já começou; previstas antes disso. */
 export function orderPeriod(order: Pick<OrderRow, 'status' | 'plannedStart' | 'plannedEnd' | 'startedAt' | 'finishedAt'>, today: string): { start: string | null; end: string | null } {
@@ -62,16 +80,20 @@ export function orderPeriod(order: Pick<OrderRow, 'status' | 'plannedStart' | 'p
 }
 
 /** As alocações que saem da equipe de cada OS (só quem está ligado ao cadastro). */
-export function spansOf(orders: OrderRow[], today: string): AllocationSpan[] {
+export function spansOf(orders: OrderRow[], today: string, isHidden: (entityId: number | null | undefined) => boolean = () => false): AllocationSpan[] {
   const out: AllocationSpan[] = [];
   for (const order of orders) {
     const period = orderPeriod(order, today);
+    const hidden = isHidden(order.entityId);
     for (const member of ((order.team as unknown as TeamEntry[]) ?? [])) {
       if (!member?.employeeId) continue;
       // período da pessoa dentro da obra, quando informado; senão a obra inteira
       const start = member.from ?? period.start;
       const end = member.to ?? period.end ?? start;
-      out.push({ employeeId: member.employeeId, orderId: order.id, number: order.number, title: order.title, status: order.status, role: member.role, start: start ?? null, end: start ? end ?? start : null, shift: shiftOf(member.shift) });
+      out.push({
+        employeeId: member.employeeId, orderId: order.id, number: hidden ? HIDDEN_ORDER : order.number, title: hidden ? '' : order.title, status: order.status, role: member.role,
+        start: start ?? null, end: start ? end ?? start : null, shift: shiftOf(member.shift), ...(hidden ? { hidden: true } : {}),
+      });
     }
   }
   return out;
@@ -84,29 +106,36 @@ const digits = (value: string | null | undefined) => String(value ?? '').replace
 const brDate = (value: Date) => new Date(value.getTime() - 3 * 3600 * 1000).toISOString().slice(0, 10);
 /** Turma sem fim à vista (inscrição contínua) não é alocação: só entram as que têm começo e fim em até dois meses. */
 const MAX_CLASS_DAYS = 62;
+/** Tetos das leituras da escala (com ordem e corte por data, para o corte nunca ser arbitrário). */
+const ORDER_LIMIT = 3000;
+const CLASS_LIMIT = 2000;
+const REPORT_LIMIT = 10000;
+const warnLimit = (what: string, from: string, to: string) => console.warn(`[alocação] ${what} de ${from} a ${to} chegaram ao teto de leitura; a escala pode estar incompleta`);
 
 /**
  * As turmas viram alocação sem ninguém lançar: o instrutor da turma e o aluno com
  * inscrição confirmada são ligados ao funcionário pelo CPF. Mudou a data da turma,
  * mudou a alocação.
  */
-export async function classSpans(prisma: Db, companyId: number, from: string, to: string): Promise<ClassSpan[]> {
+export async function classSpans(prisma: Db, companyId: number, from: string, to: string, allowed: number[] | null = entityScope.allowed()): Promise<ClassSpan[]> {
+  const isHidden = hiddenFor(allowed);
   const employees = await prisma.hr_Employee.findMany({ where: { companyId, inactiveAt: null, cpf: { not: null } }, select: { id: true, cpf: true } });
   if (!employees.length) return [];
   const employeeOfCpf = new Map(employees.map((employee) => [employee.cpf as string, employee.id]));
-  const classes = await prisma.courseClass.findMany({
+  const classes = await entityScope.run(null, () => prisma.courseClass.findMany({
     where: {
       companyId, inactiveAt: null, active: true,
       // um dia de folga de cada lado, por causa da hora: o corte certo é feito depois, pela data de Brasília
       initialDate: { lte: new Date(asDate(to).getTime() + 2 * 86400000) }, finalDate: { gte: new Date(asDate(from).getTime() - 86400000) },
     },
     select: {
-      id: true, name: true, customerId: true, initialDate: true, finalDate: true, address: true, city: true, state: true, course: { select: { name: true } },
+      id: true, name: true, entityId: true, customerId: true, initialDate: true, finalDate: true, address: true, city: true, state: true, course: { select: { name: true } },
       instructors: { where: { active: true, inactiveAt: null }, select: { instructor: { select: { cpf: true, active: true, inactiveAt: true } } } },
       subscriptions: { where: { subscribeStatus: 'confirmed', inactiveAt: null }, select: { cpf: true } },
     },
-    take: 2000,
-  });
+    orderBy: [{ initialDate: 'asc' }, { id: 'asc' }], take: CLASS_LIMIT,
+  }));
+  if (classes.length === CLASS_LIMIT) warnLimit('turmas', from, to);
   const out: ClassSpan[] = [];
   for (const row of classes) {
     if (!row.initialDate || !row.finalDate) continue;
@@ -114,8 +143,12 @@ export async function classSpans(prisma: Db, companyId: number, from: string, to
     const end = later(brDate(row.finalDate), start);
     if (!overlaps(start, end, from, to)) continue;
     if ((asDate(end).getTime() - asDate(start).getTime()) / 86400000 > MAX_CLASS_DAYS) continue;
-    const location = [row.address, [row.city, row.state].filter(Boolean).join('/')].filter(Boolean).join(' · ') || null;
-    const base = { classId: row.id, className: row.name, courseName: row.course?.name ?? null, customerId: row.customerId ?? null, location, start, end, shift: 'integral' as Shift };
+    const hidden = isHidden(row.entityId);
+    const location = hidden ? null : [row.address, [row.city, row.state].filter(Boolean).join('/')].filter(Boolean).join(' · ') || null;
+    const base = {
+      classId: row.id, className: hidden ? HIDDEN_CLASS : row.name, courseName: hidden ? null : row.course?.name ?? null, customerId: hidden ? null : row.customerId ?? null,
+      location, start, end, shift: 'integral' as Shift, ...(hidden ? { hidden: true } : {}),
+    };
     const teaching = new Set<number>();
     for (const link of row.instructors) {
       const employeeId = link.instructor.active && !link.instructor.inactiveAt ? employeeOfCpf.get(digits(link.instructor.cpf)) : undefined;
@@ -133,11 +166,23 @@ export async function classSpans(prisma: Db, companyId: number, from: string, to
 
 /** Alocações e indisponibilidades que tocam uma janela de datas. */
 export async function allocationWindow(prisma: Db, companyId: number, from: string, to: string, today = allocationToday()) {
+  const allowed = entityScope.allowed();
   const [orders, events, activities, classes] = await Promise.all([
-    prisma.service_Order.findMany({
-      where: { companyId, ...ACTIVE_ORDER, OR: [{ plannedStart: null, startedAt: null }, { plannedStart: { lte: asDate(to) } }, { startedAt: { lte: asDate(to) } }] },
-      select: { id: true, number: true, title: true, status: true, team: true, plannedStart: true, plannedEnd: true, startedAt: true, finishedAt: true }, take: 3000,
-    }),
+    // todas as obras do grupo, sem a trava de CNPJ: quem está numa obra de outro CNPJ não está livre
+    entityScope.run(null, () => prisma.service_Order.findMany({
+      where: {
+        companyId, ...ACTIVE_ORDER,
+        AND: [
+          // começa até o fim da janela (ou ainda sem data)
+          { OR: [{ plannedStart: null, startedAt: null }, { plannedStart: { lte: asDate(to) } }, { startedAt: { lte: asDate(to) } }] },
+          // e não terminou antes da janela: concluída antes do início fica de fora
+          { OR: [{ finishedAt: null }, { finishedAt: { gte: asDate(from) } }] },
+        ],
+      },
+      select: { id: true, number: true, title: true, status: true, team: true, plannedStart: true, plannedEnd: true, startedAt: true, finishedAt: true, entityId: true },
+      // as mais recentes primeiro: se um dia o teto for atingido, saem as mais antigas
+      orderBy: [{ id: 'desc' }], take: ORDER_LIMIT,
+    })),
     prisma.hr_EmployeeEvent.findMany({
       where: { companyId, inactiveAt: null, type: { in: UNAVAILABLE_TYPES }, startDate: { lte: asDate(to) }, OR: [{ endDate: null }, { endDate: { gte: asDate(from) } }] },
       select: { employeeId: true, type: true, startDate: true, endDate: true },
@@ -146,9 +191,10 @@ export async function allocationWindow(prisma: Db, companyId: number, from: stri
       where: { companyId, inactiveAt: null, startDate: { lte: asDate(to) }, endDate: { gte: asDate(from) } },
       include: { type: true, employees: { select: { employeeId: true } } }, orderBy: [{ startDate: 'asc' }, { id: 'asc' }], take: 5000,
     }),
-    classSpans(prisma, companyId, from, to),
+    classSpans(prisma, companyId, from, to, allowed),
   ]);
-  const all = spansOf(orders, today);
+  if (orders.length === ORDER_LIMIT) warnLimit('obras', from, to);
+  const all = spansOf(orders, today, hiddenFor(allowed));
   return {
     spans: all.filter((span) => span.start && overlaps(span.start, span.end, from, to)),
     undated: all.filter((span) => !span.start),
@@ -164,7 +210,7 @@ export async function allocationWindow(prisma: Db, companyId: number, from: stri
 export interface TeamOption {
   id: number; name: string; userId: number | null; roles: Array<{ id: number; name: string; isPrimary: boolean }>;
   /** Outras obras em que a pessoa está escalada no período. */
-  busy: Array<{ orderId: number; number: string; title: string; start: string | null; end: string | null; shift: Shift }>;
+  busy: Array<{ orderId: number; number: string; title: string; start: string | null; end: string | null; shift: Shift; hidden?: boolean }>;
   /** Atividades fora de OS que ocupam a pessoa no período. */
   activities: Array<{ activityId: number; typeName: string; start: string; end: string; shift: Shift }>;
   /** Férias, afastamento ou suspensão no período (sem o motivo). */
@@ -178,8 +224,9 @@ export interface TeamOption {
  * período, em outra obra, de férias, e pendências de documento até o fim da obra.
  * Nada bloqueia; a tela avisa.
  */
-export async function teamOptions(prisma: Db, companyId: number, input: { from: string | null; to: string | null; exceptOrderId?: number; seesReason?: boolean }): Promise<TeamOption[]> {
+export async function teamOptions(prisma: Db, companyId: number, input: { from: string | null; to: string | null; exceptOrderId?: number; seesReason?: boolean; shift?: Shift }): Promise<TeamOption[]> {
   const today = allocationToday();
+  const shift = input.shift ?? 'integral';
   const from = input.from ?? today;
   const to = input.to ?? from;
   const employees = await prisma.hr_Employee.findMany({
@@ -190,7 +237,7 @@ export async function teamOptions(prisma: Db, companyId: number, input: { from: 
   const ids = employees.map((employee) => employee.id);
   const [window, issues] = await Promise.all([allocationWindow(prisma, companyId, from, to, today), documentIssues(prisma, companyId, ids, today, to)]);
   return employees.map((employee) => {
-    const busy = window.spans.filter((span) => span.employeeId === employee.id && span.orderId !== input.exceptOrderId).map(({ orderId, number, title, start, end, shift }) => ({ orderId, number, title, start, end, shift }));
+    const busy = window.spans.filter((span) => span.employeeId === employee.id && span.orderId !== input.exceptOrderId).map(({ orderId, number, title, start, end, shift, hidden }) => ({ orderId, number, title, start, end, shift, ...(hidden ? { hidden } : {}) }));
     const activities = [
       ...window.activities.filter((span) => span.employeeId === employee.id && span.occupies).map(({ activityId, typeName, start, end, shift }) => ({ activityId, typeName, start, end, shift })),
       // turmas em que a pessoa dá aula ou é aluna (id negativo: não é uma atividade lançada)
@@ -202,8 +249,9 @@ export async function teamOptions(prisma: Db, companyId: number, input: { from: 
     return {
       id: employee.id, name: employee.name, userId: employee.userId,
       roles: employee.roles.map((role) => ({ id: role.professional.id, name: role.professional.name, isPrimary: role.isPrimary })),
-      // livre = nada no período, em nenhuma parte do dia; a tela afina pela parte do dia de cada pessoa
-      busy, activities, unavailable, documents: issues.get(employee.id) ?? [], free: !busy.length && !activities.length && !unavailable.length,
+      // livre = nada que cruze a parte do dia pedida (sem ela, o dia inteiro: qualquer coisa ocupa)
+      busy, activities, unavailable, documents: issues.get(employee.id) ?? [],
+      free: !unavailable.length && ![...busy, ...activities].some((item) => shiftsClash(item.shift, shift)),
     };
   });
 }
@@ -213,8 +261,10 @@ export interface WorkedDay { employeeId: number; date: string; orderId: number; 
 /** Os dias em que cada funcionário trabalhou de fato, conforme os RDOs lançados na janela. */
 export async function workedDays(prisma: Db, companyId: number, from: string, to: string): Promise<WorkedDay[]> {
   const reports = await prisma.service_DailyReport.findMany({
-    where: { companyId, inactiveAt: null, date: { gte: asDate(from), lte: asDate(to) } }, select: { orderId: true, date: true, crew: true }, take: 10000,
+    where: { companyId, inactiveAt: null, date: { gte: asDate(from), lte: asDate(to) } }, select: { orderId: true, date: true, crew: true },
+    orderBy: [{ date: 'asc' }, { id: 'asc' }], take: REPORT_LIMIT,
   });
+  if (reports.length === REPORT_LIMIT) warnLimit('RDOs', from, to);
   const byKey = new Map<string, WorkedDay>();
   for (const report of reports) for (const member of ((report.crew as unknown as Array<{ employeeId?: number | null; hours?: number; overtime?: number }>) ?? [])) {
     if (!member?.employeeId) continue;

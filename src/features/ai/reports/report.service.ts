@@ -90,7 +90,8 @@ export class ReportService {
     return {
       schedules: rows.map((row) => ({ ...this.present(row), owner: owners.get(row.ownerUserId) ?? null, mine: row.ownerUserId === actor.userId })),
       reports: Object.entries(DATA_REPORTS).map(([key, value]) => ({ key, ...value })),
-      events: Object.entries(EVENT_DETECTORS).map(([key, value]) => ({ key, label: value.label, description: value.description, params: value.params ?? [] })),
+      // gatilho que mostra dados de uma área só aparece para quem tem a permissão dela
+      events: Object.entries(EVENT_DETECTORS).filter(([, value]) => !value.permission || actor.permissions.includes(value.permission)).map(([key, value]) => ({ key, label: value.label, description: value.description, params: value.params ?? [] })),
       users: users.map((user) => ({ id: user.id, name: user.name, hasPhone: !!user.phone, hasEmail: !!user.email })),
       bots: bots.filter((bot) => actor.permissions.includes(bot.permissionKey)).map((bot) => ({ id: bot.id, name: bot.persona ? `${bot.persona} · ${bot.name}` : bot.name, persona: bot.persona ?? bot.name, role: bot.role, avatar: bot.avatar ?? bot.key })),
       channels: { system: true, email: this.notify.emailReady(), whatsapp: this.notify.whatsappReady() },
@@ -152,7 +153,9 @@ export class ReportService {
     };
   }
 
-  private async assertRefs(actor: ReportActor, data: { botId: number | null; recipients: number[] }) {
+  private async assertRefs(actor: ReportActor, data: { botId: number | null; recipients: number[]; frequency?: string | null; eventType?: string | null }) {
+    const detector = data.frequency === 'event' ? EVENT_DETECTORS[data.eventType ?? ''] : null;
+    if (detector?.permission && !actor.permissions.includes(detector.permission)) throw new BadRequestException(`Você não tem acesso ao gatilho "${detector.label}"`);
     if (data.botId) {
       const bot = await this.prisma.ai_Bot.findFirst({ where: { id: data.botId, companyId: actor.companyId, inactiveAt: null }, select: { permissionKey: true } });
       if (!bot) throw new BadRequestException('Assistente não encontrado');
@@ -281,6 +284,8 @@ export class ReportService {
   private async runEvent(schedule: Ai_Schedule, now: Date): Promise<boolean> {
     const detector = EVENT_DETECTORS[schedule.eventType ?? ''];
     if (!detector) return false;
+    // o dono perdeu a permissão da área: o gatilho para de olhar (não manda dado que ele não pode ver)
+    if (detector.permission && !(await this.ownerPermissions(schedule)).includes(detector.permission)) return false;
     const since = schedule.eventCursor ?? new Date(now.getTime() - 3600000);
     const fired = new Set(((schedule.firedKeys as string[]) ?? []));
     const found = await detector.detect(this.prisma, schedule.companyId, since, (schedule.eventParams as Record<string, any>) ?? {});
@@ -302,12 +307,23 @@ export class ReportService {
     const schedule = await this.owned(actor, id);
     if (schedule.frequency === 'event') {
       const detector = EVENT_DETECTORS[schedule.eventType ?? ''];
+      if (detector?.permission && !(await this.ownerPermissions(schedule)).includes(detector.permission)) throw new BadRequestException(`O dono da tarefa não tem acesso ao gatilho "${detector.label}"`);
       const sample = detector ? (await detector.detect(this.prisma, schedule.companyId, new Date(Date.now() - 7 * 86400000), (schedule.eventParams as Record<string, any>) ?? {})).slice(0, 5) : [];
       const report = await this.execute(schedule, sample.length ? sample : [{ key: 'teste', at: new Date(), text: 'Teste manual: nenhum evento recente encontrado. Diga o que você faria quando o evento acontecer.' }]);
       return { id: report.id, title: report.title };
     }
     const report = await this.execute(schedule);
     return { id: report.id, title: report.title };
+  }
+
+  /** Permissões atuais do dono da tarefa (diretas e do perfil). */
+  private async ownerPermissions(schedule: Ai_Schedule): Promise<string[]> {
+    const owner = await this.prisma.user.findFirst({
+      where: { id: schedule.ownerUserId, companyId: schedule.companyId, inactiveAt: null, active: true },
+      select: { permissions: { where: { inactiveAt: null }, select: { permission: { select: { name: true } } } }, profile: { select: { permissions: { where: { inactiveAt: null }, select: { permission: { select: { name: true } } } } } } },
+    });
+    if (!owner) return [];
+    return [...new Set([...owner.permissions.map((item) => item.permission.name), ...(owner.profile?.permissions ?? []).map((item) => item.permission.name)])];
   }
 
   private async execute(schedule: Ai_Schedule, events?: EventOccurrence[]) {
