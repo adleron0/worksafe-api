@@ -7,7 +7,7 @@ import { netWith, parseRates, parseRetentions, ratesFromOf, ratesOf, saveContrac
 import { isRentalCode, serviceDefaultsOf } from 'src/features/fiscal/invoice.calc';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
-import { EXTERNAL_INVOICES, ExternalInvoices, releaseAutoExternal } from 'src/features/fiscal/external-invoice';
+import { EXTERNAL_INVOICES, ExternalInvoices, MAX_INVOICE_NUMBER, releaseAutoExternal } from 'src/features/fiscal/external-invoice';
 import { CommercialContractStatus, Prisma, financialRecordsStatus, paymentMethods } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { assertNoAuthorizedInvoice, attachToInvoice, coverageInvoice } from 'src/features/fiscal/fiscal.guards';
@@ -618,6 +618,10 @@ export class ContractService {
     if (covering) { body = { ...body, invoiceNumber: covering.number, invoiceIssuedAt: covering.issuedAt ?? body.invoiceIssuedAt }; }
     const invoiceNumber = clean(body.invoiceNumber, 60);
     if (!invoiceNumber) throw new BadRequestException('Informe o número da nota fiscal');
+    if (String(body.invoiceNumber).trim().length > MAX_INVOICE_NUMBER) throw new BadRequestException(`O número da nota fiscal tem no máximo ${MAX_INVOICE_NUMBER} caracteres`);
+    // "já emiti fora": número de nota de outro cliente, de outra venda ou de outro tomador no ambiente nacional é recusado antes de faturar
+    const externals = !covering && blank(body.fromInvoiceId) ? this.externalInvoices() : null;
+    if (externals) await externals.checkBilling(actor, { contractId: id, number: invoiceNumber });
     const invoiceDate = blank(body.invoiceIssuedAt) ? today() : dateOf(body.invoiceIssuedAt, 'Data da nota');
     if (invoiceDate > today()) throw new BadRequestException('A data da nota não pode ser futura');
     const dueDates = (body.dueDates && typeof body.dueDates === 'object' ? body.dueDates : {}) as Record<string, unknown>;
@@ -678,7 +682,7 @@ export class ContractService {
     const warnings: string[] = [];
     if (!covering && blank(body.fromInvoiceId)) {
       try {
-        const externals = this.moduleRef.get<ExternalInvoices>(EXTERNAL_INVOICES, { strict: false });
+        if (!externals) throw new Error('módulo fiscal indisponível');
         const out = await externals.registerFromBilling(actor, {
           contractId: id, number: invoiceNumber, issuedAt: invoiceDate, retentions,
           installments: chosen.map((inst, index) => ({ installmentId: inst.id, financialRecordId: recordIds[index], amount: values[index] })),
@@ -694,6 +698,15 @@ export class ContractService {
       if (fresh?.depositRecordId) await this.wallet.syncRecordSafe(fresh.depositRecordId);
     }
     return { ...(await this.get(actor, id)), financialRecordId: recordIds[0], financialRecordIds: recordIds, warnings };
+  }
+
+  /** Serviço fiscal que registra a NF externa (resolvido pelo token: o módulo fiscal importa o comercial). */
+  private externalInvoices(): ExternalInvoices | null {
+    try {
+      return this.moduleRef.get<ExternalInvoices>(EXTERNAL_INVOICES, { strict: false });
+    } catch {
+      return null;
+    }
   }
 
   /** Alíquotas que o cliente deste contrato costuma reter (sugeridas ao faturar). */

@@ -7,7 +7,7 @@ import { PrivateStorageService } from 'src/common/storage/private-storage.servic
 import { PrismaService } from 'src/prisma/prisma.service';
 import { clean, digits, round2, todayBr } from './fiscal.utils';
 import { FiscalInvoiceService } from './invoice.service';
-import { invoiceByNumber } from './external-invoice';
+import { invoiceByNumber, lockInvoiceNumber, otherTaker } from './external-invoice';
 import { ParsedReceived, parseCancelEvent, parseReceivedXml } from './nfse-xml';
 import { AdnClient, SefinTransportError } from './sefin.client';
 import { FiscalActor, FiscalSettingsService } from './settings.service';
@@ -159,52 +159,59 @@ export class FiscalReceivedService {
    */
   private async storeIssuedElsewhere(companyId: number, entityId: number, nsu: number, xml: string, parsed: ParsedReceived) {
     const accessKey = parsed.accessKey!;
-    const [byKey, again] = await Promise.all([
-      this.prisma.fiscal_Invoice.findFirst({ where: { companyId, accessKey }, select: { id: true } }),
-      this.prisma.fiscal_IssuedElsewhere.findUnique({ where: { companyId_accessKey: { companyId, accessKey } }, select: { id: true } }),
-    ]);
-    if (byKey || again) return 0;
     const competence = parsed.competence ?? (parsed.processedAt ? parsed.processedAt.slice(0, 10) : null);
-    const external = parsed.number ? await invoiceByNumber(this.prisma as unknown as Prisma.TransactionClient, companyId, entityId, parsed.number, ['externa']) : null;
-    if (external) {
-      if (!external.accessKey && competence && parsed.gross > 0) await this.fillExternal(external, accessKey, competence, parsed);
-      return 0;
-    }
-    if (!competence || !(parsed.gross > 0)) return 0;
-    const key = `fiscal/${companyId}/emitidas-fora/${accessKey}.xml`;
-    await this.storage.put(key, Buffer.from(xml, 'utf8'), 'application/xml');
-    await this.prisma.fiscal_IssuedElsewhere.create({
-      data: {
-        companyId, entityId, nsu, accessKey, number: parsed.number ?? null,
-        issuedAt: parsed.processedAt ? new Date(parsed.processedAt) : null,
-        competence: new Date(`${competence}T00:00:00Z`),
-        takerDocument: digits(parsed.takerDocument).slice(0, 14) || null, takerName: clean(parsed.takerName, 300) || null,
-        description: parsed.description ?? null, grossValue: parsed.gross, discountValue: parsed.discount || 0, netValue: parsed.net || parsed.gross,
-        issWithheld: parsed.issWithheld, issValue: parsed.issValue, retentions: parsed.retentions as unknown as Prisma.InputJsonValue, xmlKey: key,
-      },
+    // com o número travado: o faturamento não grava a externa da mesma nota enquanto esta é lida
+    return this.prisma.$transaction(async (tx) => {
+      await lockInvoiceNumber(tx, companyId, entityId, parsed.number);
+      const [byKey, again] = await Promise.all([
+        tx.fiscal_Invoice.findFirst({ where: { companyId, accessKey }, select: { id: true } }),
+        tx.fiscal_IssuedElsewhere.findUnique({ where: { companyId_accessKey: { companyId, accessKey } }, select: { id: true } }),
+      ]);
+      if (byKey || again) return 0;
+      const external = parsed.number ? await invoiceByNumber(tx, companyId, entityId, parsed.number, ['externa']) : null;
+      const takerDocument = digits(parsed.takerDocument).slice(0, 14) || null;
+      if (external && otherTaker({ takerDocument }, (external.taker as { document?: string } | null)?.document)) {
+        // mesmo número, outro tomador: não é a mesma nota (número digitado errado na externa); a lida entra e a externa avisa
+        const message = `O número ${external.number} é, no ambiente nacional, de uma nota para ${clean(parsed.takerName, 300) || takerDocument}. Confira o número desta nota.`;
+        await tx.fiscal_Invoice.update({ where: { id: external.id }, data: { messages: [...((external.messages as Array<{ code: string; message: string }> | null) ?? []), { code: 'numero_adn', message }] as unknown as Prisma.InputJsonValue } });
+      } else if (external) {
+        if (!external.accessKey && competence && parsed.gross > 0) await this.fillExternal(tx, external, accessKey, competence, parsed);
+        return 0;
+      }
+      if (!competence || !(parsed.gross > 0)) return 0;
+      const key = `fiscal/${companyId}/emitidas-fora/${accessKey}.xml`;
+      await this.storage.put(key, Buffer.from(xml, 'utf8'), 'application/xml');
+      await tx.fiscal_IssuedElsewhere.create({
+        data: {
+          companyId, entityId, nsu, accessKey, number: parsed.number ?? null,
+          issuedAt: parsed.processedAt ? new Date(parsed.processedAt) : null,
+          competence: new Date(`${competence}T00:00:00Z`),
+          takerDocument, takerName: clean(parsed.takerName, 300) || null,
+          description: parsed.description ?? null, grossValue: parsed.gross, discountValue: parsed.discount || 0, netValue: parsed.net || parsed.gross,
+          issWithheld: parsed.issWithheld, issValue: parsed.issValue, retentions: parsed.retentions as unknown as Prisma.InputJsonValue, xmlKey: key,
+        },
+      });
+      return 1;
     });
-    return 1;
   }
 
   /** A NF registrada à mão ou ao faturar chegou pelo ambiente nacional: fica com a chave, a competência e os valores do XML. */
-  private async fillExternal(external: { id: number; number: string | null; grossValue: Prisma.Decimal; discountValue: Prisma.Decimal; messages: Prisma.JsonValue }, accessKey: string, competence: string, parsed: ParsedReceived) {
+  private async fillExternal(tx: Prisma.TransactionClient, external: { id: number; number: string | null; grossValue: Prisma.Decimal; discountValue: Prisma.Decimal; messages: Prisma.JsonValue }, accessKey: string, competence: string, parsed: ParsedReceived) {
     const billed = round2(Number(external.grossValue) - Number(external.discountValue));
     const xmlValue = round2(parsed.gross - (parsed.discount || 0));
     const differs = Math.abs(billed - xmlValue) > 0.01;
     const message = `A nota ${external.number} no ambiente nacional é de ${brlOf(xmlValue)}, e o registro foi de ${brlOf(billed)}. O faturamento do mês usa o valor da nota; confira o faturamento.`;
     const retentions = (parsed.retentions ?? {}) as unknown as Record<string, unknown>;
-    await this.prisma.$transaction([
-      this.prisma.fiscal_Invoice.update({
-        where: { id: external.id },
-        data: {
-          accessKey, competence: new Date(`${competence}T00:00:00Z`),
-          grossValue: parsed.gross, discountValue: parsed.discount || 0, netValue: parsed.net || parsed.gross, issWithheld: parsed.issWithheld, issValue: parsed.issValue,
-          federalRetentions: Object.fromEntries(['inss', 'ir', 'csll', 'pis', 'cofins'].map((t) => [t, round2(Number(retentions[t] ?? 0) || 0)])) as Prisma.InputJsonValue,
-          ...(differs ? { messages: [...((external.messages as Array<{ code: string; message: string }> | null) ?? []), { code: 'valor_adn', message }] as unknown as Prisma.InputJsonValue } : {}),
-        },
-      }),
-      this.prisma.fiscal_InvoiceEvent.create({ data: { invoiceId: external.id, kind: 'conferida', detail: { adn: true, accessKey, competencia: competence, valorXml: xmlValue, valorRegistrado: billed } } }),
-    ]);
+    await tx.fiscal_Invoice.update({
+      where: { id: external.id },
+      data: {
+        accessKey, competence: new Date(`${competence}T00:00:00Z`),
+        grossValue: parsed.gross, discountValue: parsed.discount || 0, netValue: parsed.net || parsed.gross, issWithheld: parsed.issWithheld, issValue: parsed.issValue,
+        federalRetentions: Object.fromEntries(['inss', 'ir', 'csll', 'pis', 'cofins'].map((t) => [t, round2(Number(retentions[t] ?? 0) || 0)])) as Prisma.InputJsonValue,
+        ...(differs ? { messages: [...((external.messages as Array<{ code: string; message: string }> | null) ?? []), { code: 'valor_adn', message }] as unknown as Prisma.InputJsonValue } : {}),
+      },
+    });
+    await tx.fiscal_InvoiceEvent.create({ data: { invoiceId: external.id, kind: 'conferida', detail: { adn: true, accessKey, competencia: competence, valorXml: xmlValue, valorRegistrado: billed } } });
   }
 
   /**

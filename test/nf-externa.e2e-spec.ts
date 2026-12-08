@@ -24,7 +24,7 @@ process.env.FISCAL_SECRET = 'chave-fiscal-de-teste-com-32-chars!!';
 describe('NF externa do faturamento × notas do ambiente nacional (e2e)', () => {
   const ALL = ['list_comercial', 'create_comercial', 'update_comercial', 'inactive_comercial', 'activate_comercial',
     'list_financeiro', 'create_financeiro', 'update_financeiro', 'inactive_financeiro', 'activate_financeiro',
-    'view_nfse', 'emitir_nfse', 'config_fiscal'];
+    'view_nfse', 'emitir_nfse', 'cancelar_nfse', 'config_fiscal'];
   const CNPJ = '12345678000195';
   const ADN = ADN_URLS.producao;
   const TODAY = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
@@ -107,7 +107,13 @@ describe('NF externa do faturamento × notas do ambiente nacional (e2e)', () => 
     const revenue = async (month: string) => (await taxes.revenueOf(company.id, entity.id, [month])).get(month)!;
     const externals = () => db.fiscal_Invoice.findMany({ where: { companyId: company.id, provider: 'externa' }, include: { links: true, events: true }, orderBy: { id: 'asc' } });
     const [a, b] = contract.installments as Array<{ id: number; value: number }>;
-    return { company, entity, h, contract, a, b, bill, unbill, adn, revenue, externals };
+    /** Nota já autorizada no banco (emitida pelo sistema ou registrada antes), para os casos de reaproveitar o número. */
+    const stored = (number: string, extra: Record<string, unknown> = {}) => db.fiscal_Invoice.create({ data: {
+      companyId: company.id, entityId: entity.id, status: 'autorizada', environment: 'producao', provider: 'sefin', number,
+      takerKind: 'cliente', customerId: customer.id, taker: { name: 'Indústria Alfa SA', document: '11222333000181' }, service: { nationalCode: '070201' },
+      description: 'Serviço', placeOfService: '2611606', competence: new Date(`${MONTH}-01T00:00:00Z`), grossValue: 1000, netValue: 1000, issuedAt: new Date(), ...extra,
+    } as never, include: { links: true } });
+    return { company, entity, h, contract, customer, a, b, bill, unbill, adn, revenue, externals, stored };
   }
 
   it('número da nota: só os dígitos, sem zeros à esquerda', () => {
@@ -243,5 +249,81 @@ describe('NF externa do faturamento × notas do ambiente nacional (e2e)', () => 
     expect((await revenue(MONTH)).value).toBeNull();
     // a nota lida continua contando uma vez
     expect((await revenue('2026-11')).value).toBe(a.value);
+  });
+
+  // ------------------------------------------------------------------ revisão (pontos 1 a 5)
+
+  it('reaproveitar a nota que já cita a parcela completa o vínculo, sem repetir', async () => {
+    const { a, contract, h, bill, stored } = await cenario();
+    // nota emitida pelo sistema para a parcela, cujo faturamento falhou: a ficha manda faturar com "nota emitida fora" e o mesmo número
+    const note = await stored('777', { grossValue: a.value, netValue: a.value, origin: { kind: 'installments', contractId: contract.id, installmentIds: [a.id] }, links: { create: [{ contractId: contract.id, installmentId: a.id, amount: a.value }] } });
+    const res = (await bill(a.id, '0777').expect(201)).body;
+    const links = await testDb().fiscal_InvoiceLink.findMany({ where: { invoiceId: note.id } });
+    expect(links).toEqual([expect.objectContaining({ installmentId: a.id, financialRecordId: res.financialRecordId })]);
+    const summary = (await api().get(`/fiscal/contracts/${contract.id}/summary`).set(h).expect(200)).body;
+    expect(summary.invoiced).toBe(a.value);
+    expect(await testDb().fiscal_Invoice.count({ where: { provider: 'externa' } })).toBe(0);
+  });
+
+  it('faturamento e leitura do ADN ao mesmo tempo: a nota conta uma vez', async () => {
+    const { a, bill, adn, revenue, externals } = await cenario();
+    const K = key(10);
+    const [billed] = await Promise.all([bill(a.id, '800'), adn([{ key: K, xml: nfse(K, '800', XML_DAY, a.value) }])]);
+    expect(billed.status).toBe(201);
+    const list = await externals();
+    expect(list).toHaveLength(1);
+    expect(list[0].accessKey).toBe(K);
+    const lidas = await testDb().fiscal_IssuedElsewhere.findMany();
+    expect(lidas.filter((l) => l.status === 'autorizada')).toHaveLength(0);
+    expect((await revenue('2026-11')).value).toBe(a.value);
+  });
+
+  it('número da nota com mais de 20 caracteres é recusado', async () => {
+    const { a, bill, h, customer } = await cenario();
+    const long = '1'.repeat(21);
+    expect((await bill(a.id, long).expect(400)).body.message).toContain('no máximo 20');
+    expect((await testDb().commercial_ContractInstallment.findUniqueOrThrow({ where: { id: a.id } })).financialRecordId).toBeNull();
+    await api().post('/fiscal/invoices/external').set(h).send({ number: long, issuedAt: TODAY, takerKind: 'cliente', customerId: customer.id, nationalCode: '070201', grossValue: 100 }).expect(400);
+    await bill(a.id, '1'.repeat(20)).expect(201);
+  });
+
+  it('cancelar pela tela a externa vinculada devolve a nota lida ao faturamento', async () => {
+    const { a, bill, adn, revenue, externals, h } = await cenario();
+    const K = key(11);
+    await adn([{ key: K, xml: nfse(K, '910', XML_DAY, a.value) }]);
+    await bill(a.id, '910').expect(201);
+    const [ext] = await externals();
+    await api().post(`/fiscal/invoices/${ext.id}/cancel`).set(h).send({ reason: 'Registro feito com o número errado', reasonCode: 9 }).expect(200);
+    expect((await externals())[0].status).toBe('cancelada');
+    expect((await testDb().fiscal_IssuedElsewhere.findFirstOrThrow({ where: { accessKey: K } })).status).toBe('autorizada');
+    expect((await revenue('2026-11')).value).toBe(a.value);
+    // a parcela voltou para "a faturar" (o cancelamento desfaz o faturamento)
+    expect((await testDb().commercial_ContractInstallment.findUniqueOrThrow({ where: { id: a.id } })).financialRecordId).toBeNull();
+  });
+
+  it('número de nota de outro cliente, de outra venda ou de outro tomador no ADN é recusado antes de faturar', async () => {
+    const { a, bill, adn, revenue, externals, stored, company, contract, customer } = await cenario();
+    const db = testDb();
+    const other = await db.customer.create({ data: { name: 'Outra', corporateName: 'Outra SA', cnpj: '99888777000166', companyId: company.id, rankId: customer.rankId, stateId: customer.stateId, cityId: customer.cityId, phone: '81', email: 'o@o.local' } });
+    await stored('555', { customerId: other.id, taker: { name: 'Outra SA', document: '99888777000166' } });
+    expect((await bill(a.id, '555').expect(409)).body.message).toContain('outro cliente');
+    await stored('556', { origin: { kind: 'installments', contractId: contract.id + 99, label: 'CT-2099-0001 · parcela 1/1' } });
+    expect((await bill(a.id, '556').expect(409)).body.message).toContain('outra venda');
+    const K = key(12);
+    await adn([{ key: K, xml: nfse(K, '557', XML_DAY, a.value).replace('<toma><CNPJ>11222333000181</CNPJ>', '<toma><CNPJ>99888777000166</CNPJ>') }]);
+    expect((await bill(a.id, '557').expect(409)).body.message).toContain('outro tomador');
+    expect((await db.commercial_ContractInstallment.findUniqueOrThrow({ where: { id: a.id } })).financialRecordId).toBeNull();
+    expect(await externals()).toHaveLength(0);
+
+    // ao contrário: a externa existe e o ADN traz o mesmo número para outro tomador: não junta, a externa avisa
+    await bill(a.id, '558').expect(201);
+    const K2 = key(13);
+    expect(await adn([{ key: K2, xml: nfse(K2, '558', XML_DAY, 50).replace('<toma><CNPJ>11222333000181</CNPJ>', '<toma><CNPJ>99888777000166</CNPJ>') }])).toMatchObject({ issued: 1 });
+    const [ext] = await externals();
+    expect(ext.accessKey).toBeNull();
+    expect((ext.messages as any[]).map((m) => m.code)).toContain('numero_adn');
+    expect((await db.fiscal_IssuedElsewhere.findFirstOrThrow({ where: { accessKey: K2 } })).status).toBe('autorizada');
+    // novembro: as duas notas lidas de outro tomador (557 e 558); a externa 558 fica no mês dela, com o aviso
+    expect((await revenue('2026-11')).value).toBe(Math.round((a.value + 50) * 100) / 100);
   });
 });

@@ -26,7 +26,31 @@ export interface BillingExternalInput {
 }
 
 export interface ExternalInvoices {
+  /** Antes de faturar: recusa (409) número de nota que já é de outro cliente, de outro contrato ou de outro tomador no ambiente nacional. */
+  checkBilling(actor: { companyId: number; userId: number }, input: { contractId: number; number: string }): Promise<void>;
   registerFromBilling(actor: { companyId: number; userId: number }, input: BillingExternalInput): Promise<{ invoiceId: number | null; warnings: string[] }>;
+}
+
+/** Maior número de nota aceito (Fiscal_Invoice.number é VarChar(20); o nNFSe nacional tem até 13 dígitos). */
+export const MAX_INVOICE_NUMBER = 20;
+
+/**
+ * Trava, até o fim da transação, quem grava a mesma nota (CNPJ + número
+ * normalizado): o faturamento e a leitura do ambiente nacional não gravam as
+ * duas ao mesmo tempo (seria a mesma nota contada duas vezes).
+ */
+export async function lockInvoiceNumber(tx: Tx, companyId: number, entityId: number | null, number: string | null | undefined) {
+  const norm = normalNumber(number);
+  if (!norm) return;
+  const key = `nf:${companyId}:${entityId ?? 0}:${norm}`;
+  await tx.$queryRaw`SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(hashtext(${key}))) AS l`;
+}
+
+/** O tomador da nota lida é outro (com documento nos dois lados e diferentes). */
+export function otherTaker(issued: { takerDocument: string | null }, document: string | null | undefined): boolean {
+  const a = String(issued.takerDocument ?? '').replace(/\D/g, '');
+  const b = String(document ?? '').replace(/\D/g, '');
+  return !!a && !!b && a !== b;
 }
 
 /** Número da nota para comparar: só dígitos e sem zeros à esquerda ("000123" = "123"); sem dígitos, o texto em maiúsculas. */
