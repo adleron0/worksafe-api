@@ -188,6 +188,15 @@ export class EmployeeService {
     return this.present(actor, await this.byId(actor, id));
   }
 
+  /** Profissionais ativos com o salário e quantos funcionários ativos exercem cada função. */
+  async professionals(actor: EmployeeActor) {
+    const rows = await this.prisma.commercial_Professional.findMany({
+      where: { companyId: actor.companyId, inactiveAt: null }, orderBy: [{ name: 'asc' }, { id: 'asc' }],
+      select: { id: true, name: true, salary: true, notes: true, _count: { select: { employees: { where: { employee: { inactiveAt: null, OR: [{ terminationDate: null }, { terminationDate: { gt: asDate(today()) } }] } } } } } },
+    });
+    return rows.map((row) => ({ id: row.id, name: row.name, salary: Number(row.salary), notes: row.notes, employees: row._count.employees }));
+  }
+
   /** O que as telas precisam para montar filtros e formulários. */
   async options(actor: EmployeeActor) {
     const [professionals, users, linked] = await Promise.all([

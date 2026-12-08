@@ -33,6 +33,10 @@ export class EmployeeController {
     return { ...result, rows: result.rows.map((row) => ({ ...row, documents: signals.get(row.id) ?? null })) };
   }
 
+  /** Profissionais (funções) para o RH: nome, salário e quantos exercem. Sem custo hora (dado do Comercial). */
+  @Permissions('list_profissionais|list_comercial') @Get('professionals')
+  professionals(@Req() req: Request) { return this.employees.professionals(actorOf(req)); }
+
   @Permissions('list_funcionarios') @Get('options')
   options(@Req() req: Request) { return this.employees.options(actorOf(req)); }
 
