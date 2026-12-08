@@ -45,6 +45,7 @@ export class LedgerService {
         { observations: { contains: q, mode: 'insensitive' } },
         { supplier: { name: { contains: q, mode: 'insensitive' } } },
         { supplier: { legalName: { contains: q, mode: 'insensitive' } } },
+        { employee: { name: { contains: q, mode: 'insensitive' } } },
       ];
       const digits = q.replace(/\D/g, '');
       if (/^\d+$/.test(q) && Number(q) < 2147483647) or.push({ id: Number(q) });
@@ -63,6 +64,8 @@ export class LedgerService {
     const suppliers = ints(query.supplierId);
     if (suppliers.length) and.push({ supplierId: { in: suppliers } });
     if (query.supplierId === 'none') and.push({ supplierId: null });
+    const employees = ints(query.employeeId);
+    if (employees.length) and.push({ employeeId: { in: employees } });
     const accounts = await withDescendants(this.prisma, companyId, ints(query.chartAccountId));
     if (accounts.length) and.push({ chartAccountId: { in: accounts } });
     if (query.chartAccountId === 'none') and.push({ chartAccountId: null });
@@ -115,6 +118,7 @@ export class LedgerService {
 
   private readonly payableInclude = {
     supplier: { select: { id: true, name: true, document: true, pixKey: true } },
+    employee: { select: { id: true, name: true } },
     serviceOrder: { select: { id: true, number: true } },
     chartAccount: { select: { id: true, code: true, name: true } },
     costCenter: { select: { id: true, name: true } },
@@ -122,6 +126,14 @@ export class LedgerService {
     entity: { select: { id: true, tradeName: true, color: true } },
     recurrence: { select: { id: true, inactiveAt: true, endDate: true } },
   } satisfies Prisma.Financial_PayableInclude;
+
+  async employeeOptions(companyId: number) {
+    const rows = await this.prisma.hr_Employee.findMany({
+      where: { companyId, inactiveAt: null }, orderBy: { name: 'asc' }, take: 1000,
+      select: { id: true, name: true, terminationDate: true },
+    });
+    return rows.map((row) => ({ id: row.id, name: row.terminationDate ? `${row.name} (desligado)` : row.name }));
+  }
 
   async payables(companyId: number, query: Query) {
     await this.recurrences.ensure(companyId);
@@ -183,7 +195,7 @@ export class LedgerService {
         { header: 'Linha digitável', width: 50 }, { header: 'Observações', width: 40 },
       ],
       rows: rows.map((row) => [
-        row.id, row.description, row.supplier?.name ?? '', row.supplier?.document ?? '',
+        row.id, row.description, row.supplier?.name ?? row.employee?.name ?? '', row.supplier?.document ?? '',
         row.installmentNumber && row.installmentTotal ? `${row.installmentNumber}/${row.installmentTotal}` : '',
         { date: row.dueDate }, row.accrualDate, { money: Number(row.value) }, situation(row), { date: row.paidAt },
         row.paidValue === null ? '' : { money: Number(row.paidValue) },

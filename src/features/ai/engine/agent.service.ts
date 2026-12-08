@@ -16,6 +16,7 @@ import { ToolOutcome } from '../tools/tool-catalog.service';
 import { TEAM_TOOL_NAMES } from '../tools/team.tools';
 import { ModelTarget, UsageService } from './usage.service';
 import { AiEventsService } from './ai-events.service';
+import { recordIncident, IncidentKind } from './incidents';
 import { MemoryService } from '../memory/memory.service';
 import { MEMORY_TOOL_NAMES } from '../tools/memory.tools';
 import { FiscalTaxCheckService } from 'src/features/fiscal/tax-check.service';
@@ -60,6 +61,34 @@ export const botsEnabled = () => process.env.AI_BOTS_ENABLED !== 'false';
  */
 /** Idas ao modelo do colega num pedido (ele só consulta). */
 const COLLEAGUE_TURNS = 6;
+
+/** Tudo o que as ferramentas devolveram na conversa (para saber quais links são de verdade). */
+function toolTexts(history: ChatMessage[]): string {
+  return history.filter((message) => message.role === 'tool').flatMap((message) => (message.results ?? []).map((result) => result.content ?? '')).join('\n');
+}
+
+const MD_LINK = /\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+
+/** Links em markdown cujo endereço não veio de nenhuma ferramenta. */
+export function inventedLinks(text: string | undefined, fromTools: string): string[] {
+  if (!text) return [];
+  return [...text.matchAll(MD_LINK)].map((match) => match[2]).filter((url) => !fromTools.includes(url));
+}
+
+/** Troca link inventado pelo próprio texto do link (o resto fica igual). */
+export function dropInventedLinks(text: string, fromTools: string): string {
+  return text.replace(MD_LINK, (whole, label: string, url: string) => (fromTools.includes(url) ? whole : label));
+}
+
+/**
+ * A resposta fala como se tivesse preparado, feito ou pedido confirmação de algo.
+ * Só é usada quando o modelo NÃO chamou ferramenta neste passo: aí a frase é
+ * suspeita e o principal refaz (custa uma ida a mais, nunca uma ação falsa).
+ */
+export function claimsAction(text: string | undefined): boolean {
+  if (!text) return false;
+  return /cart[ãa]o|clique aqui|bot[ãa]o (de )?confirm|confirme |confirmar (a|o|esta|este|essa|esse) |aguardando (a )?(sua )?confirma|vou (disparar|lan[çc]ar|preparar|enviar|registrar|cadastrar|criar|publicar|dar baixa|agendar)|estou (preparando|lan[çc]ando|enviando|registrando|disparando)|(j[áa] )?(preparei|lancei|registrei|cadastrei|enviei|publiquei|agendei|disparei)\b/i.test(text);
+}
 
 @Injectable()
 export class AgentService implements TeamPort {
@@ -386,6 +415,9 @@ export class AgentService implements TeamPort {
     // modo econômico: quantas idas em cada modelo, quanto custou o econômico e quantas escaladas
     const tally = { primarySteps: 0, economySteps: 0, escalations: 0, economyCost: 0 };
     const runTotals = () => ({ costUsd: cost, primarySteps: tally.primarySteps, economySteps: tally.economySteps, escalations: tally.escalations, economyCostUsd: tally.economyCost });
+    // por trás dos panos: o que deu errado vai para a fila do time técnico (Ai_Incident), sem aviso para a pessoa
+    const incident = (kind: IncidentKind, message: string, model: string | null, details?: Record<string, unknown>) =>
+      recordIncident(this.prisma, { companyId: ctx.companyId, userId: ctx.userId, botId: bot.id, runId: ctx.runId, conversationId: ctx.conversationId, origin: ctx.origin, kind, model, message, details });
     try {
       const tools = this.catalog.visible((bot.tools as string[]) ?? [], ctx.permissions, ctx.origin);
       const allowedNames = tools.map((tool) => tool.name);
@@ -434,26 +466,45 @@ export class AgentService implements TeamPort {
         let callCost = await charge(out, economy ? 'economy' : 'primary');
         // escalada: o econômico quis gravar (draft) ou mexer em algo sensível. Descarta
         // essa resposta e refaz o mesmo passo no principal, que decide e chama a ferramenta.
-        if (economy && !forced && out.response.toolCalls.some((call) => this.writes(call.name))) {
+        // Também escala quando ele responde sem chamar ferramenta, mas fala como se tivesse
+        // preparado ou feito algo (cartão, confirmar, "lancei") ou põe link que nenhuma
+        // ferramenta devolveu: modelo fraco costuma "fingir" a ação em vez de chamá-la.
+        const wantsWrite = out.response.toolCalls.some((call) => this.writes(call.name));
+        const fakes = !out.response.toolCalls.length && (claimsAction(out.response.text) || inventedLinks(out.response.text, toolTexts(history)).length > 0);
+        if (economy && !forced && (wantsWrite || fakes)) {
+          if (fakes) await incident('fake_action', 'O modelo econômico respondeu como se tivesse feito ou preparado algo, sem chamar ferramenta; o principal refez o passo.', out.model, { text: out.response.text?.slice(0, 1500), links: inventedLinks(out.response.text, toolTexts(history)) });
           tally.escalations += 1;
           out = await this.callModel(bot, request, primary);
           callCost = await charge(out, 'primary');
         }
         const { response, provider, model } = out;
-        const assistant: ChatMessage = { role: 'assistant', text: response.text || undefined, toolCalls: response.toolCalls.length ? response.toolCalls : undefined, raw: response.raw === undefined ? undefined : { provider, model, content: response.raw } };
+        // link que nenhuma ferramenta devolveu (caminho inventado) vira só o texto
+        const cleanText = response.text ? dropInventedLinks(response.text, toolTexts(history)) : response.text;
+        const changed = cleanText !== response.text;
+        if (changed) await incident('invented_link', 'Link que nenhuma ferramenta devolveu: removido da resposta.', model, { links: inventedLinks(response.text, toolTexts(history)), text: response.text?.slice(0, 1500) });
+        // sem chamada mas falando de cartão/ação: o principal (ou o econômico forçado pelo teto) fingiu
+        if (!response.toolCalls.length && claimsAction(response.text) && !steps.some((step) => step.status === 'pending' || (step.status === 'ok' && step.tool && this.writes(step.tool)))) {
+          await incident('fake_action', 'Resposta fala de cartão ou ação feita, mas nenhuma ação foi preparada neste pedido.', model, { text: response.text?.slice(0, 1500) });
+        }
+        // texto mudou e não há chamada: o "raw" levaria o link inventado de volta ao modelo
+        const keepRaw = response.raw !== undefined && !(changed && !response.toolCalls.length);
+        const assistant: ChatMessage = { role: 'assistant', text: cleanText || undefined, toolCalls: response.toolCalls.length ? response.toolCalls : undefined, raw: keepRaw ? { provider, model, content: response.raw } : undefined };
         history.push(assistant);
         await this.prisma.ai_Message.create({
           data: {
             conversationId: ctx.conversationId, runId: ctx.runId, role: 'assistant', provider, model,
             inputTokens: response.usage.inputTokens, outputTokens: response.usage.outputTokens, cachedTokens: response.usage.cachedTokens, costUsd: callCost,
-            content: { text: response.text, toolCalls: response.toolCalls, raw: assistant.raw } as unknown as Prisma.InputJsonValue,
+            content: { text: cleanText, toolCalls: response.toolCalls, raw: assistant.raw } as unknown as Prisma.InputJsonValue,
           },
         });
         // custo parcial na execução (o teto por bot soma as execuções)
         await this.prisma.ai_Run.update({ where: { id: ctx.runId }, data: runTotals() });
 
         if (!response.toolCalls.length) {
-          if (response.stopReason === 'refusal' && !response.text) await this.notice(ctx, 'O modelo se recusou a responder este pedido.');
+          if (response.stopReason === 'refusal' && !response.text) {
+            await this.notice(ctx, 'O modelo se recusou a responder este pedido.');
+            await incident('model_refusal', 'O modelo se recusou a responder.', model);
+          }
           if (response.stopReason === 'max_tokens') await this.notice(ctx, 'A resposta ficou longa demais e foi cortada. Peça em partes.');
           break;
         }
@@ -475,6 +526,8 @@ export class AgentService implements TeamPort {
           if (!key && (outcome.status === 'ok' || outcome.status === 'pending')) memo.clear();
           failStreak = ['refused', 'error', 'denied'].includes(outcome.status) ? failStreak + 1 : 0;
           if (failStreak >= 2) stayOnPrimary = true;
+          // preparou ou gravou algo: o resto do pedido (inclusive a resposta sobre o cartão) vai no principal
+          if (this.writes(call.name) && (outcome.status === 'ok' || outcome.status === 'pending')) stayOnPrimary = true;
           step.status = outcome.status;
           if (outcome.pendingActionId) step.pendingActionId = outcome.pendingActionId;
           await saveSteps();
@@ -482,13 +535,17 @@ export class AgentService implements TeamPort {
         }
         history.push({ role: 'tool', results });
         await this.prisma.ai_Message.create({ data: { conversationId: ctx.conversationId, runId: ctx.runId, role: 'tool', content: { results } as unknown as Prisma.InputJsonValue } });
-        if (turn === maxTurns - 1) await this.notice(ctx, 'Parei por segurança: foram passos demais nesta resposta. Peça em partes menores.');
+        if (turn === maxTurns - 1) {
+          await this.notice(ctx, 'Parei por segurança: foram passos demais nesta resposta. Peça em partes menores.');
+          await incident('max_turns', `Parou com ${maxTurns} passos.`, model, { tools: steps.map((step) => step.tool) });
+        }
       }
       await this.prisma.ai_Run.updateMany({ where: { id: ctx.runId, status: 'running' }, data: { status: 'done', endedAt: new Date(), ...runTotals(), steps: steps as unknown as Prisma.InputJsonValue } });
       // parada pela pessoa no meio: guarda o custo mesmo assim
       await this.prisma.ai_Run.updateMany({ where: { id: ctx.runId, status: { not: 'done' } }, data: runTotals() });
     } catch (error) {
       console.error('[ai] falha na execução', error);
+      await incident('run_error', String((error as Error)?.message ?? error), null, { stack: String((error as Error)?.stack ?? '').slice(0, 1500), steps: steps.map((step) => [step.tool, step.status]) });
       const done = steps.filter((step) => step.status === 'ok' || step.status === 'pending').length;
       const message = done
         ? `Fiz os passos acima, mas não consegui escrever a resposta final: ${this.friendly(error).charAt(0).toLowerCase()}${this.friendly(error).slice(1)}`

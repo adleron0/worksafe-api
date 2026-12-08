@@ -11,6 +11,8 @@ export interface EventDetector {
   label: string;
   description: string;
   params?: { name: string; label: string; type: 'number' | 'text'; default?: number | string; options?: { id: string; name: string }[] }[];
+  /** Permissão que o dono da tarefa precisa ter para o gatilho rodar (o texto do aviso mostra dados dessa área). */
+  permission?: string;
   detect: (prisma: PrismaService, companyId: number, since: Date, params: Record<string, any>) => Promise<EventOccurrence[]>;
 }
 
@@ -59,18 +61,29 @@ export const EVENT_DETECTORS: Record<string, EventDetector> = {
   },
   documento_vencendo: {
     label: 'Documento vai vencer',
-    description: 'Quando um documento de funcionário entra na janela de vencimento (padrão: 30 dias antes).',
-    params: [{ name: 'dias', label: 'Dias antes', type: 'number', default: 30 }],
+    description: 'Quando um documento de funcionário entra na janela de vencimento (padrão: a antecedência de aviso de cada tipo de documento).',
+    params: [{ name: 'dias', label: 'Dias antes (em branco: a antecedência de cada tipo)', type: 'number' }],
+    permission: 'view_documentos_funcionarios',
     detect: async (prisma, companyId, _since, params) => {
-      const days = Math.min(180, Math.max(1, Number(params.dias) || 30));
+      // dias informados valem para todos; em branco, cada tipo usa a sua antecedência de aviso
+      const fixed = Number(params.dias) > 0 ? Math.min(180, Math.floor(Number(params.dias))) : null;
       const today = new Date(`${todayBr()}T00:00:00Z`);
-      const limit = new Date(today.getTime() + days * 86400000);
+      const limit = new Date(today.getTime() + (fixed ?? 365) * 86400000);
       const rows = await prisma.hr_EmployeeDocument.findMany({
-        where: { companyId, inactiveAt: null, expiryDate: { gte: today, lte: limit }, employee: { inactiveAt: null } },
-        orderBy: { expiryDate: 'asc' }, take: LIMIT,
-        select: { id: true, expiryDate: true, employee: { select: { id: true, name: true } }, type: { select: { name: true } } },
+        where: {
+          companyId, inactiveAt: null,
+          // só a versão vigente: a substituída não vence mais
+          replacedAt: null,
+          expiryDate: { gte: today, lte: limit },
+          // funcionário ativo e não desligado
+          employee: { inactiveAt: null, OR: [{ terminationDate: null }, { terminationDate: { gt: today } }] },
+          type: { inactiveAt: null },
+        },
+        orderBy: { expiryDate: 'asc' }, take: fixed ? LIMIT : 500,
+        select: { id: true, expiryDate: true, employee: { select: { id: true, name: true } }, type: { select: { name: true, warnDays: true } } },
       });
-      return rows.map((row) => ({
+      const due = rows.filter((row) => fixed || row.expiryDate!.getTime() <= today.getTime() + Math.max(0, row.type.warnDays) * 86400000).slice(0, LIMIT);
+      return due.map((row) => ({
         key: `doc:${row.id}:${iso(row.expiryDate)}`, at: new Date(),
         text: `${row.type.name} de ${row.employee.name} (funcionário id ${row.employee.id}) vence em ${br(row.expiryDate)}.`,
       }));

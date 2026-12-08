@@ -6,6 +6,7 @@ import { normalizeSupplier } from 'src/features/financial/payable.rules';
 import { addMonths } from 'src/features/financial/payable.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { StockMovementService } from 'src/features/stock/movement.service';
+import { ordersVisibleTo } from './service-order.service';
 
 /**
  * Pedido de compra: o que a empresa compra, aluga ou contrata de terceiros,
@@ -17,7 +18,11 @@ import { StockMovementService } from 'src/features/stock/movement.service';
  */
 type Tx = Prisma.TransactionClient;
 type Body = Record<string, any>;
-export interface PurchaseActor { userId: number; companyId: number; canApprove: boolean; canSeeCosts: boolean }
+/**
+ * `seesPurchases`: lista os pedidos de compra (já vê os preços em Suprimentos).
+ * `seesAllOrders`: vê todas as OS (sem ela, só as suas): vale para as compras de uma OS.
+ */
+export interface PurchaseActor { userId: number; companyId: number; canApprove: boolean; canSeeCosts: boolean; seesPurchases?: boolean; seesAllOrders?: boolean }
 export type PurchaseStatus = 'solicitado' | 'aprovado' | 'comprado' | 'recebido' | 'recusado' | 'cancelado';
 export interface PurchaseItem { description: string; unit: string | null; quantity: number; unitPrice: number; total: number; itemId?: number | null; receivedQuantity?: number; photoUrl?: string | null; code?: string | null }
 export interface PurchaseAttachment { id: string; kind: string; name: string; url: string }
@@ -302,14 +307,24 @@ export class PurchaseOrderService {
     };
   }
 
-  /** O que os pedidos já comprometeram numa OS, por grupo (para a tela da obra). */
-  ofServiceOrder(actor: PurchaseActor, serviceOrderId: number) { return this.ofTarget(actor, { serviceOrderId }); }
+  /**
+   * O que os pedidos já comprometeram numa OS, por grupo (para a tela da obra).
+   * Só de uma OS que a pessoa enxerga ("só as minhas" vale aqui também). Os valores
+   * são custo da obra: saem só para quem vê custos, aprova compras ou lista os
+   * pedidos de compra; os demais veem os pedidos e a situação, sem preço.
+   */
+  async ofServiceOrder(actor: PurchaseActor, serviceOrderId: number) {
+    const visible = await ordersVisibleTo(this.prisma, { userId: actor.userId, companyId: actor.companyId, seesAll: !!actor.seesAllOrders });
+    const order = await this.prisma.service_Order.findFirst({ where: { id: serviceOrderId, companyId: actor.companyId, AND: [visible] }, select: { id: true } });
+    if (!order) throw new NotFoundException('Ordem de serviço não encontrada');
+    return this.ofTarget(actor, { serviceOrderId }, actor.canSeeCosts || actor.canApprove || !!actor.seesPurchases);
+  }
   /** O mesmo para uma Ordem de Locação (frete, sublocação…). */
   ofRental(actor: PurchaseActor, rentalId: number) { return this.ofTarget(actor, { rentalId }); }
   /** O mesmo para uma turma (material de curso, instrutor de fora…). */
   ofClass(actor: PurchaseActor, classId: number) { return this.ofTarget(actor, { classId }); }
 
-  private async ofTarget(actor: PurchaseActor, target: { serviceOrderId: number } | { rentalId: number } | { classId: number }) {
+  private async ofTarget(actor: PurchaseActor, target: { serviceOrderId: number } | { rentalId: number } | { classId: number }, seesValues = true) {
     const rows = await this.prisma.purchase_Order.findMany({
       where: { companyId: actor.companyId, ...target, inactiveAt: null, status: { not: 'cancelado' } }, orderBy: { id: 'desc' },
       select: { id: true, number: true, title: true, group: true, status: true, total: true, supplierId: true },
@@ -317,8 +332,11 @@ export class PurchaseOrderService {
     const suppliers = await this.prisma.financial_Supplier.findMany({ where: { id: { in: rows.map((r) => r.supplierId).filter((id): id is number => !!id) } }, select: { id: true, name: true } });
     const supplierOf = new Map(suppliers.map((s) => [s.id, s.name]));
     const committed = rows.filter((row) => COMMITTED.includes(row.status as PurchaseStatus));
+    const list = rows.map((row) => ({ id: row.id, number: row.number, title: row.title, group: row.group, status: row.status, supplier: row.supplierId ? supplierOf.get(row.supplierId) ?? null : null }));
+    if (!seesValues) return { seesValues: false, rows: list.map((row) => ({ ...row, total: null })), committed: null, pending: null, byGroup: [] };
     return {
-      rows: rows.map((row) => ({ id: row.id, number: row.number, title: row.title, group: row.group, status: row.status, total: Number(row.total), supplier: row.supplierId ? supplierOf.get(row.supplierId) ?? null : null })),
+      seesValues: true,
+      rows: list.map((row, index) => ({ ...row, total: Number(rows[index].total) })),
       committed: round2(committed.reduce((sum, row) => sum + Number(row.total), 0)),
       pending: round2(rows.filter((row) => row.status === 'solicitado').reduce((sum, row) => sum + Number(row.total), 0)),
       byGroup: PURCHASE_GROUPS.map((group) => ({ group: group.id, name: group.name, committed: round2(committed.filter((row) => row.group === group.id).reduce((sum, row) => sum + Number(row.total), 0)) })).filter((g) => g.committed > 0),

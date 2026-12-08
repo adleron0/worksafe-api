@@ -171,6 +171,9 @@ model Financial_Payable {
   entity   Company_Entity? @relation(fields: [entityId], references: [id])
   supplierId  Int?
   supplier    Financial_Supplier? @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  // favorecido funcionário (salário, adiantamento, reembolso, diária): no lugar do fornecedor
+  employeeId  Int?
+  employee    Hr_Employee?        @relation(fields: [employeeId], references: [id], onDelete: Restrict)
   description String              @db.VarChar(255)
   value       Decimal             @db.Decimal(18, 2)
   dueDate     DateTime
@@ -239,6 +242,7 @@ model Financial_Payable {
   @@index([companyId, status, dueDate])
   @@index([companyId, accrualDate])
   @@index([companyId, supplierId])
+  @@index([companyId, employeeId])
   @@index([companyId, serviceOrderId])
   @@index([companyId, purchaseOrderId])
   @@index([groupKey])
@@ -379,4 +383,40 @@ model Financial_Retention {
 
   @@index([companyId, accrualDate])
   @@index([financialRecordId])
+}
+
+// Regra aprendida do extrato: o mesmo histórico (sem números e datas) volta a
+// cair na mesma classificação. Nasce quando uma linha é lançada com categoria
+// ou favorecido (a última escolha vale) ou quando alguém salva pelo assistente.
+model Financial_StatementRule {
+  id          Int     @id @default(autoincrement())
+  companyId   Int
+  // histórico normalizado: minúsculas, sem acento, sem números
+  key         String  @db.VarChar(120)
+  // out = saída, in = entrada
+  direction   String  @db.VarChar(3)
+  // criar | transferir | ignorar
+  action      String  @default("criar") @db.VarChar(12)
+  // exemplo de histórico, para quem lê a regra
+  example     String? @db.VarChar(200)
+  description String? @db.VarChar(255)
+
+  chartAccountId     Int?
+  costCenterId       Int?
+  supplierId         Int?
+  customerId         Int?
+  employeeId         Int?
+  otherBankAccountId Int?
+
+  // aprendida | manual
+  source          String    @default("aprendida") @db.VarChar(10)
+  hits            Int       @default(0)
+  lastUsedAt      DateTime?
+  createdByUserId Int?
+
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @default(now()) @updatedAt
+  inactiveAt DateTime?
+
+  @@unique([companyId, key, direction])
 }

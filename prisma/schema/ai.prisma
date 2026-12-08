@@ -524,3 +524,29 @@ model Ai_TrustRule {
 
   @@index([companyId, botId, tool])
 }
+
+/// Ocorrência de um bot (ferramenta falhou, foi recusada, ação fingida, link
+/// inventado, execução quebrou). Gravada por trás dos panos, sem aparecer para
+/// quem usa: é a fila para o time técnico tratar caso a caso.
+model Ai_Incident {
+  id             Int       @id @default(autoincrement())
+  companyId      Int
+  userId         Int?
+  botId          Int?
+  runId          Int?
+  conversationId Int?
+  // bots | mcp | schedule | conversas | colega
+  origin         String    @db.VarChar(12)
+  // tool_error | tool_refused | tool_denied | tool_unknown | fake_action | invented_link | run_error | max_turns | model_refusal
+  kind           String    @db.VarChar(20)
+  tool           String?   @db.VarChar(80)
+  model          String?   @db.VarChar(80)
+  message        String    @db.VarChar(2000)
+  details        Json?
+  resolvedAt     DateTime?
+  note           String?   @db.VarChar(1000)
+  createdAt      DateTime  @default(now())
+
+  @@index([companyId, createdAt])
+  @@index([resolvedAt, createdAt])
+}

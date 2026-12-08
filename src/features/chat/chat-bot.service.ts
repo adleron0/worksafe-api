@@ -4,6 +4,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { AgentService } from 'src/features/ai/engine/agent.service';
 import { UsageService } from 'src/features/ai/engine/usage.service';
 import { McpOAuthService } from 'src/features/ai/mcp/mcp-oauth.service';
+import { CacheService } from 'src/common/cache/cache.service';
 import { ToolDeps } from 'src/features/ai/tools/tool.deps';
 import { ToolContext, ToolRefusal } from 'src/features/ai/tools/tool.types';
 import { CONVERSAS_ACTION_TOOLS, CONVERSAS_PERMISSIONS, CONVERSAS_READ_TOOLS } from 'src/features/ai/tools/public.tools';
@@ -45,6 +46,8 @@ export class ChatBotService implements OnModuleInit {
   /** espera antes de agir (junta mensagens seguidas do cliente); 0 nos testes */
   delayMs = 6000;
   private readonly running = new Set<Promise<unknown>>();
+  /** o que chegou depois de subir já passou pelo caminho normal */
+  private readonly bootedAt = new Date();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -55,12 +58,45 @@ export class ChatBotService implements OnModuleInit {
     private readonly oauth: McpOAuthService,
     private readonly deps: ToolDeps,
     private readonly instagram: ChatInstagramService,
+    private readonly cache: CacheService,
   ) {}
 
   onModuleInit() {
     chatHooks.botInbound = (conversationId, messageId) => this.onInbound(conversationId, messageId);
     chatHooks.botHumanReply = (conversationId) => this.track(this.onHumanReply(conversationId, null));
     this.deps.chat = Object.assign(this.deps.chat ?? {}, { reply: (ctx: ToolContext, text: string) => this.toolReply(ctx, text), route: (ctx: ToolContext, input: { setor?: string; resumo?: string; motivo?: string }) => this.toolRoute(ctx, input) });
+    // a espera do bot fica só na memória: depois de um deploy, retoma o que ficou para trás
+    if (process.env.NODE_ENV !== 'test') setTimeout(() => void this.recoverMissed().catch((error) => this.logger.warn(`Bot: retomar conversas falhou: ${error?.message}`)), 20000);
+  }
+
+  /**
+   * Mensagens do cliente dos últimos minutos que ficaram sem o bot porque a API
+   * reiniciou durante a espera. Cada uma é retomada uma vez só (trava no Redis,
+   * vale com várias réplicas); handle() confere de novo se o bot ainda deve agir.
+   */
+  async recoverMissed(windowMs = 15 * 60000, before = this.bootedAt) {
+    const since = new Date(Date.now() - windowMs);
+    const conversations = await this.prisma.chat_Conversation.findMany({
+      where: { lastDirection: 'in', lastMessageAt: { gte: since }, status: { not: 'resolvida' }, channel: { active: true, status: 'conectado', defaultBotId: { not: null } } },
+      select: { id: true }, take: 100,
+    });
+    let resumed = 0;
+    for (const { id } of conversations) {
+      const last = await this.prisma.chat_Message.findFirst({ where: { conversationId: id, direction: { in: ['in', 'out'] } }, orderBy: { id: 'desc' }, select: { id: true, direction: true, origin: true, createdAt: true } });
+      if (!last || last.direction !== 'in' || last.origin === 'history' || last.createdAt < since || last.createdAt >= before) continue;
+      // o bot já agiu (rascunho, nota de que passou/falhou) depois dessa mensagem
+      const [suggested, noted] = await Promise.all([
+        this.prisma.chat_BotSuggestion.count({ where: { conversationId: id, forMessageId: last.id } }),
+        this.prisma.chat_Message.count({ where: { conversationId: id, id: { gt: last.id }, direction: 'note', origin: 'bot' } }),
+      ]);
+      if (suggested || noted) continue;
+      const fresh = await this.cache.client().set(`chat:bot:resume:${last.id}`, '1', 'EX', 3600, 'NX').catch(() => 'OK');
+      if (fresh !== 'OK') continue;
+      this.onInbound(id, last.id);
+      resumed++;
+    }
+    if (resumed) this.logger.log(`Bot: ${resumed} conversa(s) retomada(s) depois do reinício`);
+    return resumed;
   }
 
   /** Para os testes: espera o que estiver rodando. */

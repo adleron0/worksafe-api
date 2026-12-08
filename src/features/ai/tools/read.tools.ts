@@ -3,6 +3,7 @@ import {
   activityActor, asRefusal, employeeActor, iso, isDate, money, orderActor, plainActor, positiveInt, proposalActor, purchaseActor, resultActor, text, todayBr,
 } from './actors';
 import { ToolDefinition, ToolRefusal } from './tool.types';
+import { SHIFTS, shiftOf, shiftsClash } from 'src/features/hr/allocation';
 
 /**
  * Ferramentas de consulta. Devolvem resumos enxutos (o modelo paga por token):
@@ -251,8 +252,11 @@ export const READ_TOOLS: ToolDefinition[] = [
   {
     name: 'quem_esta_livre',
     title: 'Vendo quem está livre',
-    description: 'Funcionários livres num período (sem obra, atividade, turma, férias ou afastamento), com a função principal. Também diz quem está ocupado e com o quê. Use para montar escala.',
-    inputSchema: obj({ de: date('Início do período'), ate: date('Fim do período'), funcao: str('Filtra pela função (parte do nome)') }, ['de', 'ate']),
+    description: 'Funcionários livres num período (sem obra, atividade, turma, férias ou afastamento), com a função principal. Também diz quem está ocupado e com o quê. Use para montar escala. Com parteDoDia, quem está só de manhã numa obra continua livre à tarde.',
+    inputSchema: obj({
+      de: date('Início do período'), ate: date('Fim do período'), funcao: str('Filtra pela função (parte do nome)'),
+      parteDoDia: str('Opcional: parte do dia que precisa estar livre (sem ela, o dia inteiro)', { enum: ['integral', 'manha', 'tarde', 'noite'] }),
+    }, ['de', 'ate']),
     permissions: ['view_alocacao'],
     risk: 'read',
     run: async (ctx, input, deps) => {
@@ -260,16 +264,20 @@ export const READ_TOOLS: ToolDefinition[] = [
       const from = String(input.de);
       const to = String(input.ate);
       const out: any = await asRefusal(() => deps.employees.allocation(employeeActor(ctx), { from, to }));
+      const wanted = shiftOf(input.parteDoDia);
       const busy = new Map<number, string[]>();
       const mark = (employeeId: number, label: string) => busy.set(employeeId, [...(busy.get(employeeId) ?? []), label]);
-      for (const span of out.spans ?? []) if (overlaps(span.start, span.end, from, to)) mark(span.employeeId, `OS ${span.number} (${span.title})`);
-      for (const span of out.activities ?? []) if (span.occupies !== false && overlaps(span.start, span.end, from, to)) mark(span.employeeId, span.typeName);
-      for (const span of out.classes ?? []) if (overlaps(span.start, span.end, from, to)) mark(span.employeeId, `Turma ${span.className} (${span.role})`);
+      // só ocupa o que cai na parte do dia pedida; o rótulo diz a parte quando não é o dia inteiro
+      const inShift = (span: any) => shiftsClash(shiftOf(span.shift), wanted);
+      const part = (span: any) => (shiftOf(span.shift) === 'integral' ? '' : `, ${SHIFTS.find((item) => item.id === span.shift)?.name.toLowerCase()}`);
+      for (const span of out.spans ?? []) if (inShift(span) && overlaps(span.start, span.end, from, to)) mark(span.employeeId, span.hidden ? `${span.number}${part(span)}` : `OS ${span.number} (${span.title}${part(span)})`);
+      for (const span of out.activities ?? []) if (span.occupies !== false && inShift(span) && overlaps(span.start, span.end, from, to)) mark(span.employeeId, `${span.typeName}${part(span)}`);
+      for (const span of out.classes ?? []) if (inShift(span) && overlaps(span.start, span.end, from, to)) mark(span.employeeId, `Turma ${span.className} (${span.role})`);
       for (const span of out.unavailable ?? []) if (overlaps(span.start, span.end ?? to, from, to)) mark(span.employeeId, span.label);
       const role = text(input.funcao, 60).toLowerCase();
       const people = (out.employees ?? []).filter((employee: any) => !role || (employee.roles ?? []).some((r: any) => String(r.name).toLowerCase().includes(role)));
       return {
-        periodo: { de: from, ate: to },
+        periodo: { de: from, ate: to, parteDoDia: SHIFTS.find((item) => item.id === wanted)?.name },
         livres: people.filter((employee: any) => !busy.has(employee.id)).map((employee: any) => ({ id: employee.id, nome: employee.name, funcao: employee.primaryRole, situacao: employee.statusLabel })),
         ocupados: people.filter((employee: any) => busy.has(employee.id)).map((employee: any) => ({ id: employee.id, nome: employee.name, funcao: employee.primaryRole, com: busy.get(employee.id) })),
       };

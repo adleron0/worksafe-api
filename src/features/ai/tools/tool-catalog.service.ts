@@ -1,4 +1,5 @@
 import { ForbiddenException, Injectable, NotFoundException, ConflictException } from '@nestjs/common';
+import { recordIncident } from '../engine/incidents';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import type { ChatToolDef } from '../providers/provider.types';
@@ -126,13 +127,22 @@ export class ToolCatalogService {
           tool: name.slice(0, 80), input: mask(safeInput) as Prisma.InputJsonValue, outputSummary: summary.slice(0, 1000), status, durationMs: Date.now() - started,
         },
       });
+    // por trás dos panos: o que deu errado vai para a fila do time técnico (Ai_Incident)
+    const incident = (kind: 'tool_error' | 'tool_refused' | 'tool_denied' | 'tool_unknown', message: string, extra: Record<string, unknown> = {}) =>
+      recordIncident(this.prisma, {
+        companyId: ctx.companyId, userId: ctx.userId, botId: ctx.botId ?? null, runId: ctx.runId ?? null, conversationId: ctx.conversationId ?? null,
+        origin: ctx.origin, kind, tool: name, message, details: { input: mask(safeInput), ...extra },
+      });
 
     if (!tool || (allowedNames && !allowedNames.includes(name)) || (ctx.origin === 'conversas' && !CONVERSAS_TOOLS.includes(name))) {
       const row = await audit('denied', 'Ferramenta fora da lista deste bot');
+      await incident('tool_unknown', tool ? 'Ferramenta fora da lista deste bot ou desta origem' : 'Ferramenta que não existe no catálogo');
       return { status: 'denied', content: JSON.stringify({ erro: `A ferramenta "${name}" não existe para este bot.` }), isError: true, toolCallId: row.id };
     }
     if (!this.allowed(tool, ctx.permissions)) {
-      const row = await audit('denied', `Sem permissão: ${[...tool.permissions, ...(tool.anyPermissions?.length ? [`uma de ${tool.anyPermissions.join('/')}`] : [])].join(', ')}`);
+      const missing = `Sem permissão: ${[...tool.permissions, ...(tool.anyPermissions?.length ? [`uma de ${tool.anyPermissions.join('/')}`] : [])].join(', ')}`;
+      const row = await audit('denied', missing);
+      await incident('tool_denied', missing);
       return { status: 'denied', content: JSON.stringify({ erro: 'A pessoa não tem permissão para isso. Diga que ela precisa pedir a permissão ao administrador.' }), isError: true, toolCallId: row.id };
     }
 
@@ -176,10 +186,12 @@ export class ToolCatalogService {
     } catch (error) {
       if (error instanceof ToolRefusal) {
         const row = await audit('refused', error.message);
+        await incident('tool_refused', error.message);
         return { status: 'refused', content: JSON.stringify({ recusado: error.message }), isError: true, toolCallId: row.id };
       }
       console.error(`[ai] ferramenta ${name} falhou`, error);
       const row = await audit('error', String((error as Error)?.message ?? error));
+      await incident('tool_error', String((error as Error)?.message ?? error), { stack: String((error as Error)?.stack ?? '').slice(0, 1500) });
       return { status: 'error', content: JSON.stringify({ erro: 'Falha interna ao executar. Não tente de novo; avise a pessoa.' }), isError: true, toolCallId: row.id };
     }
   }
@@ -307,6 +319,11 @@ export class ToolCatalogService {
     } catch (error) {
       const message = error instanceof ToolRefusal ? error.message : 'Falha ao executar a ação';
       if (!(error instanceof ToolRefusal)) console.error(`[ai] confirmação ${id} falhou`, error);
+      await recordIncident(this.prisma, {
+        companyId: ctx.companyId, userId: ctx.userId, botId: toolCall?.botId ?? null, runId: toolCall?.runId ?? null, conversationId: row.conversationId, origin: toolCtx.origin,
+        kind: 'confirm_error', tool: row.tool, message: String((error as Error)?.message ?? error),
+        details: { pendingActionId: id, refused: error instanceof ToolRefusal, stack: error instanceof ToolRefusal ? undefined : String((error as Error)?.stack ?? '').slice(0, 1500) },
+      });
       const updated = await this.prisma.ai_PendingAction.update({ where: { id }, data: { error: message.slice(0, 1000) } });
       this.events.emit({ type: 'action', companyId: ctx.companyId, userId: ctx.userId, botId: toolCall?.botId ?? null, id, phase: 'decided', decision: 'failed' });
       await this.prisma.ai_ToolCall.create({ data: { companyId: ctx.companyId, userId: ctx.userId, origin: toolCtx.origin, botId: toolCall?.botId ?? null, tool: row.tool, input: { confirmacao: id } as Prisma.InputJsonValue, outputSummary: message.slice(0, 1000), status: error instanceof ToolRefusal ? 'refused' : 'error', durationMs: Date.now() - started } });

@@ -20,6 +20,18 @@ const date = (description: string) => ({ type: 'string', description: `${descrip
 
 const ACTION_LABEL: Record<string, string> = { baixar: 'dar baixa em conta já lançada', vincular: 'só marcar como conciliada', criar: 'criar lançamento novo', transferir: 'transferência entre contas', ignorar: 'ignorar' };
 const draftLink = (id: number) => `/financeiro/conciliacao?rascunho=${id}`;
+const PARTY_LABEL: Record<string, string> = { supplier: 'fornecedor', customer: 'cliente', employee: 'funcionário' };
+const TAX: Record<string, string> = { iss: 'ISS', inss: 'INSS', ir: 'IR', pis: 'PIS', cofins: 'COFINS', csll: 'CSLL' };
+
+/** O par encontrado, em uma frase: várias contas, juros/desconto e retenção ficam explícitos. */
+function candidateText(c: any) {
+  const kind = c.type === 'payable' ? 'conta a pagar' : 'conta a receber';
+  const head = c.ids?.length > 1 ? `${c.ids.length} ${kind === 'conta a pagar' ? 'contas a pagar' : 'contas a receber'} #${c.ids.join(', #')} (${c.label})` : `${kind} #${c.id} "${c.label}"`;
+  const who = c.who ? ` de ${c.who}` : '';
+  const extra = c.adjustment ? (c.adjustment > 0 ? `, pago com ${brl(c.adjustment)} de juros/multa` : `, pago com ${brl(-c.adjustment)} de desconto`)
+    : c.retentions?.length ? `, recebido com retenção de ${c.retentions.map((r: any) => `${TAX[r.tax] ?? r.tax} ${brl(r.value)}`).join(' + ')}` : '';
+  return `${head}${who} ${brl(c.value)}${extra}${c.mode === 'vincular' ? ' (já baixada, só marca)' : ''}`;
+}
 
 /** Resumo enxuto do rascunho para o modelo: totais, conferência e as linhas que pedem decisão. */
 function summarize(draft: any, maxLines = 50, fromLine = 1) {
@@ -40,8 +52,14 @@ function summarize(draft: any, maxLines = 50, fromLine = 1) {
     extratosSobrepostos: (draft.overlaps ?? []).map((o: any) => ({ rascunhoId: o.id, periodo: `${o.period.from} a ${o.period.to}`, situacao: o.status, origem: o.source, arquivo: o.fileName })),
     linhasParaDecidir: open.slice(0, maxLines).map(({ item, linha }) => ({
       linha, data: item.date, valor: item.amount, historico: item.memo,
-      par: item.candidates?.[0] ? `${item.candidates[0].type === 'payable' ? 'conta a pagar' : 'conta a receber'} #${item.candidates[0].id} "${item.candidates[0].label}" ${brl(item.candidates[0].value)}` : null,
-      proposta: item.proposed ? { acao: item.proposed.action, contaDoPlanoId: item.proposed.chartAccountId, fornecedorId: item.proposed.supplierId, clienteId: item.proposed.customerId } : null,
+      par: item.candidates?.[0] ? candidateText(item.candidates[0]) : null,
+      quemE: item.party ? `${PARTY_LABEL[item.party.kind] ?? item.party.kind} #${item.party.id} ${item.party.name} (${item.party.how})` : null,
+      transferencia: item.transfer ? `transferência com ${item.transfer.name} (#${item.transfer.otherBankAccountId}): ${item.transfer.reason}` : null,
+      regra: item.rule ? `regra ${item.rule.source === 'manual' ? 'salva' : 'aprendida'} #${item.rule.id} (usada ${item.rule.hits}x)` : null,
+      proposta: item.proposed ? {
+        acao: item.proposed.action, contaDoPlanoId: item.proposed.chartAccountId, fornecedorId: item.proposed.supplierId, clienteId: item.proposed.customerId,
+        funcionarioId: item.proposed.employeeId, lancamentoIds: item.proposed.targetIds, outraContaBancariaId: item.proposed.otherBankAccountId,
+      } : null,
     })),
     maisLinhas: Math.max(0, open.length - maxLines),
     link: draftLink(draft.id),
@@ -151,8 +169,9 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
           linha: int('Número da linha (1 = primeira)'),
           acao: str('O que fazer', { enum: ['criar', 'baixar', 'vincular', 'transferir', 'ignorar'] }),
           contaDoPlanoId: int('Conta do plano de contas (criar)'), centroDeCustoId: int('Centro de custo (criar)'),
-          fornecedorId: int('Fornecedor (criar saída)'), clienteId: int('Cliente (criar entrada)'),
-          lancamentoId: int('Conta a pagar/receber já lançada (baixar ou vincular)'), tipoLancamento: str('pagar ou receber (baixar ou vincular)', { enum: ['pagar', 'receber'] }),
+          fornecedorId: int('Fornecedor (criar saída)'), clienteId: int('Cliente (criar entrada)'), funcionarioId: int('Funcionário favorecido (criar saída: salário, adiantamento, reembolso)'),
+          lancamentoId: int('Conta a pagar/receber já lançada (baixar ou vincular)'),
+          lancamentoIds: { type: 'array', items: { type: 'integer' }, description: 'Várias contas do mesmo favorecido quitadas por esta linha (baixar); a soma tem de ser o valor da linha' }, tipoLancamento: str('pagar ou receber (baixar ou vincular)', { enum: ['pagar', 'receber'] }),
           outraContaBancariaId: int('Outra conta da empresa (transferir)'), descricao: str('Descrição do lançamento (criar); padrão: o histórico'),
         }, ['linha', 'acao']),
       },
@@ -163,7 +182,7 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
       if (!id) throw new ToolRefusal('Informe o rascunho');
       const items = (Array.isArray(input.linhas) ? input.linhas : []).slice(0, 1500).map((line: any) => ({
         index: Number(line?.linha) - 1, action: line?.acao, chartAccountId: line?.contaDoPlanoId, costCenterId: line?.centroDeCustoId,
-        supplierId: line?.fornecedorId, customerId: line?.clienteId, targetId: line?.lancamentoId,
+        supplierId: line?.fornecedorId, customerId: line?.clienteId, employeeId: line?.funcionarioId, targetId: line?.lancamentoId, targetIds: Array.isArray(line?.lancamentoIds) ? line.lancamentoIds : undefined,
         type: line?.tipoLancamento === 'receber' ? 'receivable' : line?.tipoLancamento === 'pagar' ? 'payable' : undefined,
         otherBankAccountId: line?.outraContaBancariaId, description: line?.descricao ? text(line.descricao, 255) : undefined,
       })).filter((item: any) => item.index >= 0);
@@ -215,6 +234,13 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
       ];
       if (draft.totals?.reconciled) details.push({ label: 'Já conciliadas', value: `${draft.totals.reconciled} (não mexe)` });
       if (noCategory) details.push({ label: 'Atenção', value: `${noCategory} lançamento(s) novo(s) sem categoria` });
+      const proposedItems = (draft.items as any[]).filter((item) => item.proposed && item.proposed.action !== 'ignorar');
+      const multi = proposedItems.filter((item) => item.proposed.targetIds?.length > 1).length;
+      const withRetention = proposedItems.filter((item) => item.proposed.retentions?.length).length;
+      const fromRule = proposedItems.filter((item) => item.rule && !item.suggestion && !item.candidates?.length).length;
+      if (multi) details.push({ label: 'Várias contas', value: `${multi} linha(s) quitando mais de uma conta` });
+      if (withRetention) details.push({ label: 'Retenção', value: `${withRetention} recebimento(s) com imposto retido pelo cliente (a retenção é gravada na conta)` });
+      if (fromRule) details.push({ label: 'Regras', value: `${fromRule} linha(s) classificada(s) por regra aprendida` });
       const repeated = (draft.items as any[]).filter((item) => item.status === 'repetido');
       const forced = repeated.filter((item) => item.proposed && item.proposed.action !== 'ignorar').length;
       if (repeated.length) details.push({ label: 'Possível repetição', value: `${repeated.length} linha(s) já lançada(s) por outro extrato${forced ? `; ${forced} vai(ão) ser lançada(s) mesmo assim` : ', ignorada(s)'}` });
@@ -232,6 +258,75 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
         message: `${out.applied} linha(s) lançada(s)${errors.length ? `; ${errors.length} com problema (${errors.slice(0, 3).map((error) => error.reason).join('; ')})` : ''}${out.remaining ? `; ${out.remaining} ainda em aberto` : ''}.`,
         link: draftLink(payload.id), data: out,
       };
+    },
+  },
+  {
+    name: 'fin_fechamento_extrato',
+    title: 'Fechando o mês do extrato',
+    description: 'Fechamento do período de um extrato já lançado (rascunhoId) ou de uma conta e período: contas a pagar e a receber que venceram no período e não apareceram no extrato (esquecidas, inadimplência), baixas feitas nesta conta que não estão no extrato (conta errada, duplicada ou extrato incompleto) e o saldo do sistema × o do extrato. Use depois de lançar cada mês.',
+    inputSchema: obj({ rascunhoId: int('Rascunho do extrato'), contaBancariaId: int('Conta bancária (sem rascunho)'), periodoDe: date('Início (sem rascunho)'), periodoAte: date('Fim (sem rascunho)'), saldoFinal: num('Saldo final do extrato (sem rascunho, opcional)') }),
+    permissions: ['list_financeiro'], risk: 'read',
+    run: async (ctx, input, deps) => {
+      const id = positiveInt(input.rascunhoId);
+      const out = id
+        ? await deps.api.call(ctx, 'GET', `financial/statement-drafts/${id}/closing`)
+        : await deps.api.call(ctx, 'GET', 'financial/reconciliation/closing', { query: { bankAccountId: positiveInt(input.contaBancariaId), from: input.periodoDe, to: input.periodoAte, closingBalance: input.saldoFinal } });
+      const sum = (list: any[]) => brl(list.reduce((total, row) => total + Number(row.value ?? 0), 0));
+      return {
+        periodo: out.period, saldo: { sistema: out.balance.system, extrato: out.balance.statement, diferenca: out.balance.difference },
+        venceramENaoApareceram: {
+          contasAPagar: { total: sum(out.overdue.payables), linhas: out.overdue.payables.slice(0, 30) },
+          contasAReceber: { total: sum(out.overdue.receivables), linhas: out.overdue.receivables.slice(0, 30) },
+        },
+        baixadasForaDoExtrato: {
+          contasAPagar: { total: sum(out.notInStatement.payables), linhas: out.notInStatement.payables.slice(0, 30) },
+          contasAReceber: { total: sum(out.notInStatement.receivables), linhas: out.notInStatement.receivables.slice(0, 30) },
+        },
+        proximoPasso: 'Mostre primeiro a diferença de saldo (se houver), depois o que venceu e não apareceu (pergunte se foi pago por outra conta, se foi esquecido ou se o cliente atrasou) e as baixas fora do extrato (pergunte se a conta está certa). Não estorne nem baixe nada sem a pessoa pedir.',
+      };
+    },
+  },
+  {
+    name: 'fin_regras_extrato',
+    title: 'Vendo as regras do extrato',
+    description: 'Regras que classificam sozinhas as linhas do extrato: o mesmo histórico (sem números e datas) volta com a mesma conta do plano, centro de custo e favorecido. Nascem quando uma linha é lançada com categoria (a última escolha vale) ou quando são salvas com fin_salvar_regra_extrato.',
+    inputSchema: obj({ busca: str('Parte do histórico') }),
+    permissions: ['list_financeiro'], risk: 'read',
+    run: async (ctx, input, deps) => {
+      const rows = await deps.api.call(ctx, 'GET', 'financial/statement-rules', { query: { q: input.busca ? text(input.busca, 60) : undefined } });
+      return {
+        regras: (rows as any[]).slice(0, 60).map((r) => ({
+          id: r.id, historico: r.key, exemplo: r.example, tipo: r.direction === 'out' ? 'saída' : 'entrada', acao: r.action, origem: r.source, usos: r.hits,
+          contaDoPlano: r.chartAccount, centroDeCusto: r.costCenter, fornecedor: r.supplier, cliente: r.customer, funcionario: r.employee, outraConta: r.otherBankAccount,
+        })),
+        total: (rows as any[]).length,
+      };
+    },
+  },
+  {
+    name: 'fin_salvar_regra_extrato',
+    title: 'Salvando regra do extrato',
+    description: 'Salva (ou corrige) uma regra do extrato a partir de um histórico de exemplo, quando a pessoa disser como classificar sempre aquele movimento ("tarifa X vai sempre em despesas bancárias"). Ou desliga uma regra com excluirId. Histórico genérico demais (só "PIX RECEBIDO") é recusado.',
+    inputSchema: obj({
+      historico: str('Histórico de exemplo, como aparece no extrato'), tipo: str('saida ou entrada', { enum: ['saida', 'entrada'] }),
+      acao: str('O que fazer com as próximas linhas', { enum: ['criar', 'transferir', 'ignorar'] }),
+      contaDoPlanoId: int('Conta do plano'), centroDeCustoId: int('Centro de custo'), fornecedorId: int('Fornecedor'), clienteId: int('Cliente'), funcionarioId: int('Funcionário'),
+      outraContaBancariaId: int('Outra conta da empresa (transferir)'), descricao: str('Descrição do lançamento'), excluirId: int('Regra a desligar (só isso)'),
+    }),
+    permissions: ['update_financeiro', 'importar_extrato_bots'], risk: 'draft',
+    run: async (ctx, input, deps) => {
+      const remove = positiveInt(input.excluirId);
+      if (remove) return deps.api.call(ctx, 'PATCH', `financial/statement-rules/${remove}/inactive`);
+      if (!input.historico) throw new ToolRefusal('Informe o histórico de exemplo');
+      if (input.tipo !== 'saida' && input.tipo !== 'entrada') throw new ToolRefusal('Diga se é saída ou entrada');
+      const rule = await deps.api.call(ctx, 'PUT', 'financial/statement-rules', {
+        body: {
+          example: text(input.historico, 200), direction: input.tipo === 'saida' ? 'out' : 'in', action: input.acao ?? 'criar',
+          chartAccountId: input.contaDoPlanoId, costCenterId: input.centroDeCustoId, supplierId: input.fornecedorId, customerId: input.clienteId,
+          employeeId: input.funcionarioId, otherBankAccountId: input.outraContaBancariaId, description: input.descricao ? text(input.descricao, 255) : undefined,
+        },
+      });
+      return { salva: true, regra: rule };
     },
   },
 ];

@@ -76,7 +76,7 @@ export async function holderNames(tx: Tx | Prisma.TransactionClient, companyId: 
 export const holderKey = (h: { type: string; id: number | null }) => `${h.type}:${h.id ?? ''}`;
 
 /** Confere que a posição existe na empresa e pode receber (local ativo, OS aberta...). */
-async function assertHolders(tx: Tx, companyId: number, holders: Holder[]) {
+async function assertHolders(tx: Tx, companyId: number, holders: Holder[], receiving = false) {
   const seen = new Set<string>();
   for (const h of holders) {
     if (h.type === 'externo') continue;
@@ -86,11 +86,23 @@ async function assertHolders(tx: Tx, companyId: number, holders: Holder[]) {
     seen.add(key);
     const exists = h.type === 'local' ? await tx.stock_Location.count({ where: { id: h.id!, companyId } })
       : h.type === 'os' ? await tx.service_Order.count({ where: { id: h.id!, companyId, inactiveAt: null } })
-        : h.type === 'funcionario' ? await tx.hr_Employee.count({ where: { id: h.id!, companyId } })
+        : h.type === 'funcionario' ? await employeeHolder(tx, companyId, h.id!, receiving)
           : h.type === 'locacao' ? await tx.stock_Rental.count({ where: { id: h.id!, companyId } })
             : await tx.financial_Supplier.count({ where: { id: h.id!, companyId } });
     if (!exists) fail(`${HOLDER_LABEL[h.type]} não encontrado`);
   }
+}
+
+/**
+ * Funcionário como posição: existe na empresa e, quando recebe, está ativo e não
+ * desligado. Devolver o que está com quem saiu continua liberado.
+ */
+async function employeeHolder(tx: Tx, companyId: number, id: number, receiving: boolean) {
+  const employee = await tx.hr_Employee.findFirst({ where: { id, companyId }, select: { name: true, inactiveAt: true, terminationDate: true } });
+  if (!employee) return 0;
+  if (receiving && employee.inactiveAt) fail(`${employee.name} está com o cadastro inativo e não pode receber itens`);
+  if (receiving && employee.terminationDate && employee.terminationDate.toISOString().slice(0, 10) <= today()) fail(`${employee.name} foi desligado e não pode receber itens`);
+  return 1;
 }
 
 /** Peça (ou lote) pode ir para uso? Devolve o motivo quando não pode. */
@@ -152,7 +164,8 @@ export async function postMovement(tx: Tx, input: LedgerInput): Promise<Stock_Mo
   if (!input.lines.length) throw new BadRequestException('Informe pelo menos um item');
   if (input.lines.length > 500) throw new BadRequestException('Itens demais numa movimentação');
   await lockStock(tx, input.companyId);
-  await assertHolders(tx, input.companyId, input.lines.flatMap((line) => [line.from, line.to]));
+  await assertHolders(tx, input.companyId, input.lines.map((line) => line.from));
+  await assertHolders(tx, input.companyId, input.lines.map((line) => line.to), true);
 
   const itemIds = [...new Set(input.lines.map((line) => line.itemId))];
   const items = await tx.stock_Item.findMany({ where: { id: { in: itemIds }, companyId: input.companyId } });

@@ -178,6 +178,13 @@ export async function normalizePayable(
       if (supplier.inactiveAt) fail(`O fornecedor ${supplier.name} está inativo`, 'supplierId');
     }
   }
+  if (has('employeeId')) {
+    next.employeeId = blank(input.employeeId) ? null : Number(input.employeeId);
+    if (next.employeeId && next.employeeId !== Number(existing?.employeeId ?? 0)) {
+      const employee = await prisma.hr_Employee.findFirst({ where: { id: next.employeeId, companyId }, select: { id: true } });
+      if (!employee) fail('Funcionário não encontrado', 'employeeId');
+    }
+  }
   if (has('serviceOrderId')) {
     next.serviceOrderId = blank(input.serviceOrderId) ? null : Number(input.serviceOrderId);
     if (next.serviceOrderId && next.serviceOrderId !== Number(existing?.serviceOrderId ?? 0)) {
@@ -206,7 +213,7 @@ export async function normalizePayable(
 }
 
 const PAYABLE_FIELDS = ['description', 'value', 'dueDate', 'accrualDate', 'paymentMethod', 'documentNumber', 'observations', 'barcode', 'pixCode',
-  'installmentNumber', 'installmentTotal', 'supplierId', 'serviceOrderId', 'chartAccountId', 'costCenterId', 'taxKind', 'entityId'];
+  'installmentNumber', 'installmentTotal', 'supplierId', 'employeeId', 'serviceOrderId', 'chartAccountId', 'costCenterId', 'taxKind', 'entityId'];
 
 /**
  * Contas a pagar. Situação e pagamento só mudam pelas rotas de baixa e estorno;
@@ -216,13 +223,14 @@ export const payableEntity: EntityRules = {
   entity: 'financial-payables', model: 'Financial_Payable',
   expose: ['list', 'getById', 'create', 'update', 'archive', 'restore'], restorePermission: 'own',
   permissions: PERMISSIONS,
-  filterable: ['status', 'accrualDate', 'dueDate', 'paidAt', 'supplierId', 'serviceOrderId', 'chartAccountId', 'costCenterId', 'bankAccountId',
+  filterable: ['status', 'accrualDate', 'dueDate', 'paidAt', 'supplierId', 'employeeId', 'serviceOrderId', 'chartAccountId', 'costCenterId', 'bankAccountId',
     'origin', 'groupKey', 'taxKind', 'description', 'documentNumber', 'createdAt', 'supplier.name', 'value', 'recurrenceId', 'entityId'],
   sortable: ['id', 'dueDate', 'paidAt', 'value', 'createdAt'],
-  includable: ['supplier', 'serviceOrder', 'chartAccount', 'costCenter', 'bankAccount', 'entity'],
+  includable: ['supplier', 'employee', 'serviceOrder', 'chartAccount', 'costCenter', 'bankAccount', 'entity'],
   includes: {
     entity: ENTITY_SELECT,
     supplier: { select: { id: true, name: true, document: true, pixKey: true } },
+    employee: { select: { id: true, name: true } },
     serviceOrder: { select: { id: true, number: true } },
     chartAccount: { select: { id: true, code: true, name: true } }, costCenter: { select: { id: true, name: true } },
     bankAccount: { select: { id: true, name: true, type: true } },

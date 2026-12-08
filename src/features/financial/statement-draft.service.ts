@@ -19,10 +19,13 @@ export interface LineSuggestion {
   action?: (typeof ACTIONS)[number];
   type?: 'payable' | 'receivable';
   targetId?: number;
+  /** baixa de várias contas de uma vez */
+  targetIds?: number[];
   chartAccountId?: number;
   costCenterId?: number;
   supplierId?: number;
   customerId?: number;
+  employeeId?: number;
   otherBankAccountId?: number;
   description?: string;
   paymentMethod?: string;
@@ -113,7 +116,7 @@ export class StatementDraftService {
     const byFit = new Map(lines.map((line) => [line.fitId, line]));
     const items = preview.items.map((item) => {
       const suggestion = byFit.get(item.fitId)?.suggestion;
-      return { ...item, suggestion: suggestion ?? null, proposed: this.propose(item, suggestion) };
+      return { ...item, suggestion: suggestion ?? null, proposed: this.propose(item as Body, suggestion) };
     });
     // outro extrato desta conta já lançado no mesmo período: sinal de mês importado duas vezes
     const overlaps = await this.prisma.financial_StatementDraft.findMany({
@@ -135,15 +138,44 @@ export class StatementDraftService {
     };
   }
 
-  /** Ação que será aplicada se ninguém mudar nada: a sugestão, senão o par encontrado, senão criar. */
-  private propose(item: { status: string; amount: number; candidates: Array<{ type: string; mode: string; id: number }> }, suggestion?: LineSuggestion) {
+  /**
+   * Ação que será aplicada se ninguém mudar nada. Ordem: a sugestão (do
+   * assistente ou da pessoa); repetição de outro extrato = ignorar; o par
+   * encontrado; transferência entre contas da empresa (Asaas, outro CNPJ do
+   * grupo); a regra aprendida; senão criar, já com o favorecido do histórico.
+   */
+  private propose(item: Body, suggestion?: LineSuggestion) {
     if (item.status === 'conciliado' || item.status === 'antes_inicio') return null;
-    if (suggestion?.action) return suggestion;
+    const candidates: Body[] = item.candidates ?? [];
+    const fromCandidate = (c: Body) => ({
+      action: c.mode, type: c.type, targetId: c.id,
+      ...(c.ids?.length ? { targetIds: c.ids } : {}), ...(c.retentions?.length ? { retentions: c.retentions } : {}),
+    });
+    const party = item.party as { kind: string; id: number } | undefined;
+    const partyIds = party ? { [party.kind === 'supplier' ? 'supplierId' : party.kind === 'customer' ? 'customerId' : 'employeeId']: party.id } : {};
+    const hasParty = (p: Body) => !!(p.supplierId || p.customerId || p.employeeId);
+    if (suggestion?.action) {
+      if ((suggestion.action === 'baixar' || suggestion.action === 'vincular') && suggestion.targetId && !suggestion.targetIds) {
+        const match = candidates.find((c) => c.id === suggestion.targetId && (!suggestion.type || c.type === suggestion.type));
+        if (match) return { ...fromCandidate(match), ...suggestion, ...(match.ids?.length ? { targetIds: match.ids } : {}) };
+      }
+      if (suggestion.action === 'criar' && !hasParty(suggestion)) return { ...suggestion, ...partyIds };
+      return suggestion;
+    }
     // o mesmo movimento já entrou por outro extrato: só lança se alguém decidir que é outro
     if (item.status === 'repetido') return { action: 'ignorar' as const };
-    const best = item.candidates[0];
-    if (best) return { action: best.mode, type: best.type, targetId: best.id };
-    return { action: 'criar' };
+    // várias contas com juros/desconto possíveis: não escolhe sozinho
+    if (item.ambiguous) return { action: 'ignorar' as const };
+    if (candidates[0]) return fromCandidate(candidates[0]);
+    if (item.transfer) return { action: 'transferir' as const, otherBankAccountId: item.transfer.otherBankAccountId };
+    const rule = item.rule as Body | undefined;
+    if (rule) {
+      const fromRule: Body = { action: rule.action };
+      for (const key of ['chartAccountId', 'costCenterId', 'supplierId', 'customerId', 'employeeId', 'otherBankAccountId', 'description']) if (rule[key]) fromRule[key] = rule[key];
+      if (party) { delete fromRule.supplierId; delete fromRule.customerId; delete fromRule.employeeId; Object.assign(fromRule, partyIds); }
+      return fromRule;
+    }
+    return { action: 'criar' as const, ...partyIds };
   }
 
   /** Guarda as sugestões (categoria, fornecedor, ação) de uma ou mais linhas. */
@@ -173,9 +205,13 @@ export class StatementDraftService {
     const out: LineSuggestion = {};
     if (ACTIONS.includes(raw.action)) out.action = raw.action;
     if (raw.type === 'payable' || raw.type === 'receivable') out.type = raw.type;
-    for (const key of ['targetId', 'chartAccountId', 'costCenterId', 'supplierId', 'customerId', 'otherBankAccountId'] as const) {
+    for (const key of ['targetId', 'chartAccountId', 'costCenterId', 'supplierId', 'customerId', 'employeeId', 'otherBankAccountId'] as const) {
       const value = toInt(raw[key]);
       if (value) out[key] = value;
+    }
+    if (Array.isArray(raw.targetIds)) {
+      const ids = [...new Set((raw.targetIds as unknown[]).map(toInt).filter((n): n is number => !!n))].slice(0, 20);
+      if (ids.length) { out.targetIds = ids; out.targetId ??= ids[0]; }
     }
     if (raw.description) out.description = String(raw.description).slice(0, 255);
     if (raw.paymentMethod) out.paymentMethod = String(raw.paymentMethod).slice(0, 20);
@@ -211,6 +247,12 @@ export class StatementDraftService {
       data: { status, appliedAt: new Date(), applyResult: { applied: result.applied, errors: result.errors.slice(0, 50) } as unknown as Prisma.InputJsonValue },
     });
     return { ...result, status, remaining };
+  }
+
+  /** Fechamento do período deste extrato (contas vencidas que não apareceram e baixas fora do extrato). */
+  async closing(companyId: number, id: number) {
+    const row = await this.find(companyId, id);
+    return { draftId: row.id, ...(await this.treasury.closing(companyId, row.bankAccountId, row.periodFrom, row.periodTo, Number(row.closingBalance))) };
   }
 
   async discard(actor: PayableActor, id: number) {

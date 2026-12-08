@@ -2,6 +2,7 @@ import { asRefusal, brl, isDate, iso, money, orderActor, activityActor, positive
 import { CacheService } from 'src/common/cache/cache.service';
 import { ImageIntakeService } from '../images/image-intake.service';
 import { ToolDefinition, ToolRefusal } from './tool.types';
+import { Shift, shiftOf, shiftsClash } from 'src/features/hr/allocation';
 
 /** As telas e o site leem blog e turmas de cache: gravar direto precisa limpar como as rotas limpam. */
 const BLOG_CACHE = ['blog/posts:*', 'blog-posts-public:*', 'blog-post-slug:*', 'cache:*/blog/posts*', 'cache:*/blog-posts-public*', 'cache:*/blog-post-slug*'];
@@ -135,7 +136,10 @@ export const WRITE_TOOLS: ToolDefinition[] = [
     description: 'Inclui funcionários do cadastro na equipe de uma OS (mantém quem já está). Antes, use quem_esta_livre. Devolve a equipe resultante e os avisos (conflito, férias, documento vencido) — os avisos não bloqueiam.',
     inputSchema: obj({
       osId: int('Id da OS'),
-      pessoas: { type: 'array', items: obj({ funcionarioId: int('Id do funcionário'), profissionalId: int('Opcional: id da função (profissional) na obra') }, ['funcionarioId']) },
+      pessoas: { type: 'array', items: obj({
+        funcionarioId: int('Id do funcionário'), profissionalId: int('Opcional: id da função (profissional) na obra'),
+        parteDoDia: str('Opcional: parte do dia na obra (sem ela, o dia inteiro)', { enum: ['integral', 'manha', 'tarde', 'noite'] }),
+      }, ['funcionarioId']) },
     }, ['osId', 'pessoas']),
     permissions: ['update_ordens_de_servico'],
     risk: 'draft',
@@ -149,14 +153,29 @@ export const WRITE_TOOLS: ToolDefinition[] = [
       for (const person of Array.isArray(input.pessoas) ? input.pessoas : []) {
         const employeeId = positiveInt(person?.funcionarioId);
         if (!employeeId || present.has(employeeId)) continue;
-        team.push({ employeeId, professionalId: positiveInt(person?.profissionalId) ?? undefined });
+        const shift = shiftOf(person?.parteDoDia);
+        team.push({ employeeId, professionalId: positiveInt(person?.profissionalId) ?? undefined, ...(shift !== 'integral' ? { shift } : {}) });
         present.add(employeeId);
       }
       const options: any = await asRefusal(() => deps.orders.teamOptions(actor, id, {}));
       const updated: any = await asRefusal(() => deps.orders.update(actor, id, { team }));
+      // a parte do dia de cada um nesta obra: só conflita o que cai na mesma parte (manhã aqui e tarde lá, não)
+      const shiftOfMember = new Map<number, Shift>((updated.team ?? []).filter((member: any) => member.employeeId).map((member: any) => [member.employeeId, shiftOf(member.shift)]));
+      const DOC_KIND: Record<string, string> = { vencido: 'vencido', faltando: 'faltando', vence_antes: 'vence antes do fim da obra' };
       const warnings = (options.employees ?? [])
-        .filter((employee: any) => present.has(employee.id) && ((employee.conflicts ?? []).length || (employee.documents ?? employee.pending ?? []).length || employee.unavailable))
-        .map((employee: any) => ({ nome: employee.name, conflitos: employee.conflicts ?? [], pendencias: employee.documents ?? employee.pending ?? [], indisponivel: employee.unavailable ?? null }));
+        .filter((employee: any) => present.has(employee.id))
+        .map((employee: any) => {
+          const shift = shiftOfMember.get(employee.id) ?? 'integral';
+          const conflitos = [
+            ...(employee.busy ?? []).filter((item: any) => shiftsClash(shiftOf(item.shift), shift)).map((item: any) => [item.hidden ? item.number : `OS ${item.number}`, item.title].filter(Boolean).join(' — ')),
+            ...(employee.activities ?? []).filter((item: any) => shiftsClash(shiftOf(item.shift), shift)).map((item: any) => item.typeName),
+          ];
+          // o "a vencer" depois do fim da obra não atrapalha
+          const pendencias = (employee.documents ?? []).filter((issue: any) => DOC_KIND[issue.kind]).map((issue: any) => `${issue.typeName} ${DOC_KIND[issue.kind]}`);
+          const indisponivel = (employee.unavailable ?? []).map((item: any) => item.label);
+          return { nome: employee.name, conflitos, pendencias, indisponivel };
+        })
+        .filter((warning: any) => warning.conflitos.length || warning.pendencias.length || warning.indisponivel.length);
       return {
         os: updated.number, equipe: (updated.team ?? []).map((member: any) => ({ nome: member.name, funcao: member.role ?? null })),
         avisos: warnings, link: `/servicos/ordens-de-servico/${id}`,

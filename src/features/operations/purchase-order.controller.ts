@@ -5,6 +5,7 @@ import { Permissions } from 'src/auth/decorators/permissions.decorator';
 import { COSTS_PERMISSION, permissionsOf } from 'src/features/commercial/proposal.controller';
 import { getDocumentMulterOptions } from 'src/features/upload/upload.middleware';
 import { PurchaseActor, PurchaseOrderService } from './purchase-order.service';
+import { ALL_ORDERS_PERMISSION } from './service-order.service';
 import { SaleResultService } from './sale-result.service';
 
 export const APPROVE_PURCHASE_PERMISSION = 'approve_pedidos_de_compra';
@@ -15,6 +16,7 @@ const actorOf = (req: Request): PurchaseActor => {
   return {
     userId: Number(user?.sub ?? 0), companyId: Number(user?.companyId ?? 0),
     canApprove: permissions.includes(APPROVE_PURCHASE_PERMISSION), canSeeCosts: permissions.includes(COSTS_PERMISSION),
+    seesPurchases: permissions.includes('list_pedidos_de_compra'), seesAllOrders: permissions.includes(ALL_ORDERS_PERMISSION),
   };
 };
 type Json = Record<string, unknown>;

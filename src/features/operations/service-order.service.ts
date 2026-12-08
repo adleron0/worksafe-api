@@ -3,7 +3,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma, ServiceOrderStatus, Service_Order } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { FlowDefinition, assertMove, listFlowEvents, recordFlowEvent } from 'src/common/flow/flow';
-import { SHIFTS, orderPeriod, teamOptions } from 'src/features/hr/allocation';
+import { SHIFTS, orderPeriod, shiftOf, teamOptions } from 'src/features/hr/allocation';
 import { OrderResultService } from './order-result.service';
 import { Schedule, donePercent, parseSchedule, plannedPercent, stepsOf as scheduleSteps } from './order-schedule';
 
@@ -374,7 +374,7 @@ export class ServiceOrderService {
    * avulsa (só o nome). O nome e a função ficam gravados como texto: são a
    * fotografia da escala, mesmo que o cadastro mude depois.
    */
-  private async teamOf(companyId: number, value: unknown): Promise<TeamMember[]> {
+  private async teamOf(companyId: number, value: unknown, context: { previous: TeamMember[]; start: string | null } = { previous: [], start: null }): Promise<TeamMember[]> {
     if (!Array.isArray(value)) throw new BadRequestException('Equipe inválida');
     if (value.length > 60) throw new BadRequestException('Pessoas demais na equipe');
     const id = (raw: unknown) => (Number(raw) > 0 ? Number(raw) : null);
@@ -382,12 +382,14 @@ export class ServiceOrderService {
     const professionalIds = [...new Set(value.map((raw) => id((raw as Body)?.professionalId)).filter((item): item is number => !!item))];
     const employees = await this.prisma.hr_Employee.findMany({
       where: { id: { in: employeeIds }, companyId },
-      select: { id: true, name: true, userId: true, roles: { where: { isPrimary: true }, select: { professional: { select: { id: true, name: true } } } } },
+      select: { id: true, name: true, userId: true, inactiveAt: true, terminationDate: true, roles: { where: { isPrimary: true }, select: { professional: { select: { id: true, name: true } } } } },
     });
     const professionals = await this.prisma.commercial_Professional.findMany({ where: { id: { in: professionalIds }, companyId }, select: { id: true, name: true } });
     if (employees.length !== employeeIds.length) throw new BadRequestException('Pessoa da equipe não encontrada no cadastro de funcionários');
     if (professionals.length !== professionalIds.length) throw new BadRequestException('Função da equipe não encontrada no cadastro de profissionais');
     const employeeOf = new Map(employees.map((employee) => [employee.id, employee]));
+    // quem já estava na equipe fica (a OS antiga continua dizendo quem foi); só quem entra agora é conferido
+    const already = new Set(context.previous.map((member) => member?.employeeId).filter(Boolean));
     const professionalOf = new Map(professionals.map((professional) => [professional.id, professional]));
     const seen = new Set<number>();
     const team: TeamMember[] = [];
@@ -396,6 +398,13 @@ export class ServiceOrderService {
       if (employee) {
         if (seen.has(employee.id)) throw new BadRequestException(`${employee.name} está duas vezes na equipe`);
         seen.add(employee.id);
+        if (!already.has(employee.id)) {
+          if (employee.inactiveAt) throw new BadRequestException(`${employee.name} está com o cadastro inativo e não pode entrar na equipe`);
+          // desligado antes de a pessoa começar nesta obra (ou antes de hoje, se a obra não tem data)
+          const begins = (blank(raw?.from) ? null : String(raw.from).slice(0, 10)) ?? context.start ?? today();
+          const left = employee.terminationDate ? employee.terminationDate.toISOString().slice(0, 10) : null;
+          if (left && left <= begins) throw new BadRequestException(`${employee.name} foi desligado em ${left.split('-').reverse().join('/')} e não pode entrar na equipe`);
+        }
       }
       const primary = employee?.roles[0]?.professional ?? null;
       const professional = id(raw?.professionalId) ? professionalOf.get(id(raw?.professionalId)!) : null;
@@ -444,7 +453,8 @@ export class ServiceOrderService {
     const from = blank(query.from) ? iso(row.startedAt) ?? iso(row.plannedStart) : dateOf(query.from, 'Início');
     const to = blank(query.to) ? iso(row.finishedAt) ?? iso(row.plannedEnd) ?? from : dateOf(query.to, 'Fim');
     const [employees, professionals] = await Promise.all([
-      teamOptions(this.prisma, actor.companyId, { from, to, exceptOrderId: id, seesReason }),
+      // parte do dia (opcional): o RDO de um turno pergunta quem está livre naquele turno
+      teamOptions(this.prisma, actor.companyId, { from, to, exceptOrderId: id, seesReason, shift: blank(query.shift) ? 'integral' : shiftOf(query.shift) }),
       this.prisma.commercial_Professional.findMany({ where: { companyId: actor.companyId, inactiveAt: null }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
     ]);
     return { from, to, employees, professionals };
@@ -477,7 +487,7 @@ export class ServiceOrderService {
         data.responsibleUserId = user.id;
       }
     }
-    if ('team' in body) data.team = (await this.teamOf(actor.companyId, body.team)) as unknown as Prisma.InputJsonValue;
+    if ('team' in body) data.team = (await this.teamOf(actor.companyId, body.team, { previous: (row.team as unknown as TeamMember[]) ?? [], start: iso(row.startedAt) ?? start })) as unknown as Prisma.InputJsonValue;
     if ('checklist' in body) {
       const me = actor.userId ? await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true } }) : null;
       data.checklist = this.checklistOf(body.checklist, (row.checklist as unknown as ChecklistItem[]) ?? [], me?.name ?? 'Usuário') as unknown as Prisma.InputJsonValue;

@@ -9,7 +9,8 @@ import axios, { AxiosError, AxiosInstance } from 'axios';
 
 export type ProviderState = 'open' | 'connecting' | 'close';
 export interface ConnectResult { qr: string | null; pairingCode: string | null; state: ProviderState }
-export interface SendResult { externalId: string | null }
+/** `remoteJid`: o jid que o WhatsApp usou de verdade (pode vir sem o nono dígito). */
+export interface SendResult { externalId: string | null; remoteJid?: string | null }
 
 export const WEBHOOK_EVENTS = ['MESSAGES_UPSERT', 'MESSAGES_UPDATE', 'CONNECTION_UPDATE', 'QRCODE_UPDATED', 'SEND_MESSAGE', 'MESSAGES_SET'];
 
@@ -119,7 +120,7 @@ export class EvolutionProvider {
   async sendText(name: string, to: string, text: string, typingMs: number): Promise<SendResult> {
     try {
       const { data } = await this.client().post(`/message/sendText/${encodeURIComponent(name)}`, { number: to, text, delay: typingMs, linkPreview: false }, { timeout: 20000 + typingMs });
-      return { externalId: data?.key?.id ?? null };
+      return { externalId: data?.key?.id ?? null, remoteJid: data?.key?.remoteJid ?? null };
     } catch (error) {
       this.fail(error, 'enviar a mensagem');
     }
@@ -131,7 +132,7 @@ export class EvolutionProvider {
       const { data } = await this.client().post(`/message/sendMedia/${encodeURIComponent(name)}`, {
         number: to, mediatype: file.mediatype, mimetype: file.mimetype, media: file.base64, fileName: file.fileName ?? undefined, caption: file.caption || undefined, delay: typingMs,
       }, { timeout: 60000 + typingMs, maxBodyLength: Infinity });
-      return { externalId: data?.key?.id ?? null };
+      return { externalId: data?.key?.id ?? null, remoteJid: data?.key?.remoteJid ?? null };
     } catch (error) {
       this.fail(error, 'enviar o arquivo');
     }
@@ -141,7 +142,7 @@ export class EvolutionProvider {
   async sendAudio(name: string, to: string, base64: string, typingMs: number): Promise<SendResult> {
     try {
       const { data } = await this.client().post(`/message/sendWhatsAppAudio/${encodeURIComponent(name)}`, { number: to, audio: base64, delay: typingMs }, { timeout: 60000 + typingMs, maxBodyLength: Infinity });
-      return { externalId: data?.key?.id ?? null };
+      return { externalId: data?.key?.id ?? null, remoteJid: data?.key?.remoteJid ?? null };
     } catch (error) {
       this.fail(error, 'enviar o áudio');
     }

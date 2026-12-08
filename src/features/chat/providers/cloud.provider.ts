@@ -57,7 +57,9 @@ export class CloudProvider {
   private async post(cfg: CloudConfig, body: Record<string, unknown>, what: string): Promise<SendResult> {
     try {
       const { data } = await axios.post(`${CLOUD_GRAPH()}/${encodeURIComponent(cfg.phoneNumberId)}/messages`, { messaging_product: 'whatsapp', recipient_type: 'individual', ...body }, { headers: this.headers(cfg), timeout: 30000 });
-      return { externalId: data?.messages?.[0]?.id ?? null };
+      // contacts[0].wa_id: o número como a Meta identifica (pode vir sem o nono dígito)
+      const waId = data?.contacts?.[0]?.wa_id;
+      return { externalId: data?.messages?.[0]?.id ?? null, remoteJid: waId ? `${waId}@s.whatsapp.net` : null };
     } catch (error) {
       this.fail(error, what);
     }
