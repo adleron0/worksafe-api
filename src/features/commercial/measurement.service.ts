@@ -5,7 +5,7 @@ import { assertNoAuthorizedInvoice, attachToInvoice, coverageInvoice } from 'src
 import { classificationDefaults } from 'src/features/financial/classification';
 import { PendingLine, applyMeasurement, nextOpenPeriod, pendingLines, revertMeasurement, syncRentalReminders } from 'src/features/stock/rental.service';
 import { SellerWalletService } from './wallet.service';
-import { netWith, parseRetentions, retentionTotal, writeRetentions } from 'src/features/financial/retention.service';
+import { netWith, parseRetentions, retentionTotal, saveContractRates, saveRatesOf, writeRetentions } from 'src/features/financial/retention.service';
 
 /**
  * Faturamento por medição (plano 08, fases 3 e 8).
@@ -73,7 +73,7 @@ export class MeasurementService {
     // impostos retidos pelo cliente na nota (base = valor da nota)
     const retentions = parseRetentions(body.retentions, base);
     if (retentionTotal(retentions) >= value) throw new BadRequestException('As retenções não podem chegar ao valor a receber');
-    return { invoiceNumber, invoiceDate, dueDate, netValue: netRaw === null ? null : round2(netRaw), method, retentions, base };
+    return { invoiceNumber, invoiceDate, dueDate, netValue: netRaw === null ? null : round2(netRaw), method, retentions, base, saveRates: saveRatesOf(body) };
   }
 
   /**
@@ -123,6 +123,8 @@ export class MeasurementService {
       ...(await classificationDefaults(tx, input.companyId, 'contrato')),
     } });
     await writeRetentions(tx, { ...record, accrualDate: input.invoice.invoiceDate.slice(0, 7) }, input.invoice.retentions, input.invoice.base, input.userId);
+    // "guardar estas retenções para o contrato": o próximo faturamento já vem com elas
+    await saveContractRates(tx, input.contract.id, input.invoice.retentions, input.invoice.saveRates);
     await tx.commercial_Measurement.update({ where: { id: input.measurement.id }, data: { financialRecordId: record.id } });
     return record.id;
   }

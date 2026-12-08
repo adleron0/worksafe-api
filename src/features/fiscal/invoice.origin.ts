@@ -7,7 +7,7 @@ import { pendingLines } from 'src/features/stock/rental.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { cityInText, ibgeOf, round2, todayBr } from './fiscal.utils';
 import { coverageUsed } from './fiscal.guards';
-import { isRentalCode, type CalcLine } from './invoice.calc';
+import { isRentalCode, serviceDefaultsOf, type CalcLine } from './invoice.calc';
 
 /**
  * Origem da nota: a parcela da proposta, o boletim de medição de obra ou o que
@@ -32,6 +32,8 @@ export interface InvoiceOrigin {
   amount?: number;
   dueDate?: string | null; // vazio = a regra de vencimento da própria origem
   paymentMethod?: string | null;
+  // guardar as retenções da nota no contrato (ausente: só ensina o contrato sem alíquotas confirmadas)
+  saveRates?: boolean;
 }
 
 /** Frente da origem: a tela destaca a nota de OS/serviço, de treinamento ou de locação. */
@@ -73,6 +75,7 @@ export function originOf(raw: unknown): InvoiceOrigin | null {
     amount: kind === 'contract' && o.amount !== undefined && o.amount !== null && o.amount !== '' ? Number(o.amount) : undefined,
     dueDate: dateOnly(o.dueDate),
     paymentMethod: o.paymentMethod ? String(o.paymentMethod) : null,
+    ...(typeof o.saveRates === 'boolean' ? { saveRates: o.saveRates } : {}),
   };
 }
 
@@ -115,16 +118,52 @@ export class InvoiceOriginService {
       });
     }
     const value = Number(contract.value);
-    // nota de teste (produção restrita) não conta no saldo
-    const invoiced = round2(invoices.filter((i) => i.status === 'autorizada' && i.environment === 'producao' || i.status === 'autorizada' && i.provider === 'externa').reduce((s, i) => s + i.amount, 0));
+    const registered = await this.registeredOf(companyId, contractId);
+    const invoicedRegistered = round2(registered.reduce((s, r) => s + r.amount, 0));
+    // nota de teste (produção restrita) não conta no saldo; a NF registrada à mão ao faturar conta
+    const invoiced = round2(invoices.filter((i) => i.status === 'autorizada' && i.environment === 'producao' || i.status === 'autorizada' && i.provider === 'externa').reduce((s, i) => s + i.amount, 0) + invoicedRegistered);
     const invoicedTest = round2(invoices.filter((i) => i.status === 'autorizada' && i.environment === 'restrita' && i.provider === 'sefin').reduce((s, i) => s + i.amount, 0));
     return {
       contractId, number: contract.number, value, invoiced, invoicedTest, balance: round2(value - invoiced - invoicedTest),
+      registered, invoicedRegistered,
       invoices: invoices.sort((a, b) => b.id - a.id),
       // notas do contrato com saldo para "usar nota já emitida" ao faturar
       available: invoices.filter((i) => i.kind === 'contract' && i.status === 'autorizada' && (i.coverage?.left ?? 0) > 0.009)
         .map((i) => ({ id: i.id, number: i.number, left: i.coverage!.left, issuedAt: i.issuedAt, environment: i.environment })),
     };
+  }
+
+  /**
+   * NF registrada à mão ao faturar ("Já emiti fora: registrar o número"): a parcela
+   * ou o boletim tem o número da nota, mas nenhuma nota do sistema ligada. Conta no
+   * "Com nota" e no saldo a notar do contrato pelo valor da nota (antes da caução).
+   * Não vira documento fiscal: o faturamento do mês (RBT12) segue lendo as notas
+   * do sistema e as importadas do ADN, sem contar a mesma nota duas vezes.
+   */
+  private async registeredOf(companyId: number, contractId: number) {
+    const records = await this.prisma.financialRecords.findMany({
+      where: { companyId, contractId, inactiveAt: null, status: { notIn: ['cancelled', 'declined', 'chargeback'] }, fiscalInvoiceId: null, invoiceNumber: { not: null },
+        OR: [{ contractInstallmentId: { not: null } }, { measurementId: { not: null } }] },
+      select: { value: true, invoiceNumber: true, invoiceIssuedAt: true, contractInstallmentId: true, measurementId: true },
+      orderBy: { id: 'asc' },
+    });
+    if (!records.length) return [];
+    const installmentIds = records.map((r) => r.contractInstallmentId).filter((id): id is number => !!id);
+    const measurementIds = records.map((r) => r.measurementId).filter((id): id is number => !!id);
+    const [installments, measurements] = await Promise.all([
+      this.prisma.commercial_ContractInstallment.findMany({ where: { id: { in: installmentIds } }, select: { id: true, value: true } }),
+      this.prisma.commercial_Measurement.findMany({ where: { id: { in: measurementIds } }, select: { id: true, value: true, invoiceValue: true } }),
+    ]);
+    const installmentValue = new Map<number, number>(installments.map((i) => [i.id, Number(i.value)]));
+    const measurementValue = new Map<number, number>(measurements.map((m) => [m.id, Number(m.invoiceValue ?? m.value)]));
+    const byNumber = new Map<string, { number: string; amount: number; issuedAt: Date | null }>();
+    for (const r of records) {
+      const amount = r.contractInstallmentId ? installmentValue.get(r.contractInstallmentId) ?? Number(r.value) : measurementValue.get(r.measurementId!) ?? Number(r.value);
+      const cur = byNumber.get(r.invoiceNumber!) ?? { number: r.invoiceNumber!, amount: 0, issuedAt: r.invoiceIssuedAt };
+      cur.amount = round2(cur.amount + amount);
+      byNumber.set(r.invoiceNumber!, cur);
+    }
+    return [...byNumber.values()];
   }
 
   /** Confere a origem (existe, ainda não faturada, sem outra nota em andamento) e calcula o valor da nota. */
@@ -286,6 +325,12 @@ export class InvoiceOriginService {
     const service = area === 'locacao' ? services.find((s) => isRentalCode(s.nationalCode)) ?? services[0] : services.find((s) => !isRentalCode(s.nationalCode)) ?? services[0];
     if (origin.kind === 'contract' && origin.mode === 'livre') resolved.amount = resolved.balance ?? resolved.amount;
     const c = resolved.contract!;
+    // contrato sem alíquotas: o rascunho já vem com as do serviço aplicadas (o líquido da prévia sai certo)
+    if (!Object.keys(rates).length && service) {
+      const defaults = serviceDefaultsOf(service.defaults);
+      Object.assign(rates, defaults.retentions ?? {});
+      if (defaults.issWithheld && Number(service.issRate) > 0) rates.iss = Number(service.issRate);
+    }
     return {
       takerKind: 'cliente',
       customerId: resolved.customerId,
@@ -375,6 +420,7 @@ export class InvoiceOriginService {
       invoiceIssuedAt: issued > todayBr() ? todayBr() : issued,
       paymentMethod: origin.paymentMethod ?? 'boleto',
       retentions: lines.map((l) => ({ tax: l.tax, rate: l.rate, value: l.value })),
+      ...(origin.saveRates !== undefined ? { saveRates: origin.saveRates } : {}),
     };
     if (origin.kind === 'installments') {
       const ids = origin.installmentIds ?? [];

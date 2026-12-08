@@ -3,7 +3,8 @@ import { rentalsFromContract } from 'src/features/stock/rental.service';
 import { SellerWalletService } from './wallet.service';
 import { MeasurementService, commissionFor } from './measurement.service';
 import { contractPlanOf, parsePlan } from './measurement.plan';
-import { netWith, parseRates, parseRetentions, ratesOf, writeRetentions } from 'src/features/financial/retention.service';
+import { netWith, parseRates, parseRetentions, ratesFromOf, ratesOf, saveContractRates, saveRatesOf, writeRetentions } from 'src/features/financial/retention.service';
+import { isRentalCode, serviceDefaultsOf } from 'src/features/fiscal/invoice.calc';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { CommercialContractStatus, Prisma, financialRecordsStatus, paymentMethods } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -94,11 +95,14 @@ export class ContractService {
         workload: extra.workload ?? null, dates: extra.dates ?? '', location: extra.location ?? '', classIds: [],
       };
     });
+    // retenções que o cliente costuma reter: as do último contrato dele (mesma frente) ou as do serviço fiscal
+    const inheritedRates = await this.initialRates(tx, proposal);
     const created = await tx.commercial_Contract.create({ data: {
       companyId: proposal.companyId, number: `CT-${year}-${String(sequence).padStart(4, '0')}`, year, sequence,
       proposalId, customerId: proposal.customerId, kind: proposal.kind, title: proposal.title, value: total, acceptedAt,
       documentHtml: proposal.frozenHtml, documentHash: proposal.frozenHash, signer: signer as Prisma.InputJsonValue,
       sellerId: proposal.sellerId, classes: classes as unknown as Prisma.InputJsonValue,
+      ...(inheritedRates ? { retentionRates: inheritedRates as Prisma.InputJsonValue } : {}),
       // locação é cobrada por medição (cada período vencido), não pelas parcelas da proposta
       billingMode: proposal.kind === 'locacao' ? 'periodo' : workPlan ? 'medicao' : 'parcelas',
       measurementPlan: workPlan ? (contractPlanOf(workPlan, total) as unknown as Prisma.InputJsonValue) : undefined,
@@ -116,6 +120,31 @@ export class ContractService {
     // venda de locação: nasce a Ordem de Locação (OL) a entregar, ligada à venda
     await rentalsFromContract(tx, created.id);
     return { id: created.id, number: created.number };
+  }
+
+  /**
+   * Alíquotas de retenção com que o contrato nasce (sugestão, com `_from`): as
+   * confirmadas no último contrato do mesmo cliente e da mesma frente; sem ele,
+   * os padrões do serviço fiscal padrão (ISS só quando o serviço diz que é retido).
+   */
+  private async initialRates(tx: Tx, proposal: { companyId: number; customerId: number; kind: string; entityId?: number | null }) {
+    const previous = await tx.commercial_Contract.findMany({
+      where: { companyId: proposal.companyId, customerId: proposal.customerId, kind: proposal.kind as Prisma.Commercial_ContractWhereInput['kind'], inactiveAt: null },
+      orderBy: { id: 'desc' }, take: 20, select: { number: true, retentionRates: true },
+    });
+    for (const contract of previous) {
+      const rates = ratesOf(contract.retentionRates);
+      if (Object.keys(rates).length && !ratesFromOf(contract.retentionRates)) return { ...rates, _from: `do contrato ${contract.number}` };
+    }
+    const services = (await tx.fiscal_ServiceCode.findMany({ where: { companyId: proposal.companyId, inactiveAt: null }, orderBy: [{ isDefault: 'desc' }, { id: 'asc' }] }))
+      .filter((s) => !proposal.entityId || !s.entityIds?.length || s.entityIds.includes(proposal.entityId));
+    const service = proposal.kind === 'locacao' ? services.find((s) => isRentalCode(s.nationalCode))
+      : proposal.kind === 'treinamento' ? services.find((s) => s.nationalCode.startsWith('0802')) ?? services.find((s) => !isRentalCode(s.nationalCode))
+        : services.find((s) => !isRentalCode(s.nationalCode));
+    if (!service) return null;
+    const defaults = serviceDefaultsOf(service.defaults);
+    const rates = ratesOf({ ...(defaults.retentions ?? {}), ...(defaults.issWithheld && Number(service.issRate) > 0 ? { iss: Number(service.issRate) } : {}) });
+    return Object.keys(rates).length ? { ...rates, _from: `do serviço fiscal ${service.name}` } : null;
   }
 
   /** Propostas aceitas antes de existir contrato ganham o seu na primeira abertura da tela. */
@@ -216,7 +245,7 @@ export class ContractService {
   }
 
   private async present(row: ContractRow) {
-    const [billing, proposal, classRows, rentals, measurements, works, progress] = await Promise.all([
+    const [billing, proposal, classRows, rentals, measurements, works, progress, retained] = await Promise.all([
       this.billing([row.id]),
       this.prisma.commercial_Proposal.findUnique({ where: { id: row.proposalId }, select: { id: true, number: true, schedule: true } }),
       this.classesOf(row),
@@ -224,6 +253,7 @@ export class ContractService {
       this.measurements.ofContract(row.id),
       this.measurements.worksOf(row),
       this.progressOf([row]),
+      this.prisma.financial_Retention.aggregate({ where: { contractId: row.id, financialRecord: { inactiveAt: null, status: { notIn: ['cancelled', 'declined', 'chargeback'] } } }, _sum: { value: true } }),
     ]);
     const work = progress.get(row.id);
     const b = billing.get(row.id);
@@ -242,7 +272,10 @@ export class ContractService {
       billingMode: row.billingMode,
       // medição de obra: o plano (frentes, mobilização, caução), os boletins e o resumo
       measurementPlan: row.measurementPlan, works,
-      retentionRates: ratesOf(row.retentionRates),
+      retentionRates: ratesOf(row.retentionRates), retentionRatesFrom: ratesFromOf(row.retentionRates),
+      // fecha a conta do contrato: recebido + retido (impostos) + caução a liberar + a receber = faturado
+      retained: round2(retained._sum.value ? Number(retained._sum.value) : 0),
+      depositHeld: round2((b?.records ?? []).filter((r) => r.id === row.depositRecordId && !PAID.includes(r.status)).reduce((sum, r) => sum + Number(r.value ?? 0), 0)),
       // avanço da obra (RDO fechado) e caução das parcelas
       workProgress: row.kind === 'servico' ? { percent: work?.percent ?? null, date: work?.date ?? null } : null,
       deposit: Number(row.depositRate) > 0 ? { rate: Number(row.depositRate), releaseDays: row.depositReleaseDays } : null,
@@ -383,7 +416,7 @@ export class ContractService {
           waitingFor: waitsEnd ? 'a conclusão do serviço'
             : waitsWork ? `a obra chegar a ${pctBr(work!.workPercent)} (${work!.workProgress === null ? 'sem RDO fechado' : `agora em ${pctBr(work!.workProgress)}`})` : null,
           ...(work ? { work } : {}), depositValue: inst.depositValue === null ? depositOf(contract, Number(inst.value)) || null : Number(inst.depositValue),
-          customerOrder: customerOrderOf(contract), retentionRates: ratesOf(contract.retentionRates),
+          customerOrder: customerOrderOf(contract), retentionRates: ratesOf(contract.retentionRates), retentionRatesFrom: ratesFromOf(contract.retentionRates),
           record: record ? {
             id: record.id, status: record.status, dueDate: iso(record.dueDate), paidAt: record.paidAt, invoiceNumber: record.invoiceNumber,
             invoiceIssuedAt: iso(record.invoiceIssuedAt), hasInvoiceFile: Boolean(record.invoiceUrl), paid,
@@ -401,7 +434,7 @@ export class ContractService {
       const base = {
         contractId: contract.id, contractNumber: contract.number, contractStatus: contract.status, kind: contract.kind, title: contract.title,
         proposal: proposalOf.get(contract.proposalId) ?? null, customer: { id: contract.customer.id, name: contract.customer.name }, customerOrder: customerOrderOf(contract),
-        retentionRates: ratesOf(contract.retentionRates), number: 1, total: 1, dueRule: 'dias_apos_nf' as ContractRow['installments'][number]['dueRule'], dueDate: null, dueDays: 30,
+        retentionRates: ratesOf(contract.retentionRates), retentionRatesFrom: ratesFromOf(contract.retentionRates), number: 1, total: 1, dueRule: 'dias_apos_nf' as ContractRow['installments'][number]['dueRule'], dueDate: null, dueDays: 30,
         suggestedDue: addDays(today(), 30), source: 'obra', rental: null,
       };
       const WAIT: Record<string, string> = { rascunho: 'o envio do boletim ao cliente', enviada: 'a aprovação do cliente', contestada: 'a revisão do boletim (contestado pelo cliente)' };
@@ -421,7 +454,7 @@ export class ContractService {
       const base = {
         contractId: contract.id, contractNumber: contract.number, contractStatus: contract.status, kind: contract.kind, title: contract.title,
         proposal: proposalOf.get(contract.proposalId) ?? null, customer: { id: contract.customer.id, name: contract.customer.name }, customerOrder: customerOrderOf(contract),
-        retentionRates: ratesOf(contract.retentionRates), number: 1, total: 1, dueRule: 'dias_apos_nf' as ContractRow['installments'][number]['dueRule'], dueDate: null, dueDays: 7, suggestedDue: addDays(today(), 7),
+        retentionRates: ratesOf(contract.retentionRates), retentionRatesFrom: ratesFromOf(contract.retentionRates), number: 1, total: 1, dueRule: 'dias_apos_nf' as ContractRow['installments'][number]['dueRule'], dueDate: null, dueDays: 7, suggestedDue: addDays(today(), 7),
       };
       for (const { rental, pending, value, open } of await this.measurements.rentalsOf(actor.companyId, contract.id)) {
         if (pending.length) {
@@ -534,6 +567,8 @@ export class ContractService {
 
     const recordIds = await this.prisma.$transaction(async (tx) => {
       const out: number[] = [];
+      // "guardar estas retenções para o contrato": o próximo faturamento já vem com elas
+      await saveContractRates(tx, id, retentions, saveRatesOf(body));
       for (const [index, installment] of chosen.entries()) {
         const invoiceValue = values[index];
         const deposit = deposits[index];

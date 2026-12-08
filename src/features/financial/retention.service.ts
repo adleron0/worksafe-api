@@ -87,6 +87,59 @@ export function ratesOf(raw: unknown): Partial<Record<RetentionTax, number>> {
   return out;
 }
 
+/**
+ * Alíquotas ainda não confirmadas: no aceite elas nascem do contrato anterior do
+ * cliente ou do serviço fiscal, e o JSON leva `_from` dizendo de onde vieram.
+ * Some quando alguém grava as alíquotas (card ou "guardar" ao faturar).
+ */
+export function ratesFromOf(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const from = (raw as Record<string, unknown>)._from;
+  return typeof from === 'string' && from.trim() ? from.trim().slice(0, 120) : null;
+}
+
+/**
+ * O que o faturamento ensina ao contrato: imposto com alíquota vira a alíquota;
+ * imposto informado só em valor (sem alíquota) não vira taxa e mantém a que já
+ * havia; imposto que não veio sai.
+ */
+export function learnedRates(current: unknown, list: RetentionInput[]): Partial<Record<RetentionTax, number>> {
+  const before = ratesOf(current);
+  const out: Partial<Record<RetentionTax, number>> = {};
+  for (const r of list) {
+    if (r.rate !== null && r.rate > 0) out[r.tax] = r.rate;
+    else if (before[r.tax]) out[r.tax] = before[r.tax];
+  }
+  return out;
+}
+
+/**
+ * `saveRates` do corpo do faturamento: `true` grava sempre (a caixa "Guardar estas
+ * retenções para o contrato"), `false` nunca; ausente, só ensina o contrato cujas
+ * alíquotas ainda não foram confirmadas (vazias ou herdadas no aceite).
+ */
+export type SaveRatesMode = 'always' | 'unconfirmed' | null;
+export function saveRatesOf(body: Record<string, unknown> | null | undefined): SaveRatesMode {
+  const raw = body?.saveRates;
+  if (raw === true || raw === 'true') return 'always';
+  if (raw === false || raw === 'false') return null;
+  return 'unconfirmed';
+}
+
+/** Grava no contrato as alíquotas que o faturamento ensinou (na mesma transação). */
+export async function saveContractRates(tx: Tx, contractId: number, list: RetentionInput[], mode: SaveRatesMode = 'always') {
+  if (!mode) return;
+  const contract = await tx.commercial_Contract.findUnique({ where: { id: contractId }, select: { retentionRates: true } });
+  if (!contract) return;
+  if (mode === 'unconfirmed') {
+    const confirmed = Object.keys(ratesOf(contract.retentionRates)).length > 0 && !ratesFromOf(contract.retentionRates);
+    // nota sem retenção não apaga a sugestão: pode ter sido esquecimento
+    if (confirmed || !list.length) return;
+  }
+  const rates = learnedRates(contract.retentionRates, list);
+  await tx.commercial_Contract.update({ where: { id: contractId }, data: { retentionRates: Object.keys(rates).length ? (rates as Prisma.InputJsonValue) : Prisma.JsonNull } });
+}
+
 /** Valida e normaliza as alíquotas padrão do contrato. */
 export function parseRates(raw: unknown): Partial<Record<RetentionTax, number>> | null {
   if (blank(raw)) return null;

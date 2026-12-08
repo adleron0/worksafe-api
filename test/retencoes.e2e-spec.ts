@@ -7,6 +7,7 @@ import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/ap
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeCourse, makeSeller } from './setup/factories';
 import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
+import { learnedRates, ratesFromOf, ratesOf, saveRatesOf } from 'src/features/financial/retention.service';
 
 /**
  * Plano 08, fase 9: retenção de impostos no faturamento.
@@ -205,5 +206,76 @@ describe('Retenção de impostos no faturamento (e2e)', () => {
     // informando a retenção, o alerta some
     await api().put(`/financial/receivables/${id}/retentions`).set(h).send({ retentions: [{ tax: 'iss', rate: 5 }] }).expect(200);
     expect((await api().get('/financial/retentions').set(h).expect(200)).body.alerts).toEqual([]);
+  });
+  it('o que o faturamento ensina ao contrato (regras puras)', () => {
+    // alíquota vira taxa; valor sem alíquota mantém a anterior; imposto ausente sai
+    expect(learnedRates({ iss: 5, inss: 11, ir: 1.5 }, [{ tax: 'iss', rate: 2, value: 10 }, { tax: 'inss', rate: null, value: 50 }])).toEqual({ iss: 2, inss: 11 });
+    expect(learnedRates(null, [{ tax: 'inss', rate: null, value: 50 }])).toEqual({});
+    // a marca de sugestão (_from) fica fora das alíquotas
+    const raw = { iss: 5, inss: 11, _from: 'do contrato CT-2026-0001' };
+    expect(ratesOf(raw)).toEqual({ iss: 5, inss: 11 });
+    expect(ratesFromOf(raw)).toBe('do contrato CT-2026-0001');
+    expect(ratesFromOf({ iss: 5 })).toBeNull();
+    expect([saveRatesOf({ saveRates: true }), saveRatesOf({ saveRates: 'false' }), saveRatesOf({})]).toEqual(['always', null, 'unconfirmed']);
+  });
+
+  it('retenções numa fonte só: o faturamento ensina o contrato e o contrato novo do cliente já nasce com elas', async () => {
+    const { h, contract, customer, company } = await contratoAceito();
+    const db = testDb();
+    expect(contract).toMatchObject({ retentionRates: {}, retentionRatesFrom: null, retained: 0 });
+    const [a, b] = contract.installments;
+    // contrato sem alíquotas: a primeira nota com retenção ensina (IR só em valor não vira alíquota)
+    await faturar(h, contract.id, a.id, { invoiceNumber: 'NF-31', retentions: [{ tax: 'iss', rate: 5 }, { tax: 'inss', rate: 11 }, { tax: 'ir', value: 100 }] }).expect(201);
+    let fresh = (await api().get(`/commercial/contracts/${contract.id}`).set(h).expect(200)).body;
+    expect(fresh).toMatchObject({ retentionRates: { iss: 5, inss: 11 }, retentionRatesFrom: null });
+    // card "Retido (impostos)": ISS 514,73 + INSS 1.132,40 + IR 100
+    expect(fresh.retained).toBe(1747.13);
+    // alíquotas confirmadas: sem "guardar", outra nota não muda nada; com "guardar", passa a valer a da nota
+    await faturar(h, contract.id, b.id, { invoiceNumber: 'NF-32', retentions: [{ tax: 'iss', rate: 2 }] }).expect(201);
+    expect((await api().get(`/commercial/contracts/${contract.id}`).set(h).expect(200)).body.retentionRates).toEqual({ iss: 5, inss: 11 });
+    await api().post(`/commercial/contracts/${contract.id}/installments/${b.id}/unbill`).set(h).expect(201);
+    await faturar(h, contract.id, b.id, { invoiceNumber: 'NF-33', saveRates: true, retentions: [{ tax: 'iss', rate: 2 }, { tax: 'inss', value: 50 }] }).expect(201);
+    fresh = (await api().get(`/commercial/contracts/${contract.id}`).set(h).expect(200)).body;
+    // INSS só em valor mantém a alíquota que havia
+    expect(fresh.retentionRates).toEqual({ iss: 2, inss: 11 });
+    // NF registrada à mão conta no "Com nota" e no saldo a notar do contrato, sem virar documento fiscal
+    const summary = (await api().get(`/fiscal/contracts/${contract.id}/summary`).set(auth(company.id, [...ALL, 'view_nfse'])).expect(200)).body;
+    expect(summary.registered.map((r: any) => [r.number, r.amount])).toEqual([['NF-31', a.value], ['NF-33', b.value]]);
+    expect(summary).toMatchObject({ invoiced: Math.round((a.value + b.value) * 100) / 100, balance: Math.round((contract.value - a.value - b.value) * 100) / 100, invoices: [] });
+    expect(await db.fiscal_Invoice.count({ where: { companyId: company.id } })).toBe(0);
+
+    // contrato novo do mesmo cliente: nasce com as alíquotas do último contrato, como sugestão
+    const options = (await api().get('/commercial/proposals/options').set(h).expect(200)).body;
+    const professionalId = options.professionals.find((p: any) => p.name === 'Alpinista N1').id;
+    const second = (await api().post('/commercial/proposals').set(h).send({
+      kind: 'servico', customerId: customer.id, title: 'Pintura', contactName: 'Maria Souza', workDays: 5,
+      sections: [{ title: 'Mão de obra', kind: 'mao_de_obra', margin: 0.26, items: [{ type: 'mao_de_obra', professionalId, quantity: 1 }] }],
+      installments: [{ percent: 1, dueRule: 'dias_apos_nf', dueDays: 28, description: 'Único' }],
+    }).expect(201)).body;
+    const sent = (await api().patch(`/commercial/proposals/status/${second.id}`).set(h).send({ status: 'enviada' }).expect(200)).body;
+    await aceitarPeloLink(sent.publicKey).expect(201);
+    const row = await db.commercial_Contract.findFirstOrThrow({ where: { proposalId: second.id } });
+    const next = (await api().get(`/commercial/contracts/${row.id}`).set(h).expect(200)).body;
+    expect(next).toMatchObject({ retentionRates: { iss: 2, inss: 11 }, retentionRatesFrom: `do contrato ${contract.number}` });
+    // sugestão confirmada pela primeira nota com retenção (sem precisar marcar "guardar")
+    await faturar(h, row.id, next.installments[0].id, { invoiceNumber: 'NF-34', retentions: [{ tax: 'iss', rate: 3 }] }).expect(201);
+    expect((await api().get(`/commercial/contracts/${row.id}`).set(h).expect(200)).body).toMatchObject({ retentionRates: { iss: 3 }, retentionRatesFrom: null });
+    expect(company.id).toBeGreaterThan(0);
+  });
+
+  it('cliente sem contrato anterior: as alíquotas nascem do serviço fiscal padrão', async () => {
+    const base = await cenario();
+    const db = testDb();
+    await db.fiscal_ServiceCode.create({ data: {
+      companyId: base.company.id, name: 'Serviços em altura', nationalCode: '070201', description: 'Serviço', issRate: 5, isDefault: true,
+      defaults: { issWithheld: true, retentions: { inss: 11 } },
+    } });
+    await aceitarPeloLink(base.proposal.publicKey).expect(201);
+    const row = await db.commercial_Contract.findFirstOrThrow({ where: { proposalId: base.proposal.id } });
+    const contract = (await api().get(`/commercial/contracts/${row.id}`).set(base.h).expect(200)).body;
+    expect(contract).toMatchObject({ retentionRates: { iss: 5, inss: 11 }, retentionRatesFrom: 'do serviço fiscal Serviços em altura' });
+    // gravar pelo card confirma (tira a marca de sugestão)
+    await api().put(`/commercial/contracts/${row.id}/retention-rates`).set(base.h).send({ rates: { iss: 5, inss: 11 } }).expect(200)
+      .then((r) => expect(r.body).toMatchObject({ retentionRates: { iss: 5, inss: 11 }, retentionRatesFrom: null }));
   });
 });
