@@ -63,6 +63,8 @@ async function noteBody(ctx: ToolContext, input: Record<string, any>, deps: Tool
     const suggested = (await api(deps).call(ctx, 'GET', 'fiscal/invoices/from-origin', { query })) as Record<string, any>;
     return {
       ...suggested,
+      // local da prestação: a cidade da obra (OS) ou do cliente que a origem sugeriu
+      ...(suggested.place?.city && suggested.place?.uf ? { placeCity: suggested.place.city, placeUf: suggested.place.uf } : {}),
       ...(positiveInt(input.empresaId) ? { entityId: Number(input.empresaId) } : {}),
       ...(input.descricao ? { description: text(input.descricao, 2000) } : {}),
       ...(input.competencia ? { competence: input.competencia } : {}),

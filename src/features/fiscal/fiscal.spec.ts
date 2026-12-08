@@ -4,8 +4,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { decryptCertificate, encryptCertificate, loadCertificate } from './certificate';
 import { buildCancelEvent, buildDps, dpsIdOf, dpsLayoutFor, DpsInput } from './dps.builder';
-import { ibgeOf, money } from './fiscal.utils';
-import { isNonIssCode, isRentalCode, serviceDefaultsOf } from './invoice.calc';
+import { cityInText, ibgeOf, money } from './fiscal.utils';
+import { isNonIssCode, isRentalCode, issIncidenceIbge, municipalCodeFor, serviceDefaultsOf } from './invoice.calc';
 import { parseNfseXml } from './nfse-xml';
 import { packXml, parseSefinResponse, unpackXml } from './sefin.client';
 import { makeTestPfx } from './test-certificate';
@@ -251,5 +251,36 @@ describe('fiscal: respostas da Sefin', () => {
   });
   it('compacta e descompacta sem perder acentuação', () => {
     expect(unpackXml(packXml('<a>Ação é ótima</a>'))).toBe('<a>Ação é ótima</a>');
+  });
+});
+
+describe('fiscal: incidência do ISS e código municipal (LC 116 art. 3º)', () => {
+  const RECIFE = '2611606';
+  const CABO = '2602902';
+  const SP = '3550308';
+
+  it('obra (07.02) é devida no local da prestação; regra geral no prestador; 17.05 no tomador', () => {
+    expect(issIncidenceIbge('070201', { placeIbge: CABO, takerIbge: SP, emitterIbge: RECIFE })).toBe(CABO);
+    expect(issIncidenceIbge('080201', { placeIbge: CABO, takerIbge: SP, emitterIbge: RECIFE })).toBe(RECIFE);
+    expect(issIncidenceIbge('170501', { placeIbge: CABO, takerIbge: SP, emitterIbge: RECIFE })).toBe(SP);
+    expect(issIncidenceIbge('170501', { placeIbge: CABO, takerIbge: null, emitterIbge: RECIFE })).toBe(CABO);
+    expect(issIncidenceIbge('070201', { placeIbge: null, emitterIbge: RECIFE })).toBe(RECIFE);
+  });
+
+  it('o 501 de Recife só vai quando o ISS é devido em Recife (como o Omie fazia)', () => {
+    expect(municipalCodeFor('501', '070201', { placeIbge: RECIFE, emitterIbge: RECIFE })).toBe('501');
+    expect(municipalCodeFor('501', '070201', { placeIbge: CABO, emitterIbge: RECIFE })).toBeNull();
+    expect(municipalCodeFor('501', '170501', { placeIbge: RECIFE, takerIbge: CABO, emitterIbge: RECIFE })).toBeNull();
+    expect(municipalCodeFor('501', '080201', { placeIbge: CABO, emitterIbge: RECIFE })).toBe('501');
+    expect(municipalCodeFor(null, '070201', { placeIbge: RECIFE, emitterIbge: RECIFE })).toBeNull();
+  });
+
+  it('acha a cidade no texto livre do local da OS', () => {
+    expect(cityInText('Amazon - Cabo de Santo Agostinho/PE')).toEqual({ city: 'Cabo de Santo Agostinho', uf: 'PE', ibge: CABO });
+    expect(cityInText('Rua A, 100, Recife - PE')).toEqual({ city: 'Recife', uf: 'PE', ibge: RECIFE });
+    expect(cityInText('Planta 2 · Recife, pe')).toEqual({ city: 'Recife', uf: 'PE', ibge: RECIFE });
+    expect(cityInText('Galpão 3 da fábrica')).toBeNull();
+    expect(cityInText('Cidade Inventada/PE')).toBeNull();
+    expect(cityInText(null)).toBeNull();
   });
 });

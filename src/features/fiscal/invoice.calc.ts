@@ -20,6 +20,43 @@ export const FEDERAL_LABEL: Record<FederalTax, string> = { inss: 'INSS', ir: 'IR
 export const isNonIssCode = (nationalCode: string) => /^99(0[2-5])\d{2}$/.test(String(nationalCode ?? '').padStart(6, '0'));
 export const isRentalCode = (nationalCode: string) => /^9904\d{2}$/.test(String(nationalCode ?? '').padStart(6, '0'));
 
+/**
+ * Itens da LC 116 em que o ISS é devido no LOCAL DA PRESTAÇÃO (art. 3º, incisos
+ * que apontam o local da obra, do imóvel, do evento etc.), no formato "IISS"
+ * (item + subitem). Fora daqui, vale a regra geral: o município do prestador.
+ */
+const ISS_AT_PLACE = new Set([
+  '0305', '0702', '0704', '0705', '0709', '0710', '0711', '0712', '0716', '0717', '0719',
+  '1101', '1102', '1104',
+  '1201', '1202', '1203', '1204', '1205', '1206', '1207', '1208', '1209', '1210', '1211', '1212', '1213', '1214', '1215', '1216', '1217',
+  '1601', '1602', '1710', '2001', '2002', '2003', '2201',
+]);
+/** Itens em que o ISS é devido no município do ESTABELECIMENTO DO TOMADOR (cessão de mão de obra, 17.05). */
+const ISS_AT_TAKER = new Set(['1705']);
+
+/**
+ * Município (IBGE) onde o ISS é devido, pela LC 116 art. 3º: local da prestação
+ * (obra, imóvel...), estabelecimento do tomador (17.05) ou, na regra geral, o do
+ * prestador. Sem o dado de que precisa, cai no local da prestação e, por último,
+ * no prestador.
+ */
+export function issIncidenceIbge(nationalCode: string, place: { placeIbge?: string | null; takerIbge?: string | null; emitterIbge: string }): string {
+  const item = String(nationalCode ?? '').padStart(6, '0').slice(0, 4);
+  if (ISS_AT_TAKER.has(item)) return place.takerIbge || place.placeIbge || place.emitterIbge;
+  if (ISS_AT_PLACE.has(item)) return place.placeIbge || place.emitterIbge;
+  return place.emitterIbge;
+}
+
+/**
+ * O código de tributação municipal (cTribMun) é da lista do município do
+ * prestador: só vai na nota quando o ISS é devido lá. Ex.: o 501 de Recife na
+ * obra (07.02) em Recife; obra em outra cidade vai sem ele.
+ */
+export function municipalCodeFor(municipalCode: string | null | undefined, nationalCode: string, place: { placeIbge?: string | null; takerIbge?: string | null; emitterIbge: string }): string | null {
+  if (!municipalCode) return null;
+  return issIncidenceIbge(nationalCode, place) === place.emitterIbge ? municipalCode : null;
+}
+
 /** Padrões gravados no serviço fiscal: a nota nova já nasce com eles. */
 export interface ServiceDefaults {
   issWithheld?: boolean;

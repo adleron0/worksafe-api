@@ -71,3 +71,22 @@ export function dateTimeBr(date = new Date()): string {
 
 export const isCpf = (doc: string) => digits(doc).length === 11;
 export const isCnpj = (doc: string) => digits(doc).length === 14;
+
+/**
+ * Acha "Cidade/UF", "Cidade - UF" ou "Cidade, UF" no texto livre do local da OS
+ * (no fim ou entre partes separadas por "·", ";", "|" ou quebra de linha) e
+ * confere na tabela do IBGE. Sem cidade reconhecida, nulo.
+ */
+export function cityInText(text: string | null | undefined): { city: string; uf: string; ibge: string } | null {
+  if (!text) return null;
+  const parts = String(text).split(/[\n;|·]+/).map((p) => p.trim()).filter(Boolean).reverse();
+  for (const part of parts) {
+    const m = part.match(/([^,/\-–]+?)\s*(?:\/|-|–|,)\s*([A-Za-z]{2})\s*\.?$/);
+    if (!m) continue;
+    const city = m[1].trim();
+    const uf = m[2].toUpperCase();
+    const ibge = ibgeOf(city, uf);
+    if (ibge) return { city, uf, ibge };
+  }
+  return null;
+}

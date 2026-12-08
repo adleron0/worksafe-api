@@ -5,7 +5,7 @@ import { WorkMeasurementService } from 'src/features/commercial/work.service';
 import { ratesOf } from 'src/features/financial/retention.service';
 import { pendingLines } from 'src/features/stock/rental.service';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { round2, todayBr } from './fiscal.utils';
+import { cityInText, ibgeOf, round2, todayBr } from './fiscal.utils';
 import { coverageUsed } from './fiscal.guards';
 import { isRentalCode, type CalcLine } from './invoice.calc';
 
@@ -301,7 +301,29 @@ export class InvoiceOriginService {
       origin: resolved.origin,
       originLabel: `${c.number} · ${resolved.label}`,
       originArea: area,
+      place: await this.placeOf(companyId, c.id, resolved.customerId),
     };
+  }
+
+  /**
+   * Cidade onde o serviço da origem foi prestado (o local da prestação da nota):
+   * o local da empresa escolhido na OS, a cidade escrita no local da OS
+   * ("Cabo de Santo Agostinho/PE", "Recife - PE") ou, sem isso, a cidade do
+   * cadastro do cliente. Nulo = a tela usa a sede do CNPJ.
+   */
+  async placeOf(companyId: number, contractId: number, customerId: number | null): Promise<{ city: string; uf: string; ibge: string; source: 'os' | 'cliente' } | null> {
+    const os = await this.prisma.service_Order.findFirst({ where: { companyId, contractId }, select: { placeId: true, location: true } });
+    if (os?.placeId) {
+      const place = await this.prisma.company_Place.findFirst({ where: { id: os.placeId, companyId }, select: { city: true, state: true } });
+      const ibge = place?.city ? ibgeOf(place.city, place.state) : null;
+      if (ibge && place?.city && place.state) return { city: place.city, uf: place.state.toUpperCase(), ibge, source: 'os' };
+    }
+    const fromText = cityInText(os?.location);
+    if (fromText) return { ...fromText, source: 'os' };
+    if (!customerId) return null;
+    const customer = await this.prisma.customer.findFirst({ where: { id: customerId, companyId }, select: { city: { select: { name: true } }, state: { select: { uf: true } } } });
+    const ibge = customer?.city?.name ? ibgeOf(customer.city.name, customer.state?.uf) : null;
+    return ibge && customer?.city && customer.state ? { city: customer.city.name, uf: customer.state.uf.toUpperCase(), ibge, source: 'cliente' } : null;
   }
 
   private async suggestSubscriptions(companyId: number, resolved: ResolvedOrigin) {

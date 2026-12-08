@@ -9,7 +9,7 @@ import { danfseFromDraft, danfseFromXml, renderDanfse } from './danfse';
 import { buildCancelEvent, buildDps, dpsLayoutFor, DpsInput } from './dps.builder';
 import { cityOfIbge, clean, digits, ibgeOf, isCnpj, isCpf, round2, todayBr, toNumber } from './fiscal.utils';
 import { pisCofinsRetentionEnded } from './simples';
-import { brl, calcInvoice, CalcResult, FEDERAL_TAXES, FederalTax, fillTemplate, isNonIssCode, isRentalCode, RetentionField, ServiceDefaults, serviceDefaultsOf } from './invoice.calc';
+import { brl, calcInvoice, CalcResult, FEDERAL_TAXES, FederalTax, fillTemplate, isNonIssCode, isRentalCode, municipalCodeFor, RetentionField, ServiceDefaults, serviceDefaultsOf } from './invoice.calc';
 import { parseEventXml, parseNfseXml } from './nfse-xml';
 import { SefinClient, SefinMessage, SefinResult, SefinTransportError } from './sefin.client';
 import { FiscalActor, FiscalSettingsService } from './settings.service';
@@ -477,7 +477,7 @@ export class FiscalInvoiceService {
         phone: taker.phone,
         address: a && a.ibge && a.cep && a.street && a.district ? { ibge: a.ibge, cep: a.cep, street: a.street, number: a.number, complement: a.complement, district: a.district } : null,
       },
-      service: { placeIbge: row.placeOfService, nationalCode: service.nationalCode, municipalCode: service.municipalCode, description: row.description, nbs: service.nbsCode },
+      service: { placeIbge: row.placeOfService, nationalCode: service.nationalCode, municipalCode: municipalCodeFor(service.municipalCode, service.nationalCode, { placeIbge: row.placeOfService, takerIbge: a?.ibge ?? null, emitterIbge }), description: row.description, nbs: service.nbsCode },
       info: { reference: extra.reference, order: extra.order, notes: extra.notes },
       values: {
         gross: calc.gross,
@@ -944,7 +944,7 @@ export class FiscalInvoiceService {
       emitter: { name: emitter.name, cnpj: emitter.cnpj, municipalRegistration: settings.municipalRegistration, address: emitter.address, cityName: emitter.cityName, uf: emitter.uf, ibge: emitter.ibge, email: emitter.email, phone: emitter.phone },
       simples: { option: settings.simplesNacional, regime: settings.simplesRegime, specialRegime: settings.specialRegime ?? 0, totalRate: settings.simplesTotalRate === null ? null : Number(settings.simplesTotalRate) },
       taker: taker ? { document: taker.document, name: taker.name, municipalRegistration: taker.municipalRegistration, email: taker.email, phone: taker.phone, address: taker.address ? { ...taker.address, ibge: taker.address.ibge ?? undefined } : null } : null,
-      service: { nationalCode: service.nationalCode, nationalLabel: service.nationalLabel, municipalCode: service.municipalCode, nbsCode: service.nbsCode },
+      service: { nationalCode: service.nationalCode, nationalLabel: service.nationalLabel, municipalCode: emitter.ibge ? municipalCodeFor(service.municipalCode, service.nationalCode, { placeIbge: row.placeOfService, takerIbge: taker?.address?.ibge ?? null, emitterIbge: emitter.ibge }) : service.municipalCode, nbsCode: service.nbsCode },
       description: row.description,
       placeOfService: row.placeOfService,
       values: {

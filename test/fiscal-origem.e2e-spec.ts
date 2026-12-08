@@ -129,6 +129,43 @@ describe('Área fiscal — nota da parcela (e2e)', () => {
     expect(again.grossValue).toBe(value);
   });
 
+  it('local da prestação vem da OS (ou do cliente) e o código municipal só vai com ISS devido na sede', async () => {
+    const { contract, h } = await cenario();
+    const db = testDb();
+    await db.fiscal_ServiceCode.updateMany({ data: { municipalCode: '501' } });
+    const [first, second] = contract.installments;
+    const q = (inst: any) => ({ kind: 'installments', contractId: contract.id, installmentIds: String(inst.id) });
+
+    // a OS nasce com o endereço do cliente no local: a cidade dele
+    const fromOs = (await api().get('/fiscal/invoices/from-origin').query(q(first)).set(h).expect(200)).body;
+    expect(fromOs.place).toMatchObject({ city: 'Recife', uf: 'PE', source: 'os' });
+
+    // sem local na OS: a cidade do cadastro do cliente
+    await db.service_Order.updateMany({ where: { contractId: contract.id }, data: { location: null } });
+    const fromCustomer = (await api().get('/fiscal/invoices/from-origin').query(q(first)).set(h).expect(200)).body;
+    expect(fromCustomer.place).toMatchObject({ city: 'Recife', uf: 'PE', ibge: '2611606', source: 'cliente' });
+
+    // com a cidade escrita no local da OS: a da obra
+    await db.service_Order.updateMany({ where: { contractId: contract.id }, data: { location: 'Planta 2 - Cabo de Santo Agostinho/PE' } });
+    const draft = (await api().get('/fiscal/invoices/from-origin').query(q(first)).set(h).expect(200)).body;
+    expect(draft.place).toMatchObject({ city: 'Cabo de Santo Agostinho', uf: 'PE', ibge: '2602902', source: 'os' });
+
+    // obra (07.02) fora de Recife: ISS devido no Cabo, sem o 501 de Recife
+    let sentXml = '';
+    nock(SEFIN).post('/nfse', (b) => { sentXml = unpackXml(b.dpsXmlGZipB64); return true; }).reply(201, { chaveAcesso: CHAVE, nfseXmlGZipB64: packXml(nfseXml(CHAVE, '61')) });
+    await api().post('/fiscal/invoices').set(h).send({ ...draft, placeCity: draft.place.city, placeUf: draft.place.uf, emit: true }).expect(201);
+    expect(sentXml).toContain('<cLocPrestacao>2602902</cLocPrestacao>');
+    expect(sentXml).not.toContain('<cTribMun>');
+
+    // obra em Recife: vai o 501
+    const chave2 = CHAVE.slice(0, -1) + (CHAVE.endsWith('1') ? '2' : '1');
+    const draft2 = (await api().get('/fiscal/invoices/from-origin').query(q(second)).set(h).expect(200)).body;
+    nock(SEFIN).post('/nfse', (b) => { sentXml = unpackXml(b.dpsXmlGZipB64); return true; }).reply(201, { chaveAcesso: chave2, nfseXmlGZipB64: packXml(nfseXml(chave2, '62')) });
+    await api().post('/fiscal/invoices').set(h).send({ ...draft2, placeCity: 'Recife', placeUf: 'PE', emit: true }).expect(201);
+    expect(sentXml).toContain('<cLocPrestacao>2611606</cLocPrestacao>');
+    expect(sentXml).toContain('<cTribMun>501</cTribMun>');
+  });
+
   it('rejeição não fatura; corrigir e reenviar fatura uma vez só', async () => {
     const { contract, h } = await cenario();
     const inst = contract.installments[1];
