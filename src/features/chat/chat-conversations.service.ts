@@ -184,7 +184,7 @@ export class ChatConversationsService {
     const customers = await this.customers(rows.map((r) => r.contact.customerId));
     const users = await this.users(rows.map((r) => r.assignedUserId));
     const counts = await this.counts(actor, access);
-    return { items: rows.map((r) => this.row(r, customers, users)), counts, seesAll: access.all };
+    return { items: rows.map((r) => this.row(r, customers, users)), counts, seesAll: access.all, wide: access.all || access.fullIds.length > 0 };
   }
 
   /** Contadores das abas. "minhas_nao_lidas" acende a bolinha da aba Minhas. */
