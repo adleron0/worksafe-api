@@ -83,20 +83,76 @@ describe('Bots de IA: economia (e2e)', () => {
     FakeProvider.script([
       () => ({ toolCalls: [{ name: 'publicar_turma', input: { turmaId: turma.id } }] }), // econômico: descartado
       () => ({ toolCalls: [{ name: 'publicar_turma', input: { turmaId: turma.id } }] }), // principal decide e chama
-      () => ({ text: 'Deixei o cartão para você confirmar.' }), // econômico escreve a resposta
+      () => ({ text: 'Deixei o cartão para você confirmar.' }), // depois de preparar, o principal escreve a resposta
     ]);
     const run = await say(company.id, conversation.id, 'publica a turma');
     expect(run.status).toBe('done');
-    expect(models()).toEqual(['fake-eco', 'fake-principal', 'fake-eco']);
+    expect(models()).toEqual(['fake-eco', 'fake-principal', 'fake-principal']);
     expect(run.steps.map((step: any) => [step.tool, step.status])).toEqual([['publicar_turma', 'pending']]);
     // a resposta descartada não entra na conversa nem no histórico
     const assistants = await db.ai_Message.findMany({ where: { conversationId: conversation.id, role: 'assistant' }, orderBy: { id: 'asc' } });
-    expect(assistants.map((message) => message.model)).toEqual(['fake-principal', 'fake-eco']);
+    expect(assistants.map((message) => message.model)).toEqual(['fake-principal', 'fake-principal']);
     expect(FakeProvider.requests[1].messages.filter((message) => message.role === 'assistant')).toHaveLength(0);
-    expect(await db.ai_Run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ primarySteps: 1, economySteps: 2, escalations: 1 });
+    expect(await db.ai_Run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ primarySteps: 2, economySteps: 1, escalations: 1 });
     // o custo da tentativa descartada também conta
     const usage = (await api().get('/ai/usage').set(auth(company.id)).expect(200)).body;
-    expect(usage.rows.find((item: any) => item.model === 'fake-eco').calls).toBe(2);
+    expect(usage.rows.find((item: any) => item.model === 'fake-eco').calls).toBe(1);
+    // ação de verdade: nada vai para a fila de ocorrências
+    expect(await db.ai_Incident.count()).toBe(0);
+  });
+
+  it('econômico que finge a ação (texto com cartão/link, sem chamar ferramenta): o principal refaz e a ocorrência fica registrada', async () => {
+    const { company, turma, conversation, db } = await cenario();
+    FakeProvider.script([
+      () => ({ text: 'Vou disparar a publicação. [Clique aqui para confirmar](/treinamentos/turmas/publicar/1)' }), // econômico finge: descartado
+      () => ({ toolCalls: [{ name: 'publicar_turma', input: { turmaId: turma.id } }] }), // principal chama de verdade
+      () => ({ text: 'O cartão está aguardando sua confirmação.' }),
+    ]);
+    const run = await say(company.id, conversation.id, 'publica a turma');
+    expect(models()).toEqual(['fake-eco', 'fake-principal', 'fake-principal']);
+    expect(run.steps.map((step: any) => [step.tool, step.status])).toEqual([['publicar_turma', 'pending']]);
+    const assistants = await db.ai_Message.findMany({ where: { conversationId: conversation.id, role: 'assistant' }, orderBy: { id: 'asc' } });
+    expect(assistants.map((message: any) => message.content.text ?? '').join(' ')).not.toMatch(/Clique aqui/);
+    const incidents = await db.ai_Incident.findMany();
+    expect(incidents.map((row) => [row.kind, row.model])).toEqual([['fake_action', 'fake-eco']]);
+    expect(incidents[0]).toMatchObject({ companyId: company.id, userId, conversationId: conversation.id, runId: run.id, origin: 'bots' });
+    expect((incidents[0].details as any).links).toEqual(['/treinamentos/turmas/publicar/1']);
+  });
+
+  it('link que nenhuma ferramenta devolveu sai do texto (fica só o rótulo); link da ferramenta continua', async () => {
+    const { company, conversation, db } = await cenario(false);
+    let real = '';
+    FakeProvider.script([
+      () => ({ toolCalls: [{ name: 'listar_turmas', input: {} }] }),
+      (req) => {
+        const fromTool = String((req.messages.find((message) => message.role === 'tool') as any).results[0].content);
+        real = fromTool.match(/\/treinamentos\/turmas\/\d+/)?.[0] ?? '';
+        return { text: `Veja [NR-35 Dezembro](${real}) e [lançar agora](/financeiro/conciliacao/lancar-extrato/3).` };
+      },
+    ]);
+    await say(company.id, conversation.id, 'turmas?');
+    expect(real).not.toBe('');
+    const last = await db.ai_Message.findFirstOrThrow({ where: { conversationId: conversation.id, role: 'assistant' }, orderBy: { id: 'desc' } });
+    const text = (last.content as any).text as string;
+    expect(text).toBe(`Veja [NR-35 Dezembro](${real}) e lançar agora.`);
+    expect((await db.ai_Incident.findMany()).map((row) => row.kind)).toEqual(['invented_link']);
+  });
+
+  it('ocorrências por trás dos panos: ferramenta inexistente e recusa, sem aviso para a pessoa', async () => {
+    const { company, conversation, db } = await cenario(false);
+    FakeProvider.script([
+      () => ({ toolCalls: [{ name: 'nao_existe', input: { x: 1 } }] }),
+      () => ({ toolCalls: [{ name: 'publicar_turma', input: { turmaId: 999999 } }] }),
+      () => ({ text: 'Não achei a turma.' }),
+    ]);
+    const run = await say(company.id, conversation.id, 'faz algo');
+    expect(run.status).toBe('done');
+    const incidents = await db.ai_Incident.findMany({ orderBy: { id: 'asc' } });
+    expect(incidents.map((row) => row.tool)).toEqual(['nao_existe', 'publicar_turma']);
+    expect(incidents[0].kind).toBe('tool_unknown');
+    expect(['tool_refused', 'tool_error']).toContain(incidents[1].kind);
+    expect((incidents[0].details as any).input).toEqual({ x: 1 });
+    expect(await db.ai_Message.count({ where: { conversationId: conversation.id, role: 'notice' } })).toBe(0);
   });
 
   it('duas recusas ou erros de ferramenta seguidos: o resto do pedido vai no principal', async () => {
@@ -250,22 +306,22 @@ describe('Bots de IA: economia (e2e)', () => {
       () => ({ toolCalls: [{ name: 'listar_turmas', input: {} }] }), // fake2 (econômico) consulta
       () => ({ toolCalls: [{ name: 'publicar_turma', input: { turmaId: turma.id } }] }), // fake2 quer publicar: descartado
       () => ({ toolCalls: [{ name: 'publicar_turma', input: { turmaId: turma.id } }] }), // fake (principal) decide
-      () => ({ text: 'Deixei o cartão.' }), // fake2 responde
+      () => ({ text: 'Deixei o cartão.' }), // depois de preparar, o principal (fake) responde
     ]);
     const run = await say(company.id, conversation.id, 'vê e publica');
     expect(run.status).toBe('done');
-    expect(FakeProvider.requests.map((req) => `${req.provider}/${req.model}`)).toEqual(['fake2/fake-eco', 'fake2/fake-eco', 'fake/fake-principal', 'fake2/fake-eco']);
+    expect(FakeProvider.requests.map((req) => `${req.provider}/${req.model}`)).toEqual(['fake2/fake-eco', 'fake2/fake-eco', 'fake/fake-principal', 'fake/fake-principal']);
     // o principal recebe o histórico do outro fornecedor convertido (sem o raw dele)...
     expect(FakeProvider.requests[2].messages.map((message) => message.role)).toEqual(['user', 'assistant', 'tool']);
     expect((FakeProvider.requests[2].messages[1] as any).toolCalls[0].name).toBe('listar_turmas');
     expect(FakeProvider.requests[2].rawSeen).toBe(0);
-    // ...e o econômico, na volta, reaproveita só o raw dele (não o do principal)
+    // ...e na resposta final o principal reaproveita só o raw dele (não o do econômico)
     expect(FakeProvider.requests[3].messages.filter((message) => message.role === 'assistant')).toHaveLength(2);
     expect(FakeProvider.requests[3].rawSeen).toBe(1);
     expect(run.steps.map((step: any) => [step.tool, step.status])).toEqual([['listar_turmas', 'ok'], ['publicar_turma', 'pending']]);
     const assistants = await db.ai_Message.findMany({ where: { conversationId: conversation.id, role: 'assistant' }, orderBy: { id: 'asc' } });
-    expect(assistants.map((message) => message.provider)).toEqual(['fake2', 'fake', 'fake2']);
-    expect(await db.ai_Run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ primarySteps: 1, economySteps: 3, escalations: 1 });
+    expect(assistants.map((message) => message.provider)).toEqual(['fake2', 'fake', 'fake']);
+    expect(await db.ai_Run.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ primarySteps: 2, economySteps: 2, escalations: 1 });
   });
 
   it('econômico sem chave: usa o principal e a tela avisa', async () => {
