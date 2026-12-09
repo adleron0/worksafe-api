@@ -21,12 +21,16 @@ import { ChatTranscribeService } from './chat-transcribe.service';
 import { CloudProvider } from './providers/cloud.provider';
 import { ChatSectorsService } from './chat-sectors.service';
 import { ChatTicketsService } from './chat-tickets.service';
+import { ChatFlowService } from './chat-flow.service';
+import { ChatQueueService } from './chat-queue.service';
+import { ChatClassifierService } from './chat-classifier.service';
+import { ChatSupervisionService } from './chat-supervision.service';
 
 /** Conversas: WhatsApp (Evolution) e Instagram Direct na caixa de entrada, em tempo real. */
 @Module({
   imports: [PrivateStorageModule, BotsAiModule, CommercialModule],
   controllers: [ChatController],
-  providers: [ChatSectorsService, ChatTicketsService, EvolutionProvider, CloudProvider, ChatCloudService, ChatTranscribeService, ChatEventsService, ChatBotService, ChatActionsService, ChatCustomerService, ChatLibraryService, ChatMediaService, ChatInstagramService, ChatChannelsService, ChatInboundService, ChatSendService, ChatConversationsService, ChatMetricsService],
+  providers: [ChatSectorsService, ChatTicketsService, ChatQueueService, ChatClassifierService, ChatFlowService, ChatSupervisionService, EvolutionProvider, CloudProvider, ChatCloudService, ChatTranscribeService, ChatEventsService, ChatBotService, ChatActionsService, ChatCustomerService, ChatLibraryService, ChatMediaService, ChatInstagramService, ChatChannelsService, ChatInboundService, ChatSendService, ChatConversationsService, ChatMetricsService],
   exports: [ChatSectorsService, ChatChannelsService, ChatConversationsService, ChatSendService, ChatEventsService],
 })
 export class ChatModule {}

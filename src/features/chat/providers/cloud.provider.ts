@@ -19,6 +19,10 @@ export interface CloudConfig {
   verifyToken: string;
 }
 
+/** Modelo aprovado para mandar (nome, idioma e os valores das variáveis do corpo, na ordem). */
+export interface CloudTemplateSend { name: string; language: string; params: string[] }
+export interface CloudTemplate { name: string; language: string; category: string; status: string; body: string; params: number; header: string | null; footer: string | null }
+
 export const CLOUD_GRAPH = () => (process.env.WHATSAPP_CLOUD_GRAPH_URL || 'https://graph.facebook.com/v21.0').replace(/\/+$/, '');
 
 @Injectable()
@@ -67,6 +71,38 @@ export class CloudProvider {
 
   sendText(cfg: CloudConfig, to: string, text: string): Promise<SendResult> {
     return this.post(cfg, { to, type: 'text', text: { body: text, preview_url: /https?:\/\//.test(text) } }, 'enviar a mensagem');
+  }
+
+  /** Menu como botões (até 3) ou lista (até 10 linhas). */
+  sendInteractive(cfg: CloudConfig, to: string, menu: { kind: 'buttons' | 'list'; body: string; button?: string; rows: { id: string; title: string; description?: string }[] }): Promise<SendResult> {
+    const body = { text: menu.body.slice(0, 1024) };
+    const interactive = menu.kind === 'buttons'
+      ? { type: 'button', body, action: { buttons: menu.rows.slice(0, 3).map((r) => ({ type: 'reply', reply: { id: r.id, title: r.title.slice(0, 20) } })) } }
+      : { type: 'list', body, action: { button: (menu.button || 'Ver opções').slice(0, 20), sections: [{ title: 'Opções', rows: menu.rows.slice(0, 10).map((r) => ({ id: r.id, title: r.title.slice(0, 24), ...(r.description ? { description: r.description.slice(0, 72) } : {}) })) }] } };
+    return this.post(cfg, { to, type: 'interactive', interactive }, 'enviar o menu');
+  }
+
+  /** Modelos da conta (WABA). Só os aprovados podem ser mandados. */
+  async templates(cfg: CloudConfig): Promise<CloudTemplate[]> {
+    if (!cfg.wabaId) throw new ProviderError('WhatsApp oficial: informe o ID da conta do WhatsApp Business (WABA) na configuração do número para usar os modelos.');
+    try {
+      const { data } = await axios.get(`${CLOUD_GRAPH()}/${encodeURIComponent(cfg.wabaId)}/message_templates`, { params: { fields: 'name,language,status,category,components', limit: 200 }, headers: this.headers(cfg), timeout: 20000 });
+      return (Array.isArray(data?.data) ? data.data : []).map((t: any) => {
+        const parts = Array.isArray(t.components) ? t.components : [];
+        const body = String(parts.find((c: any) => c.type === 'BODY')?.text ?? '');
+        const header = parts.find((c: any) => c.type === 'HEADER' && c.format === 'TEXT')?.text ?? null;
+        const footer = parts.find((c: any) => c.type === 'FOOTER')?.text ?? null;
+        const params = new Set((body.match(/\{\{\s*(\d+)\s*\}\}/g) ?? []).map((m) => m.replace(/\D/g, ''))).size;
+        return { name: String(t.name), language: String(t.language), category: String(t.category ?? ''), status: String(t.status ?? ''), body, params, header, footer };
+      });
+    } catch (error) {
+      this.fail(error, 'listar os modelos');
+    }
+  }
+
+  sendTemplate(cfg: CloudConfig, to: string, tpl: CloudTemplateSend): Promise<SendResult> {
+    const components = tpl.params.length ? [{ type: 'body', parameters: tpl.params.map((text) => ({ type: 'text', text: String(text).slice(0, 1024) })) }] : [];
+    return this.post(cfg, { to, type: 'template', template: { name: tpl.name, language: { code: tpl.language }, ...(components.length ? { components } : {}) } }, 'enviar o modelo');
   }
 
   /** Sobe o arquivo para a Meta e manda pelo id. */

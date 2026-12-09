@@ -18,6 +18,8 @@ import { ChatLibraryService } from './chat-library.service';
 import { ChatBotService } from './chat-bot.service';
 import { CloudProvider, cloudConfigOf } from './providers/cloud.provider';
 import { ChatPort, ToolDeps } from 'src/features/ai/tools/tool.deps';
+import { ChatFlowService } from './chat-flow.service';
+import { ChatQueueService } from './chat-queue.service';
 import { ToolContext, ToolRefusal } from 'src/features/ai/tools/tool.types';
 
 const PAGE = 60;
@@ -41,6 +43,8 @@ export class ChatConversationsService {
     private readonly deps: ToolDeps,
     private readonly sectors: ChatSectorsService,
     private readonly tickets: ChatTicketsService,
+    private readonly flow: ChatFlowService,
+    private readonly queueService: ChatQueueService,
   ) {}
 
   /** Ferramentas do MCP e da área de Bots (com as permissões de quem conectou). */
@@ -90,7 +94,7 @@ export class ChatConversationsService {
     });
   }
 
-  private static SECTOR = { sector: { select: { id: true, name: true, color: true } } };
+  private static SECTOR = { sector: { select: { id: true, name: true, color: true, waitGoalMin: true } } };
   private static TAGS = { tags: { where: { tag: { inactiveAt: null } }, select: { tag: { select: { id: true, name: true, color: true } } }, orderBy: { createdAt: 'asc' as const } } };
 
   private changed(conversation: { companyId: number; channelId: number; id: number; assignedUserId?: number | null }, kind: 'message' | 'conversation' = 'conversation') {
@@ -184,7 +188,14 @@ export class ChatConversationsService {
     const customers = await this.customers(rows.map((r) => r.contact.customerId));
     const users = await this.users(rows.map((r) => r.assignedUserId));
     const counts = await this.counts(actor, access);
-    return { items: rows.map((r) => this.row(r, customers, users)), counts, seesAll: access.all, wide: access.all || access.fullIds.length > 0 };
+    // desde quando cada uma espera na fila (atendimento aberto sem dono)
+    const ticketIds = rows.filter((r) => !r.assignedUserId && r.ticketId).map((r) => r.ticketId!);
+    const waits = ticketIds.length ? await this.prisma.chat_Ticket.findMany({ where: { id: { in: ticketIds }, status: 'fila', endedAt: null }, select: { id: true, startedAt: true } }) : [];
+    const since = new Map(waits.map((t) => [t.id, t.startedAt]));
+    return {
+      items: rows.map((r) => ({ ...this.row(r, customers, users), waitingSince: r.ticketId ? since.get(r.ticketId) ?? null : null })),
+      counts, seesAll: access.all, wide: access.all || access.fullIds.length > 0,
+    };
   }
 
   /** Contadores das abas. "minhas_nao_lidas" acende a bolinha da aba Minhas. */
@@ -264,7 +275,9 @@ export class ChatConversationsService {
       channel: { id: channel.id, name: channel.name, color: channel.color, type: channel.type, status: channel.status, phone: channel.phone, sectorId: channel.sectorId, botMode: channel.botMode, defaultBotId: channel.defaultBotId },
       /** atendimento aberto agora (protocolo) */
       ticket: conversation.ticketId ? await this.prisma.chat_Ticket.findUnique({ where: { id: conversation.ticketId }, select: { id: true, status: true, origin: true, startedAt: true } }) : null,
-      replyUntil: instagram ? await this.instagram.replyUntil(id) : null,
+      replyUntil: instagram ? await this.instagram.replyUntil(id) : conversation.channel.provider === 'cloud' ? await this.cloudWindow(id) : null,
+      /** na trilha de entrada agora (menu, perguntas, IA) */
+      trail: before ? null : await this.flow.sessionOf(id),
       /** bot no controle desta conversa (passar para bot / atende) */
       bot: conversation.botId ? await this.prisma.ai_Bot.findUnique({ where: { id: conversation.botId }, select: { id: true, name: true, persona: true, avatar: true } }) : null,
       /** rascunho do bot esperando alguém enviar, editar ou descartar */
@@ -310,6 +323,12 @@ export class ChatConversationsService {
   /** Quem responde uma conversa sem dono passa a ser o dono (e conta a 1ª resposta do atendimento). */
   private async claim(actor: ChatActor, conversation: { id: number; companyId: number; channelId: number; assignedUserId: number | null; sectorId: number | null; ticketId: number | null }) {
     let ticketId = conversation.ticketId;
+    // uma pessoa respondeu quem estava na trilha: a trilha para e a conversa fica com ela (no setor de saída da trilha)
+    if (await this.flow.cancel(conversation.id) && !conversation.sectorId) {
+      const channel = await this.prisma.chat_Channel.findUnique({ where: { id: conversation.channelId }, select: { sectorId: true } });
+      conversation = { ...conversation, sectorId: channel?.sectorId ?? (await this.sectors.fallback(conversation.companyId)) };
+      await this.prisma.chat_Conversation.update({ where: { id: conversation.id }, data: { sectorId: conversation.sectorId } });
+    }
     if (!conversation.assignedUserId) {
       await this.prisma.chat_Conversation.update({ where: { id: conversation.id }, data: { assignedUserId: actor.userId, status: 'aberta' } });
       ticketId = (await this.tickets.moved(conversation, { sectorId: conversation.sectorId, assignedUserId: actor.userId }, actor.userId)).id;
@@ -474,6 +493,7 @@ export class ChatConversationsService {
         notes.push(`Não deu para avisar o cliente: ${(error as Error).message}`);
       }
     }
+    if (movedSector || movedOwner || body.status === 'resolvida') await this.flow.cancel(id);
     const saved = await this.prisma.chat_Conversation.update({ where: { id }, data });
     if (resolved) await this.tickets.resolve(conversation, actor.userId);
     else if (reopened) await this.tickets.open(conversation, 'volta', { sectorId, assignedUserId }, actor.userId);
@@ -487,6 +507,12 @@ export class ChatConversationsService {
     }
     this.changed(saved);
     if (conversation.assignedUserId && conversation.assignedUserId !== saved.assignedUserId) this.changed(conversation);
+    // entrou na fila de um setor automático: distribui; quem largou conversa abre vaga para a fila
+    if (movedSector && !assignedUserId && !resolved) await this.queueService.entered(id, { silent: true });
+    if ((resolved || (movedOwner && conversation.assignedUserId)) && conversation.assignedUserId) {
+      const teams = await this.prisma.chat_SectorMember.findMany({ where: { userId: conversation.assignedUserId }, select: { sectorId: true } });
+      if (teams.length) await this.queueService.distributePending(teams.map((t) => t.sectorId));
+    }
     try {
       return await this.get(actor, id);
     } catch (error) {
@@ -587,14 +613,74 @@ export class ChatConversationsService {
       await this.send.enqueue({ channel, conversationId: conversation.id, contact, text: String(body.text), userId: actor.userId, confirmedNew: body.confirmedNew === true });
     }
     const wasResolved = conversation.status === 'resolvida';
+    await this.flow.cancel(conversation.id);
     // conversa resolvida volta com quem puxou; aberta continua com quem já atende
     const owner = wasResolved ? actor.userId : conversation.assignedUserId ?? actor.userId;
-    const sectorId = conversation.sectorId ?? channel.sectorId;
+    const sectorId = conversation.sectorId ?? channel.sectorId ?? (await this.sectors.fallback(actor.companyId));
     await this.prisma.chat_Conversation.update({ where: { id: conversation.id }, data: { assignedUserId: owner, status: 'aberta', resolvedAt: null, sectorId } });
     if (wasResolved || !conversation.ticketId) await this.tickets.open({ ...conversation, ticketId: wasResolved ? null : conversation.ticketId }, 'inicio', { sectorId, assignedUserId: owner }, actor.userId);
     else await this.tickets.moved({ ...conversation, sectorId }, { sectorId, assignedUserId: owner }, actor.userId);
     this.changed({ ...conversation, assignedUserId: owner });
     return { id: conversation.id };
+  }
+
+  /** WhatsApp oficial: mensagem livre até 24 h depois da última do cliente. */
+  private async cloudWindow(conversationId: number) {
+    const last = await this.prisma.chat_Message.findFirst({ where: { conversationId, direction: 'in' }, orderBy: { id: 'desc' }, select: { sentAt: true } });
+    return last ? new Date(last.sentAt.getTime() + 24 * 3600000) : null;
+  }
+
+  /**
+   * "Pegar a próxima": a conversa que espera há mais tempo na fila dos setores
+   * da pessoa passa a ser dela. Devolve o id (ou null se ninguém espera).
+   */
+  async takeNext(actor: ChatActor) {
+    this.assertReply(actor);
+    const access = await this.sectors.access(actor);
+    const where: Prisma.Chat_ConversationWhereInput = { AND: [await this.scope(actor, access), { status: { not: 'resolvida' } }, this.queue(access)] };
+    for (let tries = 0; tries < 5; tries++) {
+      const next = await this.prisma.chat_Conversation.findFirst({ where, orderBy: [{ lastMessageAt: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }] });
+      if (!next) return { id: null };
+      const done = await this.prisma.chat_Conversation.updateMany({ where: { id: next.id, assignedUserId: null }, data: { assignedUserId: actor.userId, botId: null, status: 'aberta' } });
+      if (!done.count) continue; // outra pessoa pegou junto: tenta a seguinte
+      await this.tickets.moved(next, { sectorId: next.sectorId, assignedUserId: actor.userId }, actor.userId);
+      await this.prisma.chat_Message.create({ data: { companyId: actor.companyId, channelId: next.channelId, conversationId: next.id, direction: 'note', type: 'event', text: 'Pegou da fila', status: 'sent', origin: 'system', sentByUserId: actor.userId } });
+      this.changed({ ...next, assignedUserId: actor.userId });
+      return { id: next.id };
+    }
+    return { id: null };
+  }
+
+  /** Modelos aprovados do número (WhatsApp oficial), para retomar depois das 24 h. */
+  async templates(actor: ChatActor, channelId: number) {
+    this.assertReply(actor);
+    const channel = await this.prisma.chat_Channel.findFirst({ where: { id: channelId, companyId: actor.companyId, active: true } });
+    if (!channel) throw new NotFoundException('Número não encontrado');
+    const cfg = channel.provider === 'cloud' ? cloudConfigOf(channel) : null;
+    if (!cfg) return { templates: [] };
+    try {
+      return { templates: (await this.cloud.templates(cfg)).filter((t) => t.status === 'APPROVED') };
+    } catch (error) {
+      throw new BadRequestException((error as Error).message);
+    }
+  }
+
+  /** Manda um modelo aprovado (fora da janela de 24 h ou para puxar a conversa). */
+  async sendTemplate(actor: ChatActor, id: number, body: { name?: unknown; language?: unknown; params?: unknown }) {
+    this.assertReply(actor);
+    const conversation = await this.load(actor, id);
+    if (conversation.channel.provider !== 'cloud') throw new BadRequestException('Modelos aprovados só existem no WhatsApp oficial.');
+    const { templates } = await this.templates(actor, conversation.channelId);
+    const template = templates.find((t) => t.name === String(body.name ?? '') && t.language === String(body.language ?? ''));
+    if (!template) throw new BadRequestException('Modelo não encontrado ou ainda não aprovado pela Meta.');
+    const params = (Array.isArray(body.params) ? body.params : []).map((p) => String(p ?? '').trim()).slice(0, template.params);
+    if (params.length < template.params || params.some((p) => !p)) throw new BadRequestException('Preencha todas as variáveis do modelo.');
+    const text = template.body.replace(/\{\{\s*(\d+)\s*\}\}/g, (_m, n) => params[Number(n) - 1] ?? '');
+    await this.flow.cancel(id);
+    const message = await this.send.enqueue({ channel: conversation.channel, conversationId: id, contact: conversation.contact, text, userId: actor.userId, confirmedNew: true, template: { name: template.name, language: template.language, params } });
+    await this.bot.onHumanReply(id, actor.userId);
+    await this.claim(actor, conversation);
+    return this.prisma.chat_Message.findUnique({ where: { id: message.id } });
   }
 
   async unread(actor: ChatActor) {

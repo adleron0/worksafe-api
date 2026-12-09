@@ -16,6 +16,7 @@ import { chatHooks } from './chat.hooks';
 import { normalizeSettings, outOfHours, previewOf } from './chat.settings';
 import { ChatSectorsService } from './chat-sectors.service';
 import { ChatTicketsService } from './chat-tickets.service';
+import { sectorClosed } from './chat-queue.service';
 
 /**
  * Bots nas Conversas (WhatsApp e Instagram). O modo vem do número (Chat_Channel.botMode):
@@ -143,12 +144,27 @@ export class ChatBotService implements OnModuleInit {
     const channel = conversation.channel;
     const settings = normalizeSettings(channel.settings);
     if (conversation.botId) return { mode: 'atende', botId: conversation.botId };
+    const trail = channel.entry === 'trilha';
+    // ainda na trilha de entrada: quem responde é a trilha
+    if (trail && conversation.sectorId == null) return null;
+    // bot do setor (depois da triagem) vale mais que o do número
+    const sector = conversation.sectorId ? await this.prisma.chat_Sector.findUnique({ where: { id: conversation.sectorId } }) : null;
+    if (sector?.botId && sector.botMode !== 'desligado' && !sector.inactiveAt) {
+      if (sectorClosed(sector)) return sector.botOutOfHours && !conversation.assignedUserId ? { mode: 'atende', botId: sector.botId } : null;
+      if (sector.botMode === 'sugere') return { mode: 'sugere', botId: sector.botId };
+      return conversation.assignedUserId ? null : { mode: 'atende', botId: sector.botId };
+    }
+    if (sector?.botId && sector.botOutOfHours && !sector.inactiveAt && sectorClosed(sector)) {
+      return conversation.assignedUserId ? null : { mode: 'atende', botId: sector.botId };
+    }
     if (!channel.defaultBotId) return null;
     if (settings.horario.enabled && outOfHours(settings)) {
       // fora do horário: o bot assume (se ligado) só onde ninguém está atendendo
       return settings.bot.foraDoHorario && !conversation.assignedUserId ? { mode: 'atende', botId: channel.defaultBotId } : null;
     }
     if (channel.botMode === 'sugere') return { mode: 'sugere', botId: channel.defaultBotId };
+    // número com trilha: a triagem é da trilha; o bot do número só sugere
+    if (trail) return null;
     if (conversation.assignedUserId) return null;
     if (channel.botMode === 'triagem') {
       // só no começo: ninguém da empresa respondeu ainda nas últimas 12 h
@@ -356,6 +372,8 @@ export class ChatBotService implements OnModuleInit {
     const where = sector ? ` para ${sector.name}` : '';
     const text = `${name} passou a conversa${where}. ${input.resumo ?? ''}${input.motivo ? ` (motivo: ${input.motivo})` : ''}`.trim();
     await this.note(conversation, text, bot?.id ?? null);
+    // na fila do setor: distribuição (rodízio/menos ocupado) e avisos
+    if (moved || !conversation.assignedUserId) await chatHooks.sectorEntered?.(conversation.id);
     return sector;
   }
 

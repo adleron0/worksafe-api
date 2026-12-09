@@ -19,6 +19,9 @@ import { ChatMetricsService } from './chat-metrics.service';
 import { ChatCloudService } from './chat-cloud.service';
 import { ChatTranscribeService } from './chat-transcribe.service';
 import { ChatSectorsService } from './chat-sectors.service';
+import { ChatFlowService } from './chat-flow.service';
+import { ChatQueueService } from './chat-queue.service';
+import { ChatSupervisionService } from './chat-supervision.service';
 
 type Json = Record<string, any>;
 
@@ -43,6 +46,9 @@ export class ChatController {
     private readonly actions: ChatActionsService,
     private readonly bots: ChatBotService,
     private readonly sectors: ChatSectorsService,
+    private readonly flows: ChatFlowService,
+    private readonly queue: ChatQueueService,
+    private readonly supervision: ChatSupervisionService,
   ) {}
 
   private seeing(req: Request) {
@@ -89,6 +95,54 @@ export class ChatController {
 
   @Delete('sectors/:id')
   sectorRemove(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.sectors.remove(this.seeing(req), id); }
+
+  // ---------------------------------------------------------------- trilhas de entrada
+
+  @Get('flows')
+  flowsList(@Req() req: Request) { return this.flows.list(this.seeing(req)); }
+
+  @Post('flows')
+  flowCreate(@Req() req: Request, @Body() body: Json) { return this.flows.create(this.seeing(req), body ?? {}); }
+
+  @Get('flows/:id')
+  flowGet(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.flows.get(this.seeing(req), id); }
+
+  @Patch('flows/:id')
+  flowUpdate(@Req() req: Request, @Param('id', ParseIntPipe) id: number, @Body() body: Json) { return this.flows.update(this.seeing(req), id, body ?? {}); }
+
+  @Post('flows/:id/publish') @HttpCode(200)
+  flowPublish(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.flows.publish(this.seeing(req), id); }
+
+  @Delete('flows/:id')
+  flowRemove(@Req() req: Request, @Param('id', ParseIntPipe) id: number) { return this.flows.remove(this.seeing(req), id); }
+
+  /** Simulador: testa a trilha digitando como se fosse o cliente (não grava nem envia nada). */
+  @Post('flows/:id/simulate') @HttpCode(200)
+  flowSimulate(@Req() req: Request, @Param('id', ParseIntPipe) id: number, @Body() body: Json) {
+    const actor = this.seeing(req);
+    if (!actor.permissions.includes('canais_conversas')) throw new ForbiddenException('Você não tem permissão para configurar as trilhas.');
+    return this.flows.simulate(actor, id, body ?? {});
+  }
+
+  // ---------------------------------------------------------------- fila e presença
+
+  @Get('presence')
+  presence(@Req() req: Request) { return this.queue.presence(this.seeing(req)); }
+
+  @Put('presence')
+  setPresence(@Req() req: Request, @Body() body: Json) { return this.queue.setPresence(this.seeing(req), body?.available !== false); }
+
+  /** "Pegar a próxima" da fila dos meus setores. */
+  @Post('queue/next') @HttpCode(200)
+  queueNext(@Req() req: Request) { return this.conversations.takeNext(this.seeing(req)); }
+
+  // ---------------------------------------------------------------- supervisão
+
+  @Get('supervision')
+  supervisionPanel(@Req() req: Request) { return this.supervision.panel(this.seeing(req)); }
+
+  @Get('supervision/metrics')
+  supervisionMetrics(@Req() req: Request, @Query('days') days?: string) { return this.supervision.metrics(this.seeing(req), days); }
 
   /** Escritório dos bots: clientes esperando resposta (recepção). */
   @Get('visitors')
@@ -157,6 +211,13 @@ export class ChatController {
   get(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Query('before') before?: string) {
     return this.conversations.get(this.seeing(req), id, before ? Number(before) : undefined);
   }
+
+  /** WhatsApp oficial: modelos aprovados do número (para retomar depois das 24 h). */
+  @Get('channels/:id/templates')
+  templates(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.conversations.templates(this.seeing(req), id); }
+
+  @Post('conversations/:id/template') @HttpCode(200)
+  sendTemplate(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.conversations.sendTemplate(this.seeing(req), id, body ?? {}); }
 
   /** Por onde a conversa passou (atendimentos com protocolo, setor e quem atendeu). */
   @Get('conversations/:id/tickets')

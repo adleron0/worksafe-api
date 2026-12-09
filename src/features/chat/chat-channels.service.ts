@@ -30,12 +30,13 @@ export class ChatChannelsService {
   }
 
   async meta(companyId: number) {
-    const [bots, users, sectors] = await Promise.all([
+    const [bots, users, sectors, flows] = await Promise.all([
       this.prisma.ai_Bot.findMany({ where: { companyId, active: true } as any, select: { id: true, name: true, persona: true, role: true, avatar: true, key: true }, orderBy: { name: 'asc' } }).catch(() => []),
       this.prisma.user.findMany({ where: { companyId, active: true } as any, select: { id: true, name: true, imageUrl: true } as any, orderBy: { name: 'asc' } }).catch(() => []),
       this.sectors.options(companyId),
+      this.prisma.chat_Flow.findMany({ where: { companyId, inactiveAt: null }, select: { id: true, name: true, version: true }, orderBy: { id: 'asc' } }),
     ]);
-    return { sectors, botModes: BOT_MODES, terms: TERMS, defaults: normalizeSettings({}), bots, users, serverReady: this.provider.ready(), tagColors: TAG_COLORS };
+    return { flows: flows.map((f) => ({ id: f.id, name: f.name, published: f.version > 0 })), sectors, botModes: BOT_MODES, terms: TERMS, defaults: normalizeSettings({}), bots, users, serverReady: this.provider.ready(), tagColors: TAG_COLORS };
   }
 
   private async load(companyId: number, id: number) {
@@ -121,6 +122,11 @@ export class ChatChannelsService {
       data.botMode = body.botMode;
     }
     if (body.defaultBotId !== undefined) data.defaultBotId = body.defaultBotId ? Number(body.defaultBotId) : null;
+    if (body.entry !== undefined) {
+      if (!['direto', 'trilha'].includes(String(body.entry))) throw new BadRequestException('Entrada inválida');
+      data.entry = String(body.entry);
+    }
+    if (body.flowId !== undefined) data.flowId = body.flowId ? Number(body.flowId) : null;
     if (body.color !== undefined) data.color = /^#[0-9a-f]{6}$/i.test(String(body.color)) ? String(body.color) : null;
     if (body.settings !== undefined) data.settings = normalizeSettings(body.settings) as any;
     if (body.historyDays !== undefined) data.historyDays = Math.min(90, Math.max(0, Math.round(Number(body.historyDays) || 0)));
@@ -149,10 +155,22 @@ export class ChatChannelsService {
     return { ...body, sectorId: sector.id };
   }
 
+  /** Entrada pela trilha: precisa de uma trilha publicada da empresa. */
+  private async assertEntry(companyId: number, data: Record<string, unknown>, current?: { entry: string; flowId: number | null }) {
+    const entry = (data.entry ?? current?.entry ?? 'direto') as string;
+    const flowId = (data.flowId !== undefined ? data.flowId : current?.flowId ?? null) as number | null;
+    if (entry !== 'trilha') return;
+    if (!flowId) throw new BadRequestException('Escolha a trilha de entrada do número.');
+    const flow = await this.prisma.chat_Flow.findFirst({ where: { id: flowId, companyId, inactiveAt: null } });
+    if (!flow) throw new BadRequestException('Trilha não encontrada.');
+    if (!flow.published) throw new BadRequestException('Publique a trilha antes de usar num número.');
+  }
+
   async create(actor: ChatActor, body: Record<string, unknown>) {
     body = await this.sectorKey(actor.companyId, body);
     const data = this.clean(body, false);
     await this.assertBot(actor.companyId, data.defaultBotId);
+    await this.assertEntry(actor.companyId, data);
     if (data.sectorId) await this.sectors.assert(actor.companyId, data.sectorId);
     else data.sectorId = await this.sectors.fallback(actor.companyId);
     const count = await this.prisma.chat_Channel.count({ where: { companyId: actor.companyId } });
@@ -168,6 +186,7 @@ export class ChatChannelsService {
     body = await this.sectorKey(actor.companyId, body);
     const data = this.clean(body, true);
     await this.assertBot(actor.companyId, data.defaultBotId);
+    await this.assertEntry(actor.companyId, data, current);
     if (data.sectorId) await this.sectors.assert(actor.companyId, data.sectorId);
     await this.prisma.chat_Channel.update({ where: { id }, data: data as any });
     if (body.memberIds !== undefined) await this.saveMembers(actor.companyId, id, body.memberIds);

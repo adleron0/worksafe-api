@@ -1,7 +1,8 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { normalizeText } from './chat.settings';
+import { normalizeSettings, normalizeText } from './chat.settings';
+import { sanitizeDoc, sectorsOf } from './chat-flow.engine';
 
 export interface SectorActor { userId: number; companyId: number; permissions: string[] }
 
@@ -25,6 +26,13 @@ export const DEFAULT_SECTORS = [
 ];
 
 const ROLES = ['atende', 'responsavel'];
+const DISTRIBUTIONS = ['manual', 'rodizio', 'menos_ocupado'];
+const SECTOR_BOT_MODES = ['desligado', 'sugere', 'atende'];
+const goal = (value: unknown) => {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 24 * 60) : null;
+};
 const slug = (value: string) => normalizeText(value).replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'setor';
 
 /** Setores de atendimento: cadastro, equipe e a regra de quem vê cada conversa. */
@@ -127,6 +135,8 @@ export class ChatSectorsService {
     const userById = new Map(users.map((u) => [u.id, u]));
     return rows.map((r) => ({
       id: r.id, key: r.key, name: r.name, color: r.color, teamSeesAll: r.teamSeesAll, order: r.order,
+      hours: normalizeSettings({ horario: r.hours ?? {} }).horario, botId: r.botId, botMode: r.botMode, botOutOfHours: r.botOutOfHours,
+      distribution: r.distribution, maxPerAgent: r.maxPerAgent, announcePosition: r.announcePosition, waitGoalMin: r.waitGoalMin, replyGoalMin: r.replyGoalMin,
       members: r.members.map((m) => ({ userId: m.userId, role: m.role, name: userById.get(m.userId)?.name ?? 'Usuário', imageUrl: userById.get(m.userId)?.imageUrl ?? null })).sort((a, b) => a.name.localeCompare(b.name)),
       channels: channels.filter((c) => c.sectorId === r.id).map((c) => ({ id: c.id, name: c.name })),
       open: open.find((o) => o.sectorId === r.id)?._count ?? 0,
@@ -158,7 +168,24 @@ export class ChatSectorsService {
       const valid = await this.prisma.user.count({ where: { id: { in: [...team.keys()] }, companyId: actor.companyId } });
       if (valid !== team.size) throw new BadRequestException('Alguém da equipe não foi encontrado.');
     }
-    return { name, color, teamSeesAll: body.teamSeesAll === true, team };
+    const distribution = DISTRIBUTIONS.includes(String(body.distribution)) ? String(body.distribution) : 'manual';
+    const botMode = SECTOR_BOT_MODES.includes(String(body.botMode)) ? String(body.botMode) : 'desligado';
+    const botId = body.botId ? Number(body.botId) : null;
+    if (botId) {
+      const bot = await this.prisma.ai_Bot.findFirst({ where: { id: botId, companyId: actor.companyId } });
+      if (!bot) throw new BadRequestException('Bot não encontrado.');
+    }
+    if (botMode !== 'desligado' && !botId) throw new BadRequestException('Escolha o bot do setor (ou desligue o bot).');
+    const maxPerAgent = goal(body.maxPerAgent);
+    return {
+      name, color, teamSeesAll: body.teamSeesAll === true, team,
+      extra: {
+        hours: body.hours ? (normalizeSettings({ horario: body.hours }).horario as any) : Prisma.DbNull,
+        botId, botMode, botOutOfHours: body.botOutOfHours === true && !!botId,
+        distribution, maxPerAgent: maxPerAgent ? Math.min(maxPerAgent, 100) : null, announcePosition: body.announcePosition === true,
+        waitGoalMin: goal(body.waitGoalMin), replyGoalMin: goal(body.replyGoalMin),
+      },
+    };
   }
 
   private async saveTeam(sectorId: number, team: Map<number, string>) {
@@ -176,7 +203,7 @@ export class ChatSectorsService {
     // código único na empresa (inclusive entre os inativos)
     for (let i = 2; await this.prisma.chat_Sector.findFirst({ where: { companyId: actor.companyId, key } }); i++) key = `${slug(data.name).slice(0, 36)}_${i}`;
     const last = await this.prisma.chat_Sector.aggregate({ where: { companyId: actor.companyId }, _max: { order: true } });
-    const sector = await this.prisma.chat_Sector.create({ data: { companyId: actor.companyId, key, name: data.name, color: data.color, teamSeesAll: data.teamSeesAll, order: (last._max.order ?? 0) + 1 } });
+    const sector = await this.prisma.chat_Sector.create({ data: { companyId: actor.companyId, key, name: data.name, color: data.color, teamSeesAll: data.teamSeesAll, order: (last._max.order ?? 0) + 1, ...data.extra } });
     await this.saveTeam(sector.id, data.team);
     return this.get(actor, sector.id);
   }
@@ -184,8 +211,12 @@ export class ChatSectorsService {
   async update(actor: SectorActor, id: number, body: Record<string, unknown>) {
     this.canEdit(actor);
     const current = await this.assert(actor.companyId, id);
-    const data = await this.read(actor, { name: current.name, color: current.color, teamSeesAll: current.teamSeesAll, ...body }, current);
-    await this.prisma.chat_Sector.update({ where: { id }, data: { name: data.name, color: data.color, teamSeesAll: data.teamSeesAll } });
+    const keep = {
+      name: current.name, color: current.color, teamSeesAll: current.teamSeesAll, hours: current.hours, botId: current.botId, botMode: current.botMode, botOutOfHours: current.botOutOfHours,
+      distribution: current.distribution, maxPerAgent: current.maxPerAgent, announcePosition: current.announcePosition, waitGoalMin: current.waitGoalMin, replyGoalMin: current.replyGoalMin,
+    };
+    const data = await this.read(actor, { ...keep, ...body }, current);
+    await this.prisma.chat_Sector.update({ where: { id }, data: { name: data.name, color: data.color, teamSeesAll: data.teamSeesAll, ...data.extra } });
     if (Array.isArray(body.members)) await this.saveTeam(id, data.team);
     return this.get(actor, id);
   }
@@ -200,6 +231,9 @@ export class ChatSectorsService {
     ]);
     if (channels) throw new BadRequestException('Algum número manda as conversas novas para este setor. Troque o setor do número antes.');
     if (open) throw new BadRequestException(`Este setor tem ${open} conversa(s) aberta(s). Transfira ou resolva antes de remover.`);
+    const flows = await this.prisma.chat_Flow.findMany({ where: { companyId: actor.companyId, inactiveAt: null }, select: { name: true, draft: true, published: true } });
+    const flow = flows.find((f) => sectorsOf(sanitizeDoc(f.draft)).includes(id) || (f.published && sectorsOf(sanitizeDoc(f.published)).includes(id)));
+    if (flow) throw new BadRequestException(`A trilha "${flow.name}" leva conversas para este setor. Mude a trilha antes de remover.`);
     await this.prisma.chat_Sector.update({ where: { id }, data: { inactiveAt: new Date() } });
     await this.prisma.chat_QuickReply.updateMany({ where: { companyId: actor.companyId, sectorId: id }, data: { sectorId: null } });
     return { ok: true };

@@ -142,7 +142,7 @@ export class ChatInstagramService implements OnModuleInit, OnModuleDestroy {
     let conversation = await this.prisma.chat_Conversation.findUnique({ where: { channelId_contactId: { channelId: channel.id, contactId: contact.id } } });
     if (!conversation) {
       conversation = await this.prisma.chat_Conversation
-        .create({ data: { companyId: row.companyId, channelId: channel.id, contactId: contact.id, sectorId: channel.sectorId } })
+        .create({ data: { companyId: row.companyId, channelId: channel.id, contactId: contact.id, sectorId: channel.entry === 'trilha' ? null : channel.sectorId } })
         .catch(async (error) => {
           if ((error as Prisma.PrismaClientKnownRequestError).code === 'P2002') return this.prisma.chat_Conversation.findUniqueOrThrow({ where: { channelId_contactId: { channelId: channel.id, contactId: contact!.id } } });
           throw error;
@@ -179,12 +179,18 @@ export class ChatInstagramService implements OnModuleInit, OnModuleDestroy {
       },
     });
     const back = inbound && !opts.quiet && conversation.status === 'resolvida';
-    if (inbound && !opts.quiet && (back || !conversation.ticketId)) {
-      const sectorId = conversation.sectorId ?? channel.sectorId;
-      await this.tickets.open(conversation, back ? 'volta' : 'entrada', { sectorId, assignedUserId: conversation.assignedUserId });
-    }
     if (media?.state === 'pending' && media.sourceUrl) this.media.fetchUrl(message.id);
-    if (!opts.quiet && origin === 'webhook') chatHooks.botInbound?.(conversation.id, message.id);
+    // cliente escreveu: trilha (se o canal usa) → atendimento na fila do setor → bot
+    if (!opts.quiet && origin === 'webhook') {
+      if (chatHooks.afterInbound) await chatHooks.afterInbound(conversation.id, message.id, { reopened: back, resolvedAt: conversation.resolvedAt });
+      else {
+        if (back || !conversation.ticketId) {
+          const sectorId = conversation.sectorId ?? channel.sectorId;
+          await this.tickets.open(conversation, back ? 'volta' : 'entrada', { sectorId, assignedUserId: conversation.assignedUserId });
+        }
+        chatHooks.botInbound?.(conversation.id, message.id);
+      }
+    }
     if (!opts.quiet && !inbound && origin === 'phone') chatHooks.botHumanReply?.(conversation.id);
     if (!opts.quiet) {
       this.events.emit({

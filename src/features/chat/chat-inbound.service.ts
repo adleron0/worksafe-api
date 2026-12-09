@@ -7,7 +7,7 @@ import { ChatSendService } from './chat-send.service';
 import { ChatEventsService } from './chat-events.service';
 import { ChatBotService } from './chat-bot.service';
 import { ChatMediaService, MEDIA_TYPES } from './chat-media.service';
-import { ChatTicketsService } from './chat-tickets.service';
+import { ChatFlowService } from './chat-flow.service';
 
 type Json = Record<string, any>;
 
@@ -57,7 +57,7 @@ export class ChatInboundService {
     private readonly events: ChatEventsService,
     private readonly media: ChatMediaService,
     private readonly bot: ChatBotService,
-    private readonly tickets: ChatTicketsService,
+    private readonly flow: ChatFlowService,
   ) {}
 
   async handle(channel: Chat_Channel, body: Json) {
@@ -178,7 +178,7 @@ export class ChatInboundService {
     let conversation = await this.prisma.chat_Conversation.findUnique({ where: { channelId_contactId: { channelId: channel.id, contactId: contact.id } } });
     if (!conversation) {
       conversation = await this.prisma.chat_Conversation
-        .create({ data: { companyId: channel.companyId, channelId: channel.id, contactId: contact.id, sectorId: channel.sectorId } })
+        .create({ data: { companyId: channel.companyId, channelId: channel.id, contactId: contact.id, sectorId: channel.entry === 'trilha' ? null : channel.sectorId } })
         .catch(async (error) => {
           if ((error as Prisma.PrismaClientKnownRequestError).code === 'P2002') return this.prisma.chat_Conversation.findUniqueOrThrow({ where: { channelId_contactId: { channelId: channel.id, contactId: contact!.id } } });
           throw error;
@@ -243,14 +243,9 @@ export class ChatInboundService {
         data: {
           lastMessageAt: sentAt, lastMessagePreview: previewOf(type, text), lastDirection: fromMe ? 'out' : 'in',
           ...(fromMe ? { unread: 0 } : { unread: { increment: 1 }, status: 'aberta' }),
-          ...(reopened ? { resolvedAt: null, sectorId: conversation.sectorId ?? channel.sectorId } : {}),
+          ...(reopened ? { resolvedAt: null, sectorId: conversation.sectorId ?? (channel.entry === 'trilha' ? null : channel.sectorId) } : {}),
         },
       });
-      // cliente escreveu: conversa nova ou que voltou ganha atendimento (protocolo)
-      if (!fromMe && (reopened || !conversation.ticketId)) {
-        const sectorId = conversation.sectorId ?? channel.sectorId;
-        await this.tickets.open({ ...conversation, sectorId }, reopened ? 'volta' : 'entrada', { sectorId, assignedUserId: conversation.assignedUserId });
-      }
       if (hasFile) this.media.fetchWhatsApp(created.id);
       if (fromMe) await this.bot.onHumanReply(conversation.id, null); // respondeu pelo celular
       this.events.emit({
@@ -263,10 +258,11 @@ export class ChatInboundService {
           where: { id: contact.id },
           data: { ...(contact.firstInboundAt ? {} : { firstInboundAt: sentAt }), ...(optOut && !contact.optOut ? { optOut: true, optOutAt: new Date() } : {}) },
         });
-        if (!optOut && !contact.optOut) {
-          await this.outOfHoursReply(channel, conversation.id, contact.id);
-          this.bot.onInbound(conversation.id, created.id);
-        }
+        // trilha (se o número usa) → atendimento na fila do setor (protocolo, distribuição, horário) → bot
+        await this.flow.afterInbound({
+          channel, conversationId: conversation.id, messageId: created.id, reopened, resolvedAt: conversation.resolvedAt, optOut: optOut || contact.optOut,
+          closedReply: () => this.outOfHoursReply(channel, conversation.id, contact.id),
+        });
         if (optOut && !contact.optOut) {
           await this.prisma.chat_Message.create({
             data: { companyId: channel.companyId, channelId: channel.id, conversationId: conversation.id, direction: 'note', type: 'text', status: 'sent', origin: 'system', text: 'O cliente pediu para não receber mais mensagens. Os envios para este contato foram travados.' },

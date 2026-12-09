@@ -10,8 +10,12 @@ model Chat_Channel {
   name                  String    @db.VarChar(120)
   /// cor do selo do canal na caixa (hex)
   color                 String?   @db.VarChar(20)
-  /// entrada "direto": setor para onde caem as conversas novas
+  /// entrada "direto": setor para onde caem as conversas novas; "trilha": para onde vai o que a trilha não resolver
   sectorId              Int?
+  /// direto (cai no setor) | trilha (passa pela trilha de entrada: menu, perguntas, IA)
+  entry                 String    @default("direto") @db.VarChar(20)
+  /// trilha usada quando entry = trilha (Chat_Flow)
+  flowId                Int?
   defaultBotId          Int?
   /// desligado | sugere | triagem | atende
   botMode               String    @default("sugere") @db.VarChar(20)
@@ -255,18 +259,36 @@ model Chat_ChannelEvent {
 /// - com atendente: ele, os responsáveis do setor (ou a equipe toda, se
 ///   `teamSeesAll`) e quem tem a visão geral (`todas_conversas`).
 model Chat_Sector {
-  id          Int       @id @default(autoincrement())
-  companyId   Int
+  id                 Int       @id @default(autoincrement())
+  companyId          Int
   /// código curto usado pelos bots (comercial, financeiro…)
-  key         String    @db.VarChar(40)
-  name        String    @db.VarChar(60)
-  color       String?   @db.VarChar(20)
+  key                String    @db.VarChar(40)
+  name               String    @db.VarChar(60)
+  color              String?   @db.VarChar(20)
   /// a equipe toda vê as conversas dos colegas (padrão: só o atendente e os responsáveis)
-  teamSeesAll Boolean   @default(false)
-  order       Int       @default(0)
-  inactiveAt  DateTime?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  teamSeesAll        Boolean   @default(false)
+  /// horário próprio, no formato do número: { enabled, dias, inicio, fim, mensagemFora }
+  hours              Json?
+  /// bot do setor (depois da triagem): desligado | sugere | atende
+  botId              Int?
+  botMode            String    @default("desligado") @db.VarChar(20)
+  /// o bot do setor assume fora do horário do setor
+  botOutOfHours      Boolean   @default(false)
+  /// distribuição da fila: manual | rodizio | menos_ocupado
+  distribution       String    @default("manual") @db.VarChar(20)
+  /// teto de conversas abertas por atendente (null = sem teto)
+  maxPerAgent        Int?
+  /// avisa o cliente da posição na fila (uma vez por atendimento)
+  announcePosition   Boolean   @default(false)
+  /// metas em minutos: espera na fila e 1ª resposta (alertas e cores)
+  waitGoalMin        Int?
+  replyGoalMin       Int?
+  /// quem recebeu por último no rodízio
+  lastAssignedUserId Int?
+  order              Int       @default(0)
+  inactiveAt         DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
   members       Chat_SectorMember[]
   channels      Chat_Channel[]
@@ -301,6 +323,13 @@ model Chat_Ticket {
   status         String            @default("fila") @db.VarChar(20)
   /// entrada (conversa nova) | volta (cliente voltou) | transferencia | inicio (a empresa puxou a conversa)
   origin         String            @default("entrada") @db.VarChar(20)
+  /// como chegou pela trilha: menu | ia | continuar | zero | tentativas | tempo | condicao | bot
+  via            String?           @db.VarChar(20)
+  /// distribuída sozinha: rodizio | menos_ocupado
+  distributed    String?           @db.VarChar(20)
+  /// avisos já dados neste atendimento
+  positionSentAt DateTime?
+  alertedAt      DateTime?
   startedAt      DateTime          @default(now())
   assignedAt     DateTime?
   firstReplyAt   DateTime?
@@ -311,4 +340,63 @@ model Chat_Ticket {
   @@index([conversationId, startedAt])
   @@index([sectorId, status])
   @@index([companyId, startedAt])
+}
+
+/// Trilha de entrada: caixinhas ligadas (mensagem, menu, pergunta, condição,
+/// IA, enviar ao setor, bot do setor, encerrar). O número aponta para a
+/// versão publicada; a tela edita o rascunho (ver chat-flow.engine.ts).
+model Chat_Flow {
+  id                Int       @id @default(autoincrement())
+  companyId         Int
+  name              String    @db.VarChar(80)
+  /// { start, nodes: { id: caixinha }, settings }
+  draft             Json
+  published         Json?
+  version           Int       @default(0)
+  publishedAt       DateTime?
+  publishedByUserId Int?
+  inactiveAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([companyId, inactiveAt])
+}
+
+/// Em que ponto da trilha a conversa está. Uma conversa tem no máximo uma ativa.
+model Chat_FlowSession {
+  id             Int       @id @default(autoincrement())
+  companyId      Int
+  flowId         Int
+  version        Int
+  conversationId Int
+  /// estado da trilha (caixinha atual, o que espera, tentativas, respostas, caminho)
+  state          Json
+  /// ativa | concluida | expirada | cancelada
+  status         String    @default("ativa") @db.VarChar(20)
+  /// setor | recepcao | bot | encerrada | continuar
+  outcome        String?   @db.VarChar(20)
+  /// menu | ia | continuar | zero | tentativas | tempo | condicao
+  via            String?   @db.VarChar(20)
+  sectorId       Int?
+  /// última mensagem do cliente já tratada (mensagens seguidas contam como uma)
+  lastInboundId  Int?
+  expiresAt      DateTime
+  startedAt      DateTime  @default(now())
+  endedAt        DateTime?
+
+  @@index([conversationId, status])
+  @@index([status, expiresAt])
+  @@index([companyId, startedAt])
+}
+
+/// Disponível / ausente no atendimento. Só recebe no rodízio quem está
+/// disponível e com o sistema aberto (visto nos últimos minutos).
+model Chat_Presence {
+  userId     Int       @id
+  companyId  Int
+  available  Boolean   @default(true)
+  lastSeenAt DateTime?
+  updatedAt  DateTime  @updatedAt
+
+  @@index([companyId])
 }
