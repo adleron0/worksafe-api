@@ -383,7 +383,7 @@ export class StockMovementService {
     const lots = await this.prisma.stock_Lot.findMany({ where: { id: { in: balances.map((b) => b.lotId).filter((x) => x > 0) } }, select: { id: true, number: true } });
     const lotOf = new Map(lots.map((l) => [l.id, l.number]));
     const cost = await stockCostOfOrder(this.prisma, order.id);
-    const costs = can(actor, PERM.costs) || can(actor, 'view_custos_comercial');
+    const costs = can(actor, PERM.costs) || can(actor, 'view_custos_obras');
     const now = today();
     return {
       order: { id: order.id, number: order.number, status: order.status, plannedEnd: d(order.plannedEnd) },

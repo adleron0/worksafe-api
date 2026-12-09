@@ -231,7 +231,7 @@ export const READ_TOOLS: ToolDefinition[] = [
   {
     name: 'resultado_obras',
     title: 'Calculando o resultado das obras',
-    description: 'Resultado das OS: receita, custo, lucro e margem orçados × realizados × projetados (custos só para quem pode ver custos). Use para relatórios de desempenho.',
+    description: 'Resultado das OS: receita, custo, lucro e margem orçados × realizados × projetados. Quem tem custos das obras vê em R$; quem tem só o resultado das obras vê só em % (margens, custo realizado sobre o orçado, desvio contra o avanço, semáforo), sem nenhum valor. Use para relatórios de desempenho.',
     inputSchema: obj({ etapa: str('Etapa das OS', { enum: ORDER_STATUS }) }),
     permissions: ['list_ordens_de_servico'],
     risk: 'read',
@@ -239,6 +239,18 @@ export const READ_TOOLS: ToolDefinition[] = [
       const query: Record<string, string> = { limit: '30' };
       if (input.etapa) query.status = String(input.etapa);
       const out: any = await asRefusal(() => deps.results.list(resultActor(ctx), query));
+      // só %: nunca devolver valor em reais
+      if (out.mode === 'percent') {
+        const pctFig = (row: any) => ({ margemOrcada: row.margin.budget, margemRealizada: row.margin.realized, margemProjetada: row.margin.projected, custoRealizadoSobreOrcado: row.cost.realized, custoProjetadoSobreOrcado: row.cost.projected });
+        return {
+          somenteEmPercentual: true,
+          totais: { obras: out.totals.orders, abaixoDoOrcado: out.totals.below, ...pctFig(out.totals) },
+          obras: (out.rows ?? []).slice(0, 30).map((row: any) => ({
+            id: row.id, numero: row.number, titulo: row.title, cliente: row.customer, etapa: row.status, avanco: row.progress,
+            ...pctFig(row), desvioEmPontos: row.cost.deviation, semaforo: row.cost.tone, link: `/servicos/ordens-de-servico/${row.id}`,
+          })),
+        };
+      }
       const fig = (f: any) => (f ? { receita: money(f.revenue), custo: f.cost === undefined ? undefined : money(f.cost), lucro: f.profit === undefined ? undefined : money(f.profit), margem: f.margin ?? null } : null);
       return {
         totais: out.totals ? { obras: out.totals.orders, orcado: fig(out.totals.budget), realizado: fig(out.totals.realized), projetado: fig(out.totals.projected), abaixoDoOrcado: out.totals.below } : undefined,

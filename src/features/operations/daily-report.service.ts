@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, Service_DailyReport, Service_Order } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { recordFlowEvent } from 'src/common/flow/flow';
@@ -315,7 +315,7 @@ export class DailyReportService {
       crew: await crewOfReport(this.prisma, row.id), ...(await this.attendanceOf(row)), activities: row.activities,
       progress: steps.map((step) => ({ step: step.step, title: step.title, percent: saved.get(step.step) ?? 0, today: this.todaySteps(order, iso(row.date)!).includes(step.step) })),
       occurrences: (row.occurrences as unknown as Occurrence[]) ?? [], equipment: row.equipment, photos: (row.photos as unknown as Photo[]) ?? [], notes: row.notes,
-      createdBy: row.createdByUserId ? names.get(row.createdByUserId) ?? null : null, closedAt: row.closedAt, closedBy: row.closedByUserId ? names.get(row.closedByUserId) ?? null : null,
+      createdBy: row.createdByUserId ? names.get(row.createdByUserId) ?? null : null, createdByUserId: row.createdByUserId, closedAt: row.closedAt, closedBy: row.closedByUserId ? names.get(row.closedByUserId) ?? null : null,
       returned: row.returnedAt ? { note: row.returnNote, at: row.returnedAt, by: row.returnedByUserId ? names.get(row.returnedByUserId) ?? null : null } : null,
       order: await this.orderBrief(order), roles: this.rolesOf(order), roleOptions: await this.roleOptionsOf(order), hoursPerDay: (await this.laborOf(order)).hoursPerDay,
     };
@@ -651,6 +651,8 @@ export class DailyReportService {
     const row = await this.byId(actor.companyId, id);
     await this.orderOf(actor, row.orderId);
     if (row.status !== 'fechado') throw new ConflictException('Este RDO não está fechado');
+    // reabrir o RDO de outra pessoa é conferência (conferir_rdo); o próprio, quem lança reabre
+    if (!actor.canReview && row.createdByUserId !== actor.userId) throw new ForbiddenException('Só quem confere o diário reabre o RDO de outra pessoa');
     const note = clean(body.note, 500);
     if (!note) throw new BadRequestException('Informe o motivo da correção');
     const absences = await absencesOfReport(this.prisma, id);

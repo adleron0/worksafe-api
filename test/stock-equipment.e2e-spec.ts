@@ -18,7 +18,7 @@ describe('Estoque — equipamentos, EPI, locação e inventário (e2e)', () => {
     'list_itens_estoque', 'create_itens_estoque', 'update_itens_estoque', 'movimentar_estoque', 'ajuste_estoque', 'view_ajuste_estoque', 'custos_estoque',
     'list_equipamentos', 'update_equipamentos', 'inactive_equipamentos', 'view_inspecoes_equipamentos', 'inspecoes_equipamentos',
     'view_entregas_epi', 'list_entregas_epi', 'create_entregas_epi', 'list_locacoes', 'create_locacoes', 'update_locacoes', 'update_financeiro',
-    'list_ordens_de_servico', 'all_ordens_de_servico', 'view_custos_comercial', 'create_loja_site',
+    'list_ordens_de_servico', 'all_ordens_de_servico', 'view_custos_obras', 'create_loja_site',
   ];
   let jwt: JwtService;
   let userId = 0;

@@ -18,8 +18,8 @@ import { NotifyService } from 'src/features/ai/reports/notify.service';
  */
 describe('Bots — diário de obra (RDO) (e2e)', () => {
   const COMMERCIAL = ['list_comercial', 'create_comercial', 'update_comercial', 'all_propostas', 'update_acompanhamento'];
-  const ORDERS = ['list_ordens_de_servico', 'update_ordens_de_servico', 'all_ordens_de_servico', 'update_rdo'];
-  const ALL = [...COMMERCIAL, ...ORDERS, 'view_custos_comercial', 'list_financeiro', 'create_financeiro', 'usar_mcp'];
+  const ORDERS = ['list_ordens_de_servico', 'update_ordens_de_servico', 'all_ordens_de_servico', 'update_rdo', 'conferir_rdo'];
+  const ALL = [...COMMERCIAL, ...ORDERS, 'view_custos_comercial', 'view_custos_obras', 'list_financeiro', 'create_financeiro', 'usar_mcp'];
   const YEAR = new Date().getFullYear();
   const TODAY = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
   const day = (offset: number) => new Date(new Date(`${TODAY}T12:00:00Z`).getTime() + offset * 86400000).toISOString().slice(0, 10);

@@ -159,7 +159,7 @@ export const RDO_TOOLS: ToolDefinition[] = [
     title: 'Preparando a devolução do RDO',
     description: 'Devolve um RDO para quem preencheu corrigir: volta a ser rascunho (se estava fechado) com o motivo, que aparece na tela e na esteira da pessoa; ela recebe um e-mail se tiver e-mail cadastrado. Escreva o motivo dizendo exatamente o que corrigir. Precisa da confirmação da pessoa no cartão.',
     inputSchema: obj({ rdoId: int('Id do RDO'), motivo: str('O que precisa ser corrigido (claro e específico)') }, ['rdoId', 'motivo']),
-    permissions: ['update_ordens_de_servico'],
+    permissions: ['conferir_rdo'],
     risk: 'sensitive',
     prepare: async (ctx, input, deps) => {
       const id = positiveInt(input.rdoId);

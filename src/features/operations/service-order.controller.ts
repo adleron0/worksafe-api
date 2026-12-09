@@ -1,20 +1,31 @@
 import { Body, Controller, Delete, ForbiddenException, Get, HttpCode, Param, ParseIntPipe, Patch, Post, Put, Query, Req, Res } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { Permissions } from 'src/auth/decorators/permissions.decorator';
-import { COSTS_PERMISSION, permissionsOf } from 'src/features/commercial/proposal.controller';
+import { permissionsOf } from 'src/features/commercial/proposal.controller';
 import { DOCUMENTS_VIEW_PERMISSION, EmployeeDocumentService } from 'src/features/hr/document.service';
 import { PERSONAL_PERMISSION } from 'src/features/hr/employee.service';
 import { Throttle } from '@nestjs/throttler';
 import { Public } from 'src/auth/decorators/public.decorator';
 import { DailyReportService } from './daily-report.service';
-import { OrderDocumentService, VALUES_PERMISSION } from './order-document.service';
+import { OrderDocumentService } from './order-document.service';
+import { CLOSE_ORDERS_PERMISSION, ORDER_COSTS_PERMISSION, ORDER_RESULT_PERMISSION, REVIEW_RDO_PERMISSION, VALUES_PERMISSION } from './permissions';
 import { OrderResultService } from './order-result.service';
 import { ALL_ORDERS_PERMISSION, OrderActor, ServiceOrderService } from './service-order.service';
 
 export const actorOf = (req: Request): OrderActor => {
   const user = (req as Request & { user?: { sub?: number; companyId?: number; permissions?: unknown } }).user;
   const permissions = permissionsOf(user?.permissions);
-  return { userId: Number(user?.sub ?? 0), companyId: Number(user?.companyId ?? 0), canSeeCosts: permissions.includes(COSTS_PERMISSION), seesAll: permissions.includes(ALL_ORDERS_PERMISSION), canSeeValues: permissions.includes(VALUES_PERMISSION) };
+  return orderActorOf(Number(user?.sub ?? 0), Number(user?.companyId ?? 0), permissions);
+};
+
+/** O ator das OS a partir das permissões (a tela e os bots montam igual). */
+export const orderActorOf = (userId: number, companyId: number, permissions: string[]): OrderActor => {
+  const canSeeCosts = permissions.includes(ORDER_COSTS_PERMISSION);
+  return {
+    userId, companyId, canSeeCosts, seesAll: permissions.includes(ALL_ORDERS_PERMISSION), canSeeValues: permissions.includes(VALUES_PERMISSION),
+    canSeeResult: canSeeCosts || permissions.includes(ORDER_RESULT_PERMISSION),
+    canClose: permissions.includes(CLOSE_ORDERS_PERMISSION), canReview: permissions.includes(REVIEW_RDO_PERMISSION),
+  };
 };
 type Json = Record<string, unknown>;
 
@@ -71,7 +82,7 @@ export class ServiceOrderController {
   @Permissions('list_ordens_de_servico') @Get('options')
   options(@Req() req: Request, @Query('orderId') orderId?: string) { return this.orders.options(actorOf(req), Number(orderId) > 0 ? Number(orderId) : null); }
 
-  /** Resultado de todas as obras (orçado × realizado × projeção): só com a permissão de custos. */
+  /** Resultado de todas as obras (orçado × realizado × projeção): em R$ com custos das obras, só em % com o resultado. */
   @Permissions('list_ordens_de_servico') @Get('results')
   results(@Req() req: Request, @Query() query: Record<string, string>) { return this.resultService.list(actorOf(req), query ?? {}); }
 
@@ -143,8 +154,8 @@ export class DailyReportController {
   @Permissions('update_rdo') @Patch('service-reports/:id/reopen')
   reopen(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.reports.reopen(actorOf(req), id, body ?? {}); }
 
-  /** Devolver para quem preencheu corrigir é do coordenador (quem altera a OS), não do encarregado. */
-  @Permissions('update_ordens_de_servico') @Patch('service-reports/:id/return')
+  /** Devolver para quem preencheu corrigir é de quem confere o diário, não do encarregado. */
+  @Permissions(REVIEW_RDO_PERMISSION) @Patch('service-reports/:id/return')
   sendBack(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.reports.sendBack(actorOf(req), id, body ?? {}); }
 
   @Permissions('list_ordens_de_servico') @Get('service-reports/:id/findings')

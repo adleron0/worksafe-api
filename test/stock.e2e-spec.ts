@@ -14,7 +14,7 @@ import { makeCompany, makeSeller } from './setup/factories';
 describe('Estoque (e2e)', () => {
   const ALL = [
     'list_itens_estoque', 'create_itens_estoque', 'update_itens_estoque', 'inactive_itens_estoque', 'activate_itens_estoque',
-    'movimentar_estoque', 'ajuste_estoque', 'custos_estoque', 'list_ordens_de_servico', 'all_ordens_de_servico', 'view_custos_comercial',
+    'movimentar_estoque', 'ajuste_estoque', 'custos_estoque', 'list_ordens_de_servico', 'all_ordens_de_servico', 'view_custos_obras',
     'list_pedidos_de_compra', 'create_pedidos_de_compra', 'update_pedidos_de_compra', 'approve_pedidos_de_compra',
   ];
   const FIELD = ['movimentar_estoque', 'list_ordens_de_servico', 'all_ordens_de_servico'];

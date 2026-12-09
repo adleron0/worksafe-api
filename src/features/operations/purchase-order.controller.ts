@@ -6,7 +6,8 @@ import { COSTS_PERMISSION, permissionsOf } from 'src/features/commercial/proposa
 import { getDocumentMulterOptions } from 'src/features/upload/upload.middleware';
 import { PurchaseActor, PurchaseOrderService } from './purchase-order.service';
 import { ALL_ORDERS_PERMISSION } from './service-order.service';
-import { SaleResultService } from './sale-result.service';
+import { SaleResultActor, SaleResultService } from './sale-result.service';
+import { ORDER_COSTS_PERMISSION } from './permissions';
 
 export const APPROVE_PURCHASE_PERMISSION = 'approve_pedidos_de_compra';
 
@@ -15,9 +16,15 @@ const actorOf = (req: Request): PurchaseActor => {
   const permissions = permissionsOf(user?.permissions);
   return {
     userId: Number(user?.sub ?? 0), companyId: Number(user?.companyId ?? 0),
-    canApprove: permissions.includes(APPROVE_PURCHASE_PERMISSION), canSeeCosts: permissions.includes(COSTS_PERMISSION),
+    // custos das compras de obra (orçado da OS, valores das compras da OS): permissão de custos das Obras
+    canApprove: permissions.includes(APPROVE_PURCHASE_PERMISSION), canSeeCosts: permissions.includes(ORDER_COSTS_PERMISSION),
     seesPurchases: permissions.includes('list_pedidos_de_compra'), seesAllOrders: permissions.includes(ALL_ORDERS_PERMISSION),
   };
+};
+/** Resultado da OL e da turma: segue a permissão de custos do Comercial (não é obra). */
+const saleActorOf = (req: Request): SaleResultActor => {
+  const user = (req as Request & { user?: { companyId?: number; permissions?: unknown } }).user;
+  return { companyId: Number(user?.companyId ?? 0), canSeeCosts: permissionsOf(user?.permissions).includes(COSTS_PERMISSION) };
 };
 type Json = Record<string, unknown>;
 
@@ -46,10 +53,10 @@ export class PurchaseOrderController {
 
   /** Resultado (receita − custo) da OL e da turma; o serviço exige a permissão de ver custos. */
   @Permissions('list_locacoes') @Get('rental/:rentalId/result')
-  rentalResult(@Param('rentalId', ParseIntPipe) rentalId: number, @Req() req: Request) { return this.results.ofRental(actorOf(req), rentalId); }
+  rentalResult(@Param('rentalId', ParseIntPipe) rentalId: number, @Req() req: Request) { return this.results.ofRental(saleActorOf(req), rentalId); }
 
   @Permissions('list_comercial') @Get('class/:classId/result')
-  classResult(@Param('classId', ParseIntPipe) classId: number, @Req() req: Request) { return this.results.ofClass(actorOf(req), classId); }
+  classResult(@Param('classId', ParseIntPipe) classId: number, @Req() req: Request) { return this.results.ofClass(saleActorOf(req), classId); }
 
   @Permissions('create_pedidos_de_compra') @Post('suppliers')
   createSupplier(@Req() req: Request, @Body() body: Json) { return this.purchases.createSupplier(actorOf(req), body ?? {}); }

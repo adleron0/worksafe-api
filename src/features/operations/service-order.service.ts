@@ -1,5 +1,5 @@
 import { entityFilter } from 'src/features/company-entity/entity.field';
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, ServiceOrderStatus, Service_Order } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { FlowDefinition, assertMove, listFlowEvents, recordFlowEvent } from 'src/common/flow/flow';
@@ -17,7 +17,14 @@ import { Schedule, donePercent, parseSchedule, plannedPercent, stepsOf as schedu
  */
 type Tx = Prisma.TransactionClient;
 type Body = Record<string, any>;
-export interface OrderActor { userId: number; companyId: number; canSeeCosts: boolean; seesAll: boolean; canSeeValues?: boolean }
+/**
+ * Quem age nas OS. `canSeeCosts` é a permissão de custos das Obras (R$);
+ * `canSeeResult`, o resultado só em %; `canClose`, concluir/encerrar/reabrir;
+ * `canReview`, devolver e reabrir RDO de outros.
+ */
+export interface OrderActor { userId: number; companyId: number; canSeeCosts: boolean; seesAll: boolean; canSeeValues?: boolean; canSeeResult?: boolean; canClose?: boolean; canReview?: boolean }
+/** Etapas de gestão: entrar ou sair delas pede `concluir_ordens_de_servico`. */
+const CLOSING: ServiceOrderStatus[] = ['concluida', 'encerrada'];
 /** Quem tem vê todas as OS; quem não tem vê só as suas. */
 export const ALL_ORDERS_PERMISSION = 'all_ordens_de_servico';
 
@@ -283,11 +290,12 @@ export class ServiceOrderService {
     const users = userIds.length ? await this.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true } }) : [];
     const userName = new Map(users.map((user) => [user.id, user.name]));
     return {
-      id: row.id, number: row.number, entityId: row.entityId, status: row.status, statusLabel: SERVICE_ORDER_FLOW.labels[row.status], nextStatuses: SERVICE_ORDER_FLOW.moves[row.status],
+      id: row.id, number: row.number, entityId: row.entityId, status: row.status, statusLabel: SERVICE_ORDER_FLOW.labels[row.status], nextStatuses: this.movesFor(actor, row.status), canClose: !!actor.canClose,
       title: row.title, description: row.description, statusNote: row.statusNote, late: this.lateOf(row),
       customer, proposal,
       contract: contract ? { id: contract.id, number: contract.number } : null,
-      customerOrder: contract ? { number: contract.customerOrderNumber, date: iso(contract.customerOrderDate), fileUrl: contract.customerOrderUrl, fileName: contract.customerOrderFileName } : null,
+      // o PDF do pedido do cliente costuma trazer os preços: só com a permissão de valores
+      customerOrder: contract ? { number: contract.customerOrderNumber, date: iso(contract.customerOrderDate), fileUrl: actor.canSeeValues ? contract.customerOrderUrl : null, fileName: actor.canSeeValues ? contract.customerOrderFileName : null, hasFile: !!contract.customerOrderUrl } : null,
       contactName: row.contactName, contactPhone: row.contactPhone, contactEmail: row.contactEmail, location: row.location,
       // ponto no mapa: o da própria obra, o do local da empresa ou, sem eles, o do cliente
       point: await this.pointOf(row),
@@ -303,8 +311,18 @@ export class ServiceOrderService {
       notes: row.notes, conclusionNotes: row.conclusionNotes, closedAt: row.closedAt,
       // custo orçado e receita: só com a permissão de custos
       canSeeCosts: actor.canSeeCosts, budget: actor.canSeeCosts ? row.budget : null,
+      // o resultado da obra: em R$ com custos, só em % com o resultado das obras
+      canSeeResult: !!(actor.canSeeCosts || actor.canSeeResult),
       events: events.map((event) => ({ id: event.id, type: event.type, from: event.fromStage, to: event.toStage, note: event.note, at: event.createdAt, user: event.userId ? userName.get(event.userId) ?? null : null })),
     };
+  }
+
+  /** As etapas para onde a pessoa pode mover a OS (sem concluir/encerrar/reabrir, se ela não tem a permissão). */
+  private movesFor(actor: OrderActor, status: ServiceOrderStatus): ServiceOrderStatus[] {
+    const moves = SERVICE_ORDER_FLOW.moves[status];
+    if (actor.canClose) return moves;
+    if (CLOSING.includes(status)) return [];
+    return moves.filter((target) => !CLOSING.includes(target));
   }
 
   /** O ponto de uma OS no mapa e de onde ele vem. */
@@ -495,6 +513,10 @@ export class ServiceOrderService {
     const target = String(body.status) as ServiceOrderStatus;
     if (!STATUSES.includes(target)) throw new BadRequestException('Etapa inválida');
     assertMove(SERVICE_ORDER_FLOW, row.status, target);
+    // concluir (libera faturamento), encerrar (congela o resultado) e reabrir são atos de gestão
+    if (!actor.canClose && (CLOSING.includes(target) || CLOSING.includes(row.status))) {
+      throw new ForbiddenException('Você não tem permissão para concluir, encerrar ou reabrir ordens de serviço');
+    }
     const note = clean(body.note, 500) || null;
     const data: Prisma.Service_OrderUncheckedUpdateInput = { status: target, statusNote: note };
     const now = today();

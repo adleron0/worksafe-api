@@ -13,7 +13,23 @@ import { DailyReportService } from './daily-report.service';
  * de compra e das contas a pagar ligadas à obra. Ao encerrar a OS o resultado é
  * guardado como estava e deixa de mudar.
  */
-export interface ResultActor { companyId: number; canSeeCosts: boolean }
+/** `canSeeCosts`: resultado em R$; `canSeeResult` (sem custos): o mesmo resultado só em %. */
+export interface ResultActor { companyId: number; canSeeCosts: boolean; canSeeResult?: boolean }
+/** Semáforo de uma linha ou obra: no orçado, até 10% acima, estourou. */
+export type Tone = 'ok' | 'atencao' | 'estourou';
+export interface PercentLine { key: string; label: string; realized: number | null; committed: number | null; projected: number | null; tone: Tone | null; note: string | null }
+/** O resultado de uma obra sem nenhum valor em reais: só proporções, margens e semáforo. */
+export interface PercentResult {
+  mode: 'percent'; status: ServiceOrderStatus; frozen: boolean; computedAt: string;
+  progress: { done: number | null; planned: number | null };
+  /** faturado / receita orçada e recebido / faturado */
+  revenue: { invoiced: number | null; received: number | null };
+  /** custo realizado / custo orçado, e o desvio em pontos contra o avanço físico */
+  cost: { realized: number | null; projected: number | null; deviation: number | null; tone: Tone | null };
+  margin: { budget: number | null; realized: number | null; projected: number | null };
+  lines: PercentLine[];
+  pending: string[];
+}
 export interface ResultLine { key: string; label: string; budget: number; realized: number; committed: number; projected: number; note: string | null }
 export interface Figures { revenue: number; cost: number; profit: number; margin: number | null }
 export interface OrderResult {
@@ -48,6 +64,43 @@ function stockNote(stock: { sent: number; returned: number; lost: number; ppe: n
   const parts = [stock.sent ? `${money(stock.sent)} saíram do estoque` : '', stock.returned ? `${money(stock.returned)} de sobras devolvidas` : '',
     stock.lost ? `${money(stock.lost)} de equipamento perdido` : '', stock.ppe ? `${money(stock.ppe)} de EPI` : ''].filter(Boolean);
   return `Estoque: ${parts.join(', ')}`;
+}
+
+/** Parte sobre o todo, em % (null quando não há todo). */
+const pct = (part: number, whole: number) => (whole > 0.005 ? round2((part / whole) * 100) : null);
+/** Projetado contra o orçado: até 100% no orçado, até 110% atenção, acima disso estourou; sem orçado e com gasto, estourou. */
+function toneOf(projected: number, budget: number): Tone | null {
+  if (budget <= 0.005) return projected > 0.005 ? 'estourou' : null;
+  const ratio = projected / budget;
+  return ratio <= 1.0001 ? 'ok' : ratio <= 1.1 ? 'atencao' : 'estourou';
+}
+/** Tira os valores em reais de um texto (notas e pendências) para o modo só %. */
+function withoutMoney(text: string): string | null {
+  if (!/R\$/.test(text)) return text;
+  const cleaned = text.replace(/\s*\(R\$[^)]*\)/g, '').replace(/^R\$\s?[\d.,]+\s+faturados/, 'Valores faturados');
+  return /R\$/.test(cleaned) ? null : cleaned;
+}
+
+/** O resultado em R$ convertido para proporções, sem nenhum valor. */
+export function percentOf(result: OrderResult): PercentResult {
+  const budgetCost = result.totals.budget.cost;
+  const done = result.progress.done;
+  const realized = pct(result.totals.realized.cost, budgetCost);
+  return {
+    mode: 'percent', status: result.status, frozen: result.frozen, computedAt: result.computedAt, progress: result.progress,
+    revenue: { invoiced: pct(result.revenue.invoiced, result.revenue.budget), received: pct(result.revenue.received, result.revenue.invoiced) },
+    cost: {
+      realized, projected: pct(result.totals.projected.cost, budgetCost),
+      deviation: realized !== null && done !== null ? round2(realized - done) : null,
+      tone: toneOf(result.totals.projected.cost, budgetCost),
+    },
+    margin: { budget: result.totals.budget.margin, realized: result.totals.realized.margin, projected: result.totals.projected.margin },
+    lines: result.lines.map((line) => ({
+      key: line.key, label: line.label, realized: pct(line.realized, line.budget), committed: pct(line.committed, line.budget), projected: pct(line.projected, line.budget),
+      tone: toneOf(line.projected, line.budget), note: line.note ? withoutMoney(line.note) : null,
+    })),
+    pending: result.pending.map(withoutMoney).filter((text): text is string => !!text),
+  };
 }
 
 function figures(revenue: number, cost: number): Figures {
@@ -148,8 +201,9 @@ export class OrderResultService {
     return { ...(await this.compute({ ...order, status: 'encerrada' })), frozen: true } as unknown as Prisma.InputJsonValue;
   }
 
+  /** Com custos, R$; só com o resultado, %; sem nenhuma das duas, nada. */
   private assertCosts(actor: ResultActor) {
-    if (!actor.canSeeCosts) throw new ForbiddenException('Você não tem permissão para ver custos e resultado');
+    if (!actor.canSeeCosts && !actor.canSeeResult) throw new ForbiddenException('Você não tem permissão para ver o resultado das obras');
   }
 
   private resultOf(order: Service_Order): Promise<OrderResult> | OrderResult {
@@ -161,7 +215,9 @@ export class OrderResultService {
     this.assertCosts(actor);
     const order = await this.prisma.service_Order.findFirst({ where: { id, companyId: actor.companyId } });
     if (!order) throw new NotFoundException('Ordem de serviço não encontrada');
-    return { ...(await this.resultOf(order)), closedAt: order.closedAt };
+    const result = await this.resultOf(order);
+    if (!actor.canSeeCosts) return { ...percentOf(result), closedAt: order.closedAt };
+    return { mode: 'money' as const, ...result, closedAt: order.closedAt };
   }
 
   /** Resumo para a gestão: o resultado de cada obra e o total. */
@@ -191,15 +247,30 @@ export class OrderResultService {
       });
     }
     const total = (pick: (row: (typeof rows)[number]) => number) => round2(rows.reduce((sum, row) => sum + pick(row), 0));
+    const totals = {
+      orders: rows.length,
+      budget: figures(total((row) => row.budget.revenue), total((row) => row.budget.cost)),
+      realized: figures(total((row) => row.realized.revenue), total((row) => row.realized.cost)),
+      projected: figures(total((row) => row.projected.revenue), total((row) => row.projected.cost)),
+      // obras que caminham para fechar abaixo do que foi orçado
+      below: rows.filter((row) => row.projected.profit < row.budget.profit - 0.005).length,
+    };
+    if (actor.canSeeCosts) return { mode: 'money' as const, rows, totals };
+    // só %: margens, custo realizado sobre o orçado, desvio contra o avanço e o semáforo (nada em R$)
     return {
-      rows,
+      mode: 'percent' as const,
+      rows: rows.map((row) => {
+        const realized = pct(row.realized.cost, row.budget.cost);
+        return {
+          id: row.id, number: row.number, title: row.title, status: row.status, customer: row.customer, frozen: row.frozen, progress: row.progress, pending: row.pending,
+          margin: { budget: row.budget.margin, realized: row.realized.margin, projected: row.projected.margin },
+          cost: { realized, projected: pct(row.projected.cost, row.budget.cost), deviation: realized !== null && row.progress !== null ? round2(realized - row.progress) : null, tone: toneOf(row.projected.cost, row.budget.cost) },
+        };
+      }),
       totals: {
-        orders: rows.length,
-        budget: figures(total((row) => row.budget.revenue), total((row) => row.budget.cost)),
-        realized: figures(total((row) => row.realized.revenue), total((row) => row.realized.cost)),
-        projected: figures(total((row) => row.projected.revenue), total((row) => row.projected.cost)),
-        // obras que caminham para fechar abaixo do que foi orçado
-        below: rows.filter((row) => row.projected.profit < row.budget.profit - 0.005).length,
+        orders: totals.orders, below: totals.below,
+        margin: { budget: totals.budget.margin, realized: totals.realized.margin, projected: totals.projected.margin },
+        cost: { realized: pct(totals.realized.cost, totals.budget.cost), projected: pct(totals.projected.cost, totals.budget.cost) },
       },
     };
   }

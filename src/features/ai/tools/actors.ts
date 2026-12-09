@@ -2,7 +2,8 @@ import { HttpException } from '@nestjs/common';
 import { COSTS_PERMISSION } from 'src/features/commercial/proposal.controller';
 import { ALL_PROPOSALS_PERMISSION } from 'src/features/commercial/ownership';
 import { APPROVE_PURCHASE_PERMISSION } from 'src/features/operations/purchase-order.controller';
-import { ALL_ORDERS_PERMISSION } from 'src/features/operations/service-order.service';
+import { orderActorOf } from 'src/features/operations/service-order.controller';
+import { ORDER_COSTS_PERMISSION, ORDER_RESULT_PERMISSION } from 'src/features/operations/permissions';
 import { OCCURRENCES_VIEW_PERMISSION, OCCURRENCES_WRITE_PERMISSION, PERSONAL_PERMISSION } from 'src/features/hr/employee.service';
 import { ToolContext, ToolRefusal } from './tool.types';
 
@@ -17,12 +18,13 @@ export const proposalActor = (ctx: ToolContext) => ({
   userId: ctx.userId, companyId: ctx.companyId, canSeeCosts: has(ctx, COSTS_PERMISSION), seesAll: has(ctx, ALL_PROPOSALS_PERMISSION),
 });
 export const activityActor = (ctx: ToolContext) => ({ userId: ctx.userId, companyId: ctx.companyId, seesAll: has(ctx, ALL_PROPOSALS_PERMISSION) });
-export const orderActor = (ctx: ToolContext) => ({
-  userId: ctx.userId, companyId: ctx.companyId, canSeeCosts: has(ctx, COSTS_PERMISSION), seesAll: has(ctx, ALL_ORDERS_PERMISSION),
+/** OS: custos das Obras, resultado em %, concluir e conferir RDO, como na tela. */
+export const orderActor = (ctx: ToolContext) => orderActorOf(ctx.userId, ctx.companyId, ctx.permissions);
+export const resultActor = (ctx: ToolContext) => ({
+  companyId: ctx.companyId, canSeeCosts: has(ctx, ORDER_COSTS_PERMISSION), canSeeResult: has(ctx, ORDER_COSTS_PERMISSION) || has(ctx, ORDER_RESULT_PERMISSION),
 });
-export const resultActor = (ctx: ToolContext) => ({ companyId: ctx.companyId, canSeeCosts: has(ctx, COSTS_PERMISSION) });
 export const purchaseActor = (ctx: ToolContext) => ({
-  userId: ctx.userId, companyId: ctx.companyId, canApprove: has(ctx, APPROVE_PURCHASE_PERMISSION), canSeeCosts: has(ctx, COSTS_PERMISSION),
+  userId: ctx.userId, companyId: ctx.companyId, canApprove: has(ctx, APPROVE_PURCHASE_PERMISSION), canSeeCosts: has(ctx, ORDER_COSTS_PERMISSION),
 });
 export const employeeActor = (ctx: ToolContext) => ({
   userId: ctx.userId, companyId: ctx.companyId, seesPersonal: has(ctx, PERSONAL_PERMISSION),

@@ -13,13 +13,14 @@ import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
  *
  * O que não pode quebrar: a receita vem do que foi faturado, a mão de obra dos
  * RDOs, o resto dos pedidos de compra e das contas a pagar da obra; a projeção
- * avisa antes da obra acabar; encerrar congela; só vê quem tem a permissão de custos.
+ * avisa antes da obra acabar; encerrar congela; em R$ só com custos das obras e,
+ * com o resultado das obras, só em % (nenhum valor em reais sai).
  */
 describe('Operação — resultado da OS (e2e)', () => {
   const COMMERCIAL = ['list_comercial', 'create_comercial', 'update_comercial', 'all_propostas', 'update_acompanhamento'];
-  const ORDERS = ['list_ordens_de_servico', 'update_ordens_de_servico', 'all_ordens_de_servico', 'update_rdo'];
+  const ORDERS = ['list_ordens_de_servico', 'update_ordens_de_servico', 'all_ordens_de_servico', 'update_rdo', 'concluir_ordens_de_servico'];
   const PURCHASES = ['list_pedidos_de_compra', 'create_pedidos_de_compra', 'update_pedidos_de_compra', 'approve_pedidos_de_compra'];
-  const ALL = [...COMMERCIAL, ...ORDERS, ...PURCHASES, 'view_custos_comercial', 'list_financeiro', 'create_financeiro', 'update_financeiro'];
+  const ALL = [...COMMERCIAL, ...ORDERS, ...PURCHASES, 'view_custos_comercial', 'view_custos_obras', 'list_financeiro', 'create_financeiro', 'update_financeiro'];
   const YEAR = new Date().getFullYear();
   const TODAY = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
   const day = (offset: number) => new Date(new Date(`${TODAY}T12:00:00Z`).getTime() + offset * 86400000).toISOString().slice(0, 10);
@@ -161,11 +162,46 @@ describe('Operação — resultado da OS (e2e)', () => {
     expect((await api().get('/service-orders/results').query({ view: 'terminadas' }).set(h).expect(200)).body.rows).toHaveLength(0);
     expect((await api().get('/service-orders/results').query({ search: 'jateamento' }).set(h).expect(200)).body.rows).toHaveLength(1);
 
-    // só com a permissão de custos
+    expect(mid.mode).toBe('money');
+    expect(summary.mode).toBe('money');
+
+    // só com custos das obras (R$) ou com o resultado (%): a de custos do Comercial não abre mais
     const field = auth(company.id, ORDERS);
     await api().get(`/service-orders/${id}/result`).set(field).expect(403);
     await api().get('/service-orders/results').set(field).expect(403);
-    await api().get(`/service-orders/${id}/result`).set(auth(company.id, ['view_custos_comercial'])).expect(403);
+    await api().get(`/service-orders/${id}/result`).set(auth(company.id, [...ORDERS, 'view_custos_comercial'])).expect(403);
+    await api().get(`/service-orders/${id}/result`).set(auth(company.id, ['view_custos_obras'])).expect(403);
+
+    // só %: as mesmas contas em proporção, sem nenhum valor em reais
+    const percent = auth(company.id, [...ORDERS, 'view_resultado_obras']);
+    const share = (await api().get(`/service-orders/${id}/result`).set(percent).expect(200)).body;
+    expect(share).toMatchObject({ mode: 'percent', status: 'em_execucao', frozen: false, progress: mid.progress });
+    expect(share.margin).toEqual({ budget: mid.totals.budget.margin, realized: mid.totals.realized.margin, projected: mid.totals.projected.margin });
+    expect(share.revenue).toEqual({ invoiced: 50, received: 100 });
+    expect(share.cost.realized).toBeCloseTo((mid.totals.realized.cost / mid.totals.budget.cost) * 100, 1);
+    expect(share.cost.deviation).toBeCloseTo(share.cost.realized - 9.09, 1);
+    expect(share.lines.find((line: any) => line.key === 'locacao')).toMatchObject({ realized: 120, committed: 0, projected: 120, tone: 'estourou' });
+    // material sem orçamento e com compra aprovada: sem proporção, estourou
+    expect(share.lines.find((line: any) => line.key === 'material')).toMatchObject({ realized: null, committed: null, projected: null, tone: 'estourou' });
+    // a nota da mão de obra tinha R$: sai; as pendências perdem os valores
+    expect(share.lines.find((line: any) => line.key === 'mao_de_obra').note).toBeNull();
+    expect(share.pending.join(' | ')).toMatch(/1 parcela ainda não faturada \| 1 pedido de compra aguardando aprovação, fora da conta/);
+    const leaks = (body: unknown) => {
+      const text = JSON.stringify(body);
+      expect(text).not.toMatch(/R\$/);
+      for (const value of [mid.totals.budget.revenue, mid.totals.budget.cost, mid.totals.realized.cost, mid.totals.projected.profit, half, 1800, 1500]) {
+        expect(text).not.toContain(String(value));
+      }
+    };
+    leaks(share);
+    const shareList = (await api().get('/service-orders/results').set(percent).expect(200)).body;
+    expect(shareList.mode).toBe('percent');
+    expect(shareList.rows[0]).toMatchObject({ id, progress: 9.09, margin: share.margin, cost: { tone: share.cost.tone } });
+    expect(shareList.totals).toMatchObject({ orders: 1, below: 1, margin: share.margin });
+    expect(shareList.rows[0].budget).toBeUndefined();
+    leaks(shareList);
+    // a OS também não traz o orçado (receita e custo) para quem só vê o %
+    expect((await api().get(`/service-orders/${id}`).set(percent).expect(200)).body).toMatchObject({ canSeeCosts: false, budget: null });
     const other = await makeCompany();
     await api().get(`/service-orders/${id}/result`).set(auth(other.id)).expect(404);
     expect((await api().get('/service-orders/results').set(auth(other.id)).expect(200)).body.rows).toHaveLength(0);

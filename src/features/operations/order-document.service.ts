@@ -19,7 +19,7 @@ import { Schedule, addDays, daysBetween, donePercent, plannedPercent, projectEnd
  */
 type Body = Record<string, any>;
 /** Ver o valor de venda na OS e imprimir "com valores". */
-export const VALUES_PERMISSION = 'view_valores_os';
+export { VALUES_PERMISSION } from './permissions';
 /** Depois de encerrada, o link do cliente ainda abre por estes dias. */
 export const PUBLIC_DAYS_AFTER_CLOSE = 30;
 

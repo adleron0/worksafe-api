@@ -178,7 +178,7 @@ describe('Pedidos de compra (e2e)', () => {
     expect(team.body.seesValues).toBe(false);
 
     // custos, aprovação de compras ou a lista de pedidos de compra mostram os valores
-    for (const extra of ['view_custos_comercial', 'approve_pedidos_de_compra', 'list_pedidos_de_compra']) {
+    for (const extra of ['view_custos_obras', 'approve_pedidos_de_compra', 'list_pedidos_de_compra']) {
       const seen = await api().get(path).set(auth(company.id, [...OBRA, extra])).expect(200);
       expect(seen.body.seesValues).toBe(true);
       expect(seen.body.committed).toBe(700);
@@ -187,7 +187,7 @@ describe('Pedidos de compra (e2e)', () => {
 
     // outra empresa não vê
     const other = await makeCompany();
-    await api().get(path).set(auth(other.id, [...OBRA, 'all_ordens_de_servico', 'view_custos_comercial'])).expect(404);
+    await api().get(path).set(auth(other.id, [...OBRA, 'all_ordens_de_servico', 'view_custos_obras'])).expect(404);
   });
 
   it('cadastro rápido de fornecedor e isolamento entre empresas', async () => {

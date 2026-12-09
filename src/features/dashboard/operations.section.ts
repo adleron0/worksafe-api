@@ -8,19 +8,25 @@ import { DashboardActor, asDate, daysBetween, iso, round2 } from './shared';
 const OPEN = ['a_liberar', 'a_mobilizar', 'agendada', 'em_execucao'] as const;
 const RUNNING_FIRST: Record<string, number> = { em_execucao: 0, agendada: 1, a_mobilizar: 2, a_liberar: 3 };
 const SHOWN = 6;
-const COSTS_PERMISSION = 'view_custos_comercial';
+const COSTS_PERMISSION = 'view_custos_obras';
+const RESULT_PERMISSION = 'view_resultado_obras';
+const VALUES_PERMISSION = 'view_valores_os';
 
 /**
  * Operação do resumo: serviço contratado que ainda falta executar (receita
  * orçada × o que falta fazer) e as obras abertas com avanço, margem projetada
- * (só para quem vê custos) e atraso. Respeita o "só as minhas" das OS.
+ * (para quem vê custos ou o resultado em %) e atraso; o valor que falta
+ * executar só para quem vê valores ou custos das obras. Respeita o "só as minhas" das OS.
  */
 @Injectable()
 export class OperationsSection {
   constructor(private readonly prisma: PrismaService, private readonly reports: DailyReportService, private readonly results: OrderResultService) {}
 
   async build(actor: DashboardActor, today: string) {
-    const canSeeCosts = actor.permissions.includes(COSTS_PERMISSION);
+    // a margem projetada é %: sai com custos das obras ou com o resultado em %
+    const canSeeCosts = actor.permissions.includes(COSTS_PERMISSION) || actor.permissions.includes(RESULT_PERMISSION);
+    // o que falta executar é receita (R$): só com valores da OS ou custos das obras
+    const canSeeMoney = actor.permissions.includes(COSTS_PERMISSION) || actor.permissions.includes(VALUES_PERMISSION);
     const visible = await ordersVisibleTo(this.prisma, { userId: actor.userId, companyId: actor.companyId, seesAll: actor.permissions.includes('all_ordens_de_servico') });
     const orders = await this.prisma.service_Order.findMany({
       where: { companyId: actor.companyId, inactiveAt: null, status: { in: [...OPEN] }, AND: [visible] },
@@ -66,7 +72,7 @@ export class OperationsSection {
       .map((r) => r.row);
 
     return {
-      backlog: { value: round2(rows.reduce((sum, r) => sum + r.remaining, 0)), count: rows.length, trend: [] as number[] },
+      backlog: { value: canSeeMoney ? round2(rows.reduce((sum, r) => sum + r.remaining, 0)) : null, count: rows.length, trend: [] as number[] },
       orders: shown,
       link: '/servicos/ordens-de-servico',
     };

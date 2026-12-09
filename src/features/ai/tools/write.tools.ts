@@ -406,6 +406,12 @@ export const WRITE_TOOLS: ToolDefinition[] = [
       const id = positiveInt(input.osId);
       if (!id) throw new ToolRefusal('Informe o id da OS');
       const row: any = await asRefusal(() => deps.orders.get(orderActor(ctx), id));
+      // concluir, encerrar e reabrir pedem concluir_ordens_de_servico: a OS já diz para onde a pessoa pode mover
+      if (!(row.nextStatuses ?? []).includes(input.etapa)) {
+        const closing = ['concluida', 'encerrada'];
+        if (!row.canClose && (closing.includes(String(input.etapa)) || closing.includes(row.status))) throw new ToolRefusal('Você não tem permissão para concluir, encerrar ou reabrir ordens de serviço');
+        throw new ToolRefusal(`A OS ${row.number} está "${row.statusLabel}": daqui só vai para ${(row.nextStatuses ?? []).join(', ') || 'nenhuma etapa'}`);
+      }
       if (input.etapa === 'cancelada' && !text(input.observacao)) throw new ToolRefusal('Para cancelar, informe o motivo');
       return {
         summary: `Passar a OS ${row.number} (${row.title}) de "${row.status}" para "${input.etapa}"?`,
