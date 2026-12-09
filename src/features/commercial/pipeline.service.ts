@@ -10,6 +10,7 @@ import { StockInventoryService } from 'src/features/stock/inventory.service';
 import { StockPpeService } from 'src/features/stock/ppe.service';
 import { StockRentalService } from 'src/features/stock/rental.service';
 import { ContractService } from './contract.service';
+import { CommercialStageService, STAGES_APPROVE_PERMISSION } from './stage.service';
 
 /**
  * "Minha esteira": o que está esperando pela pessoa, em cada área em que ela
@@ -31,13 +32,15 @@ const today = () => new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0
 @Injectable()
 export class PipelineService {
   constructor(private readonly prisma: PrismaService, private readonly contracts: ContractService, private readonly documents: EmployeeDocumentService, private readonly files: CompanyFileService,
-    private readonly stock: StockInventoryService, private readonly ppe: StockPpeService, private readonly rentals: StockRentalService) {}
+    private readonly stock: StockInventoryService, private readonly ppe: StockPpeService, private readonly rentals: StockRentalService,
+    private readonly stages: CommercialStageService) {}
 
   async mine(actor: PipelineActor): Promise<{ today: string; blocks: PipelineBlock[] }> {
     const can = (permission: string) => actor.permissions.includes(permission);
     const now = today();
     const blocks: Array<Promise<PipelineBlock[]>> = [];
     if (can('list_comercial')) blocks.push(this.followUps(actor, now));
+    if (can(STAGES_APPROVE_PERMISSION)) blocks.push(this.stageApprovals(actor));
     if (can('list_ordens_de_servico')) blocks.push(this.orders(actor, now, can('update_ordens_de_servico'), can('update_rdo')));
     if (can('list_ordens_de_servico')) blocks.push(this.teamDocuments(actor, now));
     if (can('list_pedidos_de_compra')) blocks.push(this.purchases(actor, can('approve_pedidos_de_compra'), can('update_pedidos_de_compra')));
@@ -53,6 +56,20 @@ export class PipelineService {
     if (can('list_entregas_epi')) blocks.push(this.ppeBlock(actor));
     if (can('list_locacoes')) blocks.push(this.rentalsToBill(actor));
     return { today: now, blocks: (await Promise.all(blocks)).flat() };
+  }
+
+  /** Comercial (CRM): propostas paradas numa etapa do funil esperando a aprovação desta pessoa. */
+  private async stageApprovals(actor: PipelineActor): Promise<PipelineBlock[]> {
+    const rows = await this.stages.pendingFor({ ...actor, seesAll: true });
+    if (!rows.length) return [];
+    return [{
+      key: 'etapas_aprovar', area: 'Comercial', title: 'Propostas para aprovar', hint: 'Paradas numa etapa do funil que pede a sua aprovação', count: rows.length,
+      total: round2(rows.reduce((sum, row) => sum + Number(row.total), 0)), link: '/comercial/propostas',
+      items: rows.slice(0, TOP).map((row) => ({
+        id: row.id, title: `${row.number} · ${row.customer.name}`, subtitle: [row.stage?.name, row.title].filter(Boolean).join(' · '),
+        link: `/comercial/propostas/${row.id}`, value: Number(row.total), late: false,
+      })),
+    }];
   }
 
   /** Bots: ações preparadas pelos assistentes (no sistema ou pelo MCP) esperando a confirmação da pessoa. */

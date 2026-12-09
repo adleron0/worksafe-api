@@ -61,7 +61,8 @@ export const worksafeActor: ActorProvider<Request> = {
 
 /** Permissões vêm do JWT (deflate+base64), com a mesma decodificação do AuthGuard. */
 export const worksafePermissions: PermissionChecker = {
-  has: (actor, permission) => (actor.permissions ?? []).includes(permission),
+  // "a|b" = basta uma delas (o crud-core aceita uma permissão por operação)
+  has: (actor, permission) => permission.split('|').some((option) => (actor.permissions ?? []).includes(option)),
 };
 
 /**

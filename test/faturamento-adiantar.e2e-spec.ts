@@ -74,11 +74,12 @@ describe('Faturamento: adiantar, vencimento e fechamento (e2e)', () => {
     const sent = (await api().patch(`/commercial/proposals/status/${proposal.id}`).set(h).send({ status: 'enviada' }).expect(200)).body;
     return { company, customer, h, proposal: sent };
   }
-  const aceitarPeloLink = (key: string) => api().post(`/commercial/public/proposals/${key}/accept`).set('X-Forwarded-For', `192.0.2.${++ipSeq}`)
-    .send({ name: 'Maria Souza', cpf: '529.982.247-25', role: 'Gerente de Suprimentos', email: 'maria@alfa.local', declaration: true, termsAccepted: true });
+  // como a página do cliente: aceita dizendo qual documento leu (o hash do congelado no envio)
+  const aceitarPeloLink = (sent: { publicKey: string; documentHash: string }) => api().post(`/commercial/public/proposals/${sent.publicKey}/accept`).set('X-Forwarded-For', `192.0.2.${++ipSeq}`)
+    .send({ name: 'Maria Souza', cpf: '529.982.247-25', role: 'Gerente de Suprimentos', email: 'maria@alfa.local', declaration: true, termsAccepted: true, hash: sent.documentHash });
   async function contratoAceito(extra: Record<string, unknown> = {}) {
     const base = await cenario(extra);
-    await aceitarPeloLink(base.proposal.publicKey).expect(201);
+    await aceitarPeloLink(base.proposal).expect(201);
     const list = (await api().get('/commercial/contracts').set(base.h).expect(200)).body;
     const contract = (await api().get(`/commercial/contracts/${list.rows[0].id}`).set(base.h).expect(200)).body;
     return { ...base, contract };

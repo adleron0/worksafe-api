@@ -15,10 +15,11 @@ import { WorkMeasurementService } from './work.service';
 import { ProgressMeasurementService } from './progress-measurement.service';
 import { PipelineService } from './pipeline.service';
 import { ProposalService } from './proposal.service';
+import { CommercialStageService } from './stage.service';
 
 @Module({
   imports: [EmailModule, OperationsModule, HrModule, FilesModule, StockModule],
-  providers: [ActivityService, CommercialService, ContractService, MeasurementService, WorkMeasurementService, ProgressMeasurementService, DocumentService, ProposalService, PipelineService, DealEvents, DealService],
-  exports: [ActivityService, CommercialService, ContractService, MeasurementService, WorkMeasurementService, ProgressMeasurementService, DocumentService, ProposalService, PipelineService, DealEvents, DealService],
+  providers: [ActivityService, CommercialService, ContractService, MeasurementService, WorkMeasurementService, ProgressMeasurementService, DocumentService, ProposalService, PipelineService, DealEvents, DealService, CommercialStageService],
+  exports: [ActivityService, CommercialService, ContractService, MeasurementService, WorkMeasurementService, ProgressMeasurementService, DocumentService, ProposalService, PipelineService, DealEvents, DealService, CommercialStageService],
 })
 export class CommercialModule {}

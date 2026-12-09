@@ -254,11 +254,12 @@ describe('Escritório virtual dos bots (e2e)', () => {
 
   it('recepção: só quem espera resposta, primeiro nome e só nas conversas que a pessoa vê', async () => {
     const { company, db } = await cenario();
-    const channel = await db.chat_Channel.create({ data: { companyId: company.id, name: 'Comercial', sector: 'comercial' } });
+    const sector = await db.chat_Sector.create({ data: { companyId: company.id, key: 'comercial', name: 'Comercial' } });
+    const channel = await db.chat_Channel.create({ data: { companyId: company.id, name: 'Comercial', sectorId: sector.id } });
     const other = await db.chat_Channel.create({ data: { companyId: company.id, name: 'Outro' } });
     const conv = async (ch: number, name: string, extra: Record<string, unknown>, hidden = false) => {
       const contact = await db.chat_Contact.create({ data: { companyId: company.id, channelId: ch, externalId: `${name}@s.whatsapp.net`, name, hidden } });
-      return db.chat_Conversation.create({ data: { companyId: company.id, channelId: ch, contactId: contact.id, lastMessageAt: new Date(), ...extra } });
+      return db.chat_Conversation.create({ data: { companyId: company.id, channelId: ch, contactId: contact.id, lastMessageAt: new Date(), sectorId: ch === channel.id ? sector.id : null, ...extra } });
     };
     const waiting = await conv(channel.id, 'Carlos Alberto Souza', { lastDirection: 'in', status: 'aberta' });
     await conv(channel.id, 'Respondido', { lastDirection: 'out', status: 'aberta' });
@@ -270,8 +271,8 @@ describe('Escritório virtual dos bots (e2e)', () => {
     expect(all.total).toBe(2);
     expect(all.visitors.map((v: any) => v.name).sort()).toEqual(['Carlos', 'Marta']);
     expect(JSON.stringify(all)).not.toContain('Souza');
-    // só da equipe do número Comercial
-    await db.chat_ChannelMember.create({ data: { channelId: channel.id, userId } });
+    // só da equipe do setor Comercial (fila sem dono)
+    await db.chat_SectorMember.create({ data: { sectorId: sector.id, userId } });
     const mine = (await api().get('/chat/visitors').set(auth(company.id, ['view_conversas'])).expect(200)).body;
     expect(mine.visitors.map((v: any) => v.conversationId)).toEqual([waiting.id]);
     await api().get('/chat/visitors').set(auth(company.id, ['usar_bots'])).expect(403);

@@ -1,4 +1,5 @@
 import { iso, isDate, positiveInt, text, todayBr } from './actors';
+import { LICENSE_SUBTYPES, typeOf as absenceTypeOf } from 'src/features/hr/absence';
 import type { ToolDeps } from './tool.deps';
 import { ToolContext, ToolDefinition, ToolRefusal } from './tool.types';
 
@@ -20,8 +21,9 @@ const bool = (description: string) => ({ type: 'boolean', description });
 const date = (description: string) => ({ type: 'string', description: `${description} (AAAA-MM-DD)` });
 
 const CONTRACTS = ['clt', 'pj', 'temporario', 'estagio'];
-const ABSENCES = ['ferias', 'afastamento', 'atestado'];
-const ABSENCE_LABEL: Record<string, string> = { ferias: 'férias', afastamento: 'afastamento', atestado: 'atestado médico' };
+const ABSENCES = ['ferias', 'atestado', 'licenca', 'folga', 'falta', 'afastamento'];
+const ABSENCE_LABEL: Record<string, string> = { ferias: 'férias', atestado: 'atestado médico', licenca: 'licença', folga: 'folga', falta: 'falta', afastamento: 'afastamento' };
+const LICENSES = LICENSE_SUBTYPES.map((item) => item.id);
 
 const has = (ctx: ToolContext, ...permissions: string[]) => permissions.every((permission) => ctx.permissions.includes(permission));
 const digits = (value: unknown) => String(value ?? '').replace(/\D/g, '');
@@ -330,25 +332,29 @@ export const HR_TOOLS: ToolDefinition[] = [
   {
     name: 'registrar_ausencia',
     title: 'Preparando o registro de ausência',
-    description: 'Lança férias, afastamento ou atestado médico no histórico do funcionário (a pessoa fica indisponível no mapa de alocação). Férias pedem início e fim; afastamento e atestado podem ficar sem fim (encerre depois com encerrar_ausencia). Avisa se a pessoa está escalada nesse período. Precisa da confirmação da pessoa no cartão.',
+    description: 'Lança férias, atestado médico, licença, folga, falta ou afastamento no histórico do funcionário (a pessoa fica indisponível no mapa de alocação). Férias, atestado e licença pedem início e fim; licença pede o tipo (maternidade, paternidade, casamento, luto, doação de sangue ou outra); folga e falta sem fim valem um dia; afastamento pode ficar sem fim (encerre depois com encerrar_ausencia). Avisa se a pessoa está escalada nesse período. Precisa da confirmação da pessoa no cartão.',
     inputSchema: obj({
       funcionarioId: int('Id do funcionário'), nome: str('Nome, se não souber o id'),
-      tipo: str('O que lançar', { enum: ABSENCES }), inicio: date('Primeiro dia'), fim: date('Último dia (obrigatório nas férias)'),
+      tipo: str('O que lançar', { enum: ABSENCES }), tipoLicenca: str('Só na licença: qual', { enum: LICENSES }), inicio: date('Primeiro dia'), fim: date('Último dia (obrigatório em férias, atestado e licença)'),
       motivo: str('Motivo/observação, sem CID nem diagnóstico (ex.: "atestado de 3 dias")'),
     }, ['tipo', 'inicio']),
     permissions: ['view_funcionarios', 'update_ocorrencias_funcionarios'],
     risk: 'sensitive',
     prepare: async (ctx, input, deps) => {
       const { id, name } = await employeeOf(ctx, deps, input);
-      if (!ABSENCES.includes(input.tipo)) throw new ToolRefusal('Tipo: ferias, afastamento ou atestado');
+      if (!ABSENCES.includes(input.tipo)) throw new ToolRefusal(`Tipo: ${ABSENCES.join(', ')}`);
+      if (input.tipo === 'licenca' && !LICENSES.includes(input.tipoLicenca)) throw new ToolRefusal(`Licença: diga qual (${LICENSES.join(', ')})`);
       if (!isDate(input.inicio)) throw new ToolRefusal('Início: use AAAA-MM-DD');
       if (input.fim !== undefined && input.fim !== null && input.fim !== '' && !isDate(input.fim)) throw new ToolRefusal('Fim: use AAAA-MM-DD');
       const start = String(input.inicio);
-      const end = input.fim ? String(input.fim) : null;
-      if (input.tipo === 'ferias' && !end) throw new ToolRefusal('Férias: informe até quando');
+      const kind = absenceTypeOf(input.tipo)!;
+      // folga e falta sem fim: um dia só (a rota faz o mesmo)
+      const end = input.fim ? String(input.fim) : kind.oneDayDefault ? start : null;
+      if (kind.endRequired && !end) throw new ToolRefusal(`${kind.name}: informe até quando`);
       if (end && end < start) throw new ToolRefusal('O fim não pode ser antes do início');
-      const type = input.tipo === 'ferias' ? 'ferias' : 'afastamento';
-      const reason = [input.tipo === 'atestado' ? 'Atestado médico' : '', text(input.motivo, 900)].filter(Boolean).join(': ') || null;
+      const type = kind.id;
+      const subtype = type === 'licenca' ? String(input.tipoLicenca) : null;
+      const reason = text(input.motivo, 900) || null;
 
       // mesmas regras da rota, para recusar antes do cartão (a rota confere de novo no clique)
       const row: any = await deps.api.call(ctx, 'GET', `employees/${id}`);
@@ -359,7 +365,7 @@ export const HR_TOOLS: ToolDefinition[] = [
 
       const details: { label: string; value: string }[] = [
         { label: 'Funcionário', value: `${name}${row.primaryRole ? ` (${row.primaryRole})` : ''}` },
-        { label: 'Tipo', value: ABSENCE_LABEL[input.tipo] },
+        { label: 'Tipo', value: subtype ? `${ABSENCE_LABEL[input.tipo]} (${LICENSE_SUBTYPES.find((item) => item.id === subtype)?.name.toLowerCase()})` : ABSENCE_LABEL[input.tipo] },
         { label: 'Período', value: end ? `${br(start)} a ${br(end)}` : `a partir de ${br(start)}, sem data de volta` },
       ];
       if (reason) details.push({ label: 'Motivo', value: reason });
@@ -375,12 +381,12 @@ export const HR_TOOLS: ToolDefinition[] = [
       return {
         summary: `Lançar ${ABSENCE_LABEL[input.tipo]} de ${name} ${end ? `de ${br(start)} a ${br(end)}` : `a partir de ${br(start)}`}?`,
         details,
-        payload: { employeeId: id, name, label: ABSENCE_LABEL[input.tipo], type, startDate: start, endDate: end, reason },
+        payload: { employeeId: id, name, label: ABSENCE_LABEL[input.tipo], type, subtype, startDate: start, endDate: end, reason },
       };
     },
     execute: async (ctx, payload, deps) => {
       const row: any = await deps.api.call(ctx, 'POST', `employees/${payload.employeeId}/events`, {
-        body: { type: payload.type, startDate: payload.startDate, endDate: payload.endDate, reason: payload.reason },
+        body: { type: payload.type, subtype: payload.subtype ?? null, startDate: payload.startDate, endDate: payload.endDate, reason: payload.reason },
       });
       const event = (row.events ?? []).find((item: any) => item.type === payload.type && item.startDate === payload.startDate);
       return {

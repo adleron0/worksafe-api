@@ -5,6 +5,7 @@ import type Redis from 'ioredis';
 import { CacheService } from 'src/common/cache/cache.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ChatActor } from './chat-channels.service';
+import { ChatAccess, ChatSectorsService } from './chat-sectors.service';
 
 /**
  * Tempo real da caixa de entrada (SSE).
@@ -18,7 +19,7 @@ import { ChatActor } from './chat-channels.service';
  * ticket de uso único (vale 60 s) com o login normal.
  */
 
-export type ChatEventKind = 'message' | 'status' | 'conversation' | 'channel';
+export type ChatEventKind = 'message' | 'status' | 'conversation' | 'channel' | 'alert';
 export interface ChatEvent {
   companyId: number;
   kind: ChatEventKind;
@@ -33,6 +34,10 @@ export interface ChatEvent {
   channelStatus?: string | null;
   channelName?: string | null;
   changed?: boolean;
+  /** só para estas pessoas (alertas de espera vão aos responsáveis do setor) */
+  targetUserIds?: number[];
+  /** além das `targetUserIds`, quem tem a visão geral */
+  toAll?: boolean;
 }
 
 interface Client {
@@ -40,8 +45,12 @@ interface Client {
   res: Response;
   companyId: number;
   userId: number;
+  permissions: string[];
   all: boolean;
+  /** números que a pessoa usa (avisos de conexão) */
   channelIds: Set<number>;
+  /** setores e papéis (quem vê cada conversa) */
+  access: ChatAccess;
   refreshedAt: number;
 }
 
@@ -49,6 +58,8 @@ const TOPIC = 'chat:events';
 const TICKET_TTL = 60;
 const PING_MS = 25000;
 const REFRESH_MS = 60000;
+/** De quanto em quanto tempo quem está com o sistema aberto conta como "visto" (presença no atendimento). */
+const SEEN_MS = 60000;
 
 @Injectable()
 export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
@@ -58,8 +69,9 @@ export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
   private subscribed = false;
   private seq = 0;
   private ping: NodeJS.Timeout | null = null;
+  private lastSeenWrite = 0;
 
-  constructor(private readonly cache: CacheService, private readonly prisma: PrismaService) {}
+  constructor(private readonly cache: CacheService, private readonly prisma: PrismaService, private readonly sectors: ChatSectorsService) {}
 
   onModuleInit() {
     try {
@@ -74,6 +86,7 @@ export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
     }
     this.ping = setInterval(() => {
       for (const client of this.clients.values()) client.res.write(': ping\n\n');
+      if (Date.now() - this.lastSeenWrite >= SEEN_MS - 1000) void this.markSeen();
     }, PING_MS);
     this.ping.unref?.();
   }
@@ -115,13 +128,19 @@ export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async visibleChannels(actor: { companyId: number; userId: number }) {
-    const rows = await this.prisma.chat_ChannelMember.findMany({ where: { userId: actor.userId, channel: { companyId: actor.companyId, active: true } }, select: { channelId: true } });
-    return new Set(rows.map((r) => r.channelId));
+    const rows = await this.prisma.chat_Channel.findMany({
+      where: { companyId: actor.companyId, active: true, OR: [{ members: { some: { userId: actor.userId } } }, { sector: { members: { some: { userId: actor.userId } } } }] },
+      select: { id: true },
+    });
+    return new Set(rows.map((r) => r.id));
   }
 
   async open(actor: ChatActor, res: Response) {
     const all = actor.permissions.includes('todas_conversas');
-    const client: Client = { id: ++this.seq, res, companyId: actor.companyId, userId: actor.userId, all, channelIds: all ? new Set() : await this.visibleChannels(actor), refreshedAt: Date.now() };
+    const client: Client = {
+      id: ++this.seq, res, companyId: actor.companyId, userId: actor.userId, permissions: actor.permissions, all,
+      channelIds: all ? new Set() : await this.visibleChannels(actor), access: await this.sectors.access(actor), refreshedAt: Date.now(),
+    };
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -131,6 +150,23 @@ export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
     res.write(`retry: 5000\nevent: ready\ndata: ${JSON.stringify({ at: Date.now() })}\n\n`);
     this.clients.set(client.id, client);
     res.on('close', () => this.clients.delete(client.id));
+    void this.markSeen([client]);
+  }
+
+  /**
+   * Quem está com o sistema aberto (fluxo conectado nesta réplica) conta como
+   * visto agora: é o que o rodízio usa para saber quem está por aí.
+   */
+  async markSeen(list = [...this.clients.values()]) {
+    if (list.length === this.clients.size) this.lastSeenWrite = Date.now();
+    const users = new Map(list.map((c) => [c.userId, c.companyId]));
+    if (!users.size) return;
+    const ids = [...users.keys()];
+    const companies = ids.map((id) => users.get(id)!);
+    await this.prisma.$executeRaw`
+      INSERT INTO "Chat_Presence" ("userId", "companyId", "available", "lastSeenAt", "updatedAt")
+      SELECT u, c, true, now(), now() FROM unnest(${ids}::int[], ${companies}::int[]) AS t(u, c)
+      ON CONFLICT ("userId") DO UPDATE SET "lastSeenAt" = now(), "updatedAt" = now()`.catch((error) => this.logger.warn(`Presença: ${error.message}`));
   }
 
   /** Quantas telas estão ouvindo nesta réplica (para os testes). */
@@ -144,15 +180,37 @@ export class ChatEventsService implements OnModuleInit, OnModuleDestroy {
       contactName: event.contactName ?? null, preview: event.preview ?? null, assignedUserId: event.assignedUserId ?? null,
       channelStatus: event.channelStatus ?? null, channelName: event.channelName ?? null, changed: !!event.changed,
     })}\n\n`;
+    // quem não vê a conversa só fica sabendo que "alguma conversa mudou" (para a fila sair da tela dele), sem nome nem prévia
+    const bare = event.kind === 'conversation' ? `event: chat\ndata: ${JSON.stringify({ kind: 'conversation', channelId: null, conversationId: event.conversationId ?? null, inbound: false, contactName: null, preview: null, assignedUserId: null, channelStatus: null, channelName: null, changed: false })}\n\n` : null;
+    // a conversa como está agora (setor e dono), lida uma vez por evento
+    let conversation: { sectorId: number | null; assignedUserId: number | null } | null | undefined;
+    const current = async () => {
+      if (conversation === undefined) {
+        conversation = event.conversationId
+          ? await this.prisma.chat_Conversation.findUnique({ where: { id: event.conversationId }, select: { sectorId: true, assignedUserId: true } }).catch(() => null)
+          : null;
+      }
+      return conversation;
+    };
     for (const client of this.clients.values()) {
       if (client.companyId !== event.companyId) continue;
+      if (event.targetUserIds && !event.targetUserIds.includes(client.userId) && !(event.toAll && client.all)) continue;
       if (!client.all) {
         if (Date.now() - client.refreshedAt > REFRESH_MS || event.kind === 'channel') {
           client.refreshedAt = Date.now();
           client.channelIds = await this.visibleChannels(client).catch(() => client.channelIds);
+          client.access = await this.sectors.access(client).catch(() => client.access);
         }
-        const mine = event.assignedUserId && event.assignedUserId === client.userId;
-        if (event.channelId && !client.channelIds.has(event.channelId) && !mine) continue;
+        // quem acabou de passar a conversa adiante recebe o aviso para tirá-la da lista
+        const mine = !!event.assignedUserId && event.assignedUserId === client.userId;
+        if (!mine) {
+          const conv = await current();
+          const visible = conv ? this.sectors.sees(client.userId, client.access, conv) : !event.channelId || client.channelIds.has(event.channelId);
+          if (!visible) {
+            if (bare && conv) client.res.write(bare);
+            continue;
+          }
+        }
       }
       client.res.write(payload);
     }

@@ -4,6 +4,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { AgentService } from 'src/features/ai/engine/agent.service';
 import { UsageService } from 'src/features/ai/engine/usage.service';
 import { McpOAuthService } from 'src/features/ai/mcp/mcp-oauth.service';
+import { CacheService } from 'src/common/cache/cache.service';
 import { ToolDeps } from 'src/features/ai/tools/tool.deps';
 import { ToolContext, ToolRefusal } from 'src/features/ai/tools/tool.types';
 import { CONVERSAS_ACTION_TOOLS, CONVERSAS_PERMISSIONS, CONVERSAS_READ_TOOLS } from 'src/features/ai/tools/public.tools';
@@ -12,7 +13,10 @@ import { ChatEventsService } from './chat-events.service';
 import { ChatInstagramService } from './chat-instagram.service';
 import { ChatSendService } from './chat-send.service';
 import { chatHooks } from './chat.hooks';
-import { SECTORS, normalizeSettings, outOfHours, previewOf } from './chat.settings';
+import { normalizeSettings, outOfHours, previewOf } from './chat.settings';
+import { ChatSectorsService } from './chat-sectors.service';
+import { ChatTicketsService } from './chat-tickets.service';
+import { sectorClosed } from './chat-queue.service';
 
 /**
  * Bots nas Conversas (WhatsApp e Instagram). O modo vem do número (Chat_Channel.botMode):
@@ -45,6 +49,8 @@ export class ChatBotService implements OnModuleInit {
   /** espera antes de agir (junta mensagens seguidas do cliente); 0 nos testes */
   delayMs = 6000;
   private readonly running = new Set<Promise<unknown>>();
+  /** o que chegou depois de subir já passou pelo caminho normal */
+  private readonly bootedAt = new Date();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -55,12 +61,47 @@ export class ChatBotService implements OnModuleInit {
     private readonly oauth: McpOAuthService,
     private readonly deps: ToolDeps,
     private readonly instagram: ChatInstagramService,
+    private readonly cache: CacheService,
+    private readonly sectors: ChatSectorsService,
+    private readonly tickets: ChatTicketsService,
   ) {}
 
   onModuleInit() {
     chatHooks.botInbound = (conversationId, messageId) => this.onInbound(conversationId, messageId);
     chatHooks.botHumanReply = (conversationId) => this.track(this.onHumanReply(conversationId, null));
     this.deps.chat = Object.assign(this.deps.chat ?? {}, { reply: (ctx: ToolContext, text: string) => this.toolReply(ctx, text), route: (ctx: ToolContext, input: { setor?: string; resumo?: string; motivo?: string }) => this.toolRoute(ctx, input) });
+    // a espera do bot fica só na memória: depois de um deploy, retoma o que ficou para trás
+    if (process.env.NODE_ENV !== 'test') setTimeout(() => void this.recoverMissed().catch((error) => this.logger.warn(`Bot: retomar conversas falhou: ${error?.message}`)), 20000);
+  }
+
+  /**
+   * Mensagens do cliente dos últimos minutos que ficaram sem o bot porque a API
+   * reiniciou durante a espera. Cada uma é retomada uma vez só (trava no Redis,
+   * vale com várias réplicas); handle() confere de novo se o bot ainda deve agir.
+   */
+  async recoverMissed(windowMs = 15 * 60000, before = this.bootedAt) {
+    const since = new Date(Date.now() - windowMs);
+    const conversations = await this.prisma.chat_Conversation.findMany({
+      where: { lastDirection: 'in', lastMessageAt: { gte: since }, status: { not: 'resolvida' }, channel: { active: true, status: 'conectado', defaultBotId: { not: null } } },
+      select: { id: true }, take: 100,
+    });
+    let resumed = 0;
+    for (const { id } of conversations) {
+      const last = await this.prisma.chat_Message.findFirst({ where: { conversationId: id, direction: { in: ['in', 'out'] } }, orderBy: { id: 'desc' }, select: { id: true, direction: true, origin: true, createdAt: true } });
+      if (!last || last.direction !== 'in' || last.origin === 'history' || last.createdAt < since || last.createdAt >= before) continue;
+      // o bot já agiu (rascunho, nota de que passou/falhou) depois dessa mensagem
+      const [suggested, noted] = await Promise.all([
+        this.prisma.chat_BotSuggestion.count({ where: { conversationId: id, forMessageId: last.id } }),
+        this.prisma.chat_Message.count({ where: { conversationId: id, id: { gt: last.id }, direction: 'note', origin: 'bot' } }),
+      ]);
+      if (suggested || noted) continue;
+      const fresh = await this.cache.client().set(`chat:bot:resume:${last.id}`, '1', 'EX', 3600, 'NX').catch(() => 'OK');
+      if (fresh !== 'OK') continue;
+      this.onInbound(id, last.id);
+      resumed++;
+    }
+    if (resumed) this.logger.log(`Bot: ${resumed} conversa(s) retomada(s) depois do reinício`);
+    return resumed;
   }
 
   /** Para os testes: espera o que estiver rodando. */
@@ -103,12 +144,27 @@ export class ChatBotService implements OnModuleInit {
     const channel = conversation.channel;
     const settings = normalizeSettings(channel.settings);
     if (conversation.botId) return { mode: 'atende', botId: conversation.botId };
+    const trail = channel.entry === 'trilha';
+    // ainda na trilha de entrada: quem responde é a trilha
+    if (trail && conversation.sectorId == null) return null;
+    // bot do setor (depois da triagem) vale mais que o do número
+    const sector = conversation.sectorId ? await this.prisma.chat_Sector.findUnique({ where: { id: conversation.sectorId } }) : null;
+    if (sector?.botId && sector.botMode !== 'desligado' && !sector.inactiveAt) {
+      if (sectorClosed(sector)) return sector.botOutOfHours && !conversation.assignedUserId ? { mode: 'atende', botId: sector.botId } : null;
+      if (sector.botMode === 'sugere') return { mode: 'sugere', botId: sector.botId };
+      return conversation.assignedUserId ? null : { mode: 'atende', botId: sector.botId };
+    }
+    if (sector?.botId && sector.botOutOfHours && !sector.inactiveAt && sectorClosed(sector)) {
+      return conversation.assignedUserId ? null : { mode: 'atende', botId: sector.botId };
+    }
     if (!channel.defaultBotId) return null;
     if (settings.horario.enabled && outOfHours(settings)) {
       // fora do horário: o bot assume (se ligado) só onde ninguém está atendendo
       return settings.bot.foraDoHorario && !conversation.assignedUserId ? { mode: 'atende', botId: channel.defaultBotId } : null;
     }
     if (channel.botMode === 'sugere') return { mode: 'sugere', botId: channel.defaultBotId };
+    // número com trilha: a triagem é da trilha; o bot do número só sugere
+    if (trail) return null;
     if (conversation.assignedUserId) return null;
     if (channel.botMode === 'triagem') {
       // só no começo: ninguém da empresa respondeu ainda nas últimas 12 h
@@ -251,7 +307,7 @@ export class ChatBotService implements OnModuleInit {
       conversation.botId = base.bot.id;
     }
     const name = base.bot.persona ?? base.bot.name;
-    const sectors = SECTORS.map((s) => `${s.id} (${s.name})`).join(', ');
+    const sectors = (await this.sectors.options(conversation.companyId)).map((s) => `${s.key} (${s.name})`).join(', ');
     const task = mode === 'triagem'
       ? `Você faz a TRIAGEM: cumprimente (se ainda não cumprimentou), entenda em poucas palavras o que o cliente quer e então use conversa_encaminhar com o setor certo e um resumo. Não resolva o assunto nem passe preço. Se precisar de uma informação para saber o setor, pergunte com conversa_responder (uma pergunta curta). Setores: ${sectors}.`
       : `Você ATENDE esta conversa sozinho(a): responda com conversa_responder, uma mensagem curta por vez. Use conversa_encaminhar (com setor e resumo) quando: o cliente pedir para falar com uma pessoa; o assunto for dinheiro (desconto, negociação, cobrança, pagamento); você não tiver certeza da resposta. Nunca invente preço, data ou vaga. Setores: ${sectors}.`;
@@ -302,18 +358,23 @@ export class ChatBotService implements OnModuleInit {
   private async toolRoute(ctx: ToolContext, input: { setor?: string; resumo?: string; motivo?: string }) {
     const conversation = await this.conversationOf(ctx);
     const bot = ctx.botId ? await this.prisma.ai_Bot.findUnique({ where: { id: ctx.botId } }) : null;
-    await this.handOver(conversation, input, bot);
-    return { message: `Conversa passada para ${input.setor ? SECTORS.find((s) => s.id === input.setor)?.name ?? input.setor : 'a equipe'}.` };
+    const sector = await this.handOver(conversation, input, bot);
+    return { message: `Conversa passada para ${sector?.name ?? 'a equipe'}.` };
   }
 
-  /** O bot sai: setor (se veio), sem bot, aberta, com uma nota para quem pegar. */
+  /** O bot sai: setor (se veio), sem bot, aberta, com uma nota para quem pegar. Mudou de setor = novo atendimento na fila dele. */
   private async handOver(conversation: Conversation, input: { setor?: string; resumo?: string; motivo?: string }, bot: Ai_Bot | null) {
-    const sector = input.setor && SECTORS.some((s) => s.id === input.setor) ? input.setor : null;
-    await this.prisma.chat_Conversation.update({ where: { id: conversation.id }, data: { botId: null, status: 'aberta', ...(sector ? { sector } : {}) } });
+    const sector = await this.sectors.byKey(conversation.companyId, input.setor);
+    const moved = !!sector && sector.id !== conversation.sectorId;
+    await this.prisma.chat_Conversation.update({ where: { id: conversation.id }, data: { botId: null, status: 'aberta', ...(moved ? { sectorId: sector.id, assignedUserId: null } : {}) } });
+    if (moved) await this.tickets.moved(conversation, { sectorId: sector.id, assignedUserId: null }, null);
     const name = bot ? bot.persona ?? bot.name : 'O bot';
-    const where = sector ? ` para ${SECTORS.find((s) => s.id === sector)!.name}` : '';
+    const where = sector ? ` para ${sector.name}` : '';
     const text = `${name} passou a conversa${where}. ${input.resumo ?? ''}${input.motivo ? ` (motivo: ${input.motivo})` : ''}`.trim();
     await this.note(conversation, text, bot?.id ?? null);
+    // na fila do setor: distribuição (rodízio/menos ocupado) e avisos
+    if (moved || !conversation.assignedUserId) await chatHooks.sectorEntered?.(conversation.id);
+    return sector;
   }
 
   private async note(conversation: { id: number; companyId: number; channelId: number; assignedUserId: number | null }, text: string, botId: number | null = null) {

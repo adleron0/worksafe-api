@@ -6,10 +6,10 @@ import { testDb } from './db';
  * A conversão da equipe antiga (gravada na OS) em dias da Escala, lida da própria
  * migração: o bloco entre `-- escala:inicio` e `-- escala:fim`.
  */
-const SQL = readFileSync(join(__dirname, '../../prisma/schema/migrations/20270127100000_escala_unica/migration.sql'), 'utf8');
+const SQL = readFileSync(join(__dirname, '../../prisma/schema/migrations/20270130100000_escala_unica/migration.sql'), 'utf8');
 const BLOCK = SQL.slice(SQL.indexOf('-- escala:inicio'), SQL.indexOf('-- escala:fim'));
 const REPORTS = SQL.slice(SQL.indexOf('-- rdo:inicio'), SQL.indexOf('-- rdo:fim'));
-const ORDER_SQL = readFileSync(join(__dirname, '../../prisma/schema/migrations/20270127110000_escala_ordem_rdo/migration.sql'), 'utf8');
+const ORDER_SQL = readFileSync(join(__dirname, '../../prisma/schema/migrations/20270130110000_escala_ordem_rdo/migration.sql'), 'utf8');
 const POSITIONS = ORDER_SQL.slice(ORDER_SQL.indexOf('-- ordem:inicio'), ORDER_SQL.indexOf('-- ordem:fim'));
 const split = (sql: string) => sql.split(/;\s*\n/).map((statement) => statement.replace(/^\s*--.*$/gm, '').trim()).filter(Boolean);
 const statements = (orderId?: number, sundays = false) => BLOCK

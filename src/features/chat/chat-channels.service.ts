@@ -7,7 +7,8 @@ import { ChatInstagramService } from './chat-instagram.service';
 import { ChatMedia, ChatMediaService } from './chat-media.service';
 import { TAG_COLORS } from './chat-library.service';
 import { Prisma } from '@prisma/client';
-import { BOT_MODES, phoneDigits, SECTORS, TERMS, TERMS_VERSION, normalizeSettings, spDayStart } from './chat.settings';
+import { ChatSectorsService } from './chat-sectors.service';
+import { BOT_MODES, phoneDigits, TERMS, TERMS_VERSION, normalizeSettings, spDayStart, phoneKey, phoneVariants } from './chat.settings';
 
 export interface ChatActor { userId: number; companyId: number; permissions: string[] }
 
@@ -21,7 +22,7 @@ export class ChatChannelsService {
   /** Último QR recebido pelo webhook (o Evolution troca a cada ~40 s). */
   private readonly qrCache = new Map<number, { qr: string; at: number }>();
 
-  constructor(private readonly prisma: PrismaService, private readonly provider: EvolutionProvider, private readonly events: ChatEventsService, private readonly instagram: ChatInstagramService, private readonly media: ChatMediaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly provider: EvolutionProvider, private readonly events: ChatEventsService, private readonly instagram: ChatInstagramService, private readonly media: ChatMediaService, private readonly sectors: ChatSectorsService) {}
 
   webhookUrl(channelId: number): string {
     const base = (process.env.CHAT_WEBHOOK_BASE || process.env.WEBHOOK_URL || 'https://api.worksafebrasil.com.br').replace(/\/+$/, '');
@@ -29,11 +30,13 @@ export class ChatChannelsService {
   }
 
   async meta(companyId: number) {
-    const [bots, users] = await Promise.all([
+    const [bots, users, sectors, flows] = await Promise.all([
       this.prisma.ai_Bot.findMany({ where: { companyId, active: true } as any, select: { id: true, name: true, persona: true, role: true, avatar: true, key: true }, orderBy: { name: 'asc' } }).catch(() => []),
       this.prisma.user.findMany({ where: { companyId, active: true } as any, select: { id: true, name: true, imageUrl: true } as any, orderBy: { name: 'asc' } }).catch(() => []),
+      this.sectors.options(companyId),
+      this.prisma.chat_Flow.findMany({ where: { companyId, inactiveAt: null }, select: { id: true, name: true, version: true }, orderBy: { id: 'asc' } }),
     ]);
-    return { sectors: SECTORS, botModes: BOT_MODES, terms: TERMS, defaults: normalizeSettings({}), bots, users, serverReady: this.provider.ready(), tagColors: TAG_COLORS };
+    return { flows: flows.map((f) => ({ id: f.id, name: f.name, published: f.version > 0 })), sectors, botModes: BOT_MODES, terms: TERMS, defaults: normalizeSettings({}), bots, users, serverReady: this.provider.ready(), tagColors: TAG_COLORS };
   }
 
   private async load(companyId: number, id: number) {
@@ -73,7 +76,7 @@ export class ChatChannelsService {
     await this.instagram.ensureChannel(actor.companyId).catch((error) => this.logger.warn(`Canal do Instagram: ${error?.message}`));
     const all = actor.permissions.includes('todas_conversas') || actor.permissions.includes('canais_conversas');
     const channels = await this.prisma.chat_Channel.findMany({
-      where: { companyId: actor.companyId, active: true, ...(all ? {} : { members: { some: { userId: actor.userId } } }) },
+      where: { companyId: actor.companyId, active: true, ...(all ? {} : { OR: [{ members: { some: { userId: actor.userId } } }, { sector: { members: { some: { userId: actor.userId } } } }] }) },
       include: { members: { select: { userId: true } } },
       orderBy: { id: 'asc' },
     });
@@ -110,16 +113,20 @@ export class ChatChannelsService {
       if (!name) throw new BadRequestException('Dê um nome para o número (ex.: WhatsApp Serviços).');
       data.name = name.slice(0, 120);
     }
-    if (body.sector !== undefined) {
-      const sector = body.sector ? String(body.sector) : null;
-      if (sector && !SECTORS.some((s) => s.id === sector)) throw new BadRequestException('Setor inválido');
-      data.sector = sector;
+    if (body.sectorId !== undefined) {
+      if (!body.sectorId) throw new BadRequestException('Escolha o setor para onde as conversas deste número vão.');
+      data.sectorId = Number(body.sectorId);
     }
     if (body.botMode !== undefined) {
       if (!BOT_MODES.some((m) => m.id === body.botMode)) throw new BadRequestException('Modo do bot inválido');
       data.botMode = body.botMode;
     }
     if (body.defaultBotId !== undefined) data.defaultBotId = body.defaultBotId ? Number(body.defaultBotId) : null;
+    if (body.entry !== undefined) {
+      if (!['direto', 'trilha'].includes(String(body.entry))) throw new BadRequestException('Entrada inválida');
+      data.entry = String(body.entry);
+    }
+    if (body.flowId !== undefined) data.flowId = body.flowId ? Number(body.flowId) : null;
     if (body.color !== undefined) data.color = /^#[0-9a-f]{6}$/i.test(String(body.color)) ? String(body.color) : null;
     if (body.settings !== undefined) data.settings = normalizeSettings(body.settings) as any;
     if (body.historyDays !== undefined) data.historyDays = Math.min(90, Math.max(0, Math.round(Number(body.historyDays) || 0)));
@@ -140,9 +147,32 @@ export class ChatChannelsService {
     if (!bot) throw new BadRequestException('Bot não encontrado');
   }
 
+  /** Aceita também o código do setor (`sector: 'financeiro'`), como antes dos setores cadastrados. */
+  private async sectorKey(companyId: number, body: Record<string, unknown>) {
+    if (body.sectorId !== undefined || !body.sector) return body;
+    const sector = await this.sectors.byKey(companyId, String(body.sector));
+    if (!sector) throw new BadRequestException('Setor inválido');
+    return { ...body, sectorId: sector.id };
+  }
+
+  /** Entrada pela trilha: precisa de uma trilha publicada da empresa. */
+  private async assertEntry(companyId: number, data: Record<string, unknown>, current?: { entry: string; flowId: number | null }) {
+    const entry = (data.entry ?? current?.entry ?? 'direto') as string;
+    const flowId = (data.flowId !== undefined ? data.flowId : current?.flowId ?? null) as number | null;
+    if (entry !== 'trilha') return;
+    if (!flowId) throw new BadRequestException('Escolha a trilha de entrada do número.');
+    const flow = await this.prisma.chat_Flow.findFirst({ where: { id: flowId, companyId, inactiveAt: null } });
+    if (!flow) throw new BadRequestException('Trilha não encontrada.');
+    if (!flow.published) throw new BadRequestException('Publique a trilha antes de usar num número.');
+  }
+
   async create(actor: ChatActor, body: Record<string, unknown>) {
+    body = await this.sectorKey(actor.companyId, body);
     const data = this.clean(body, false);
     await this.assertBot(actor.companyId, data.defaultBotId);
+    await this.assertEntry(actor.companyId, data);
+    if (data.sectorId) await this.sectors.assert(actor.companyId, data.sectorId);
+    else data.sectorId = await this.sectors.fallback(actor.companyId);
     const count = await this.prisma.chat_Channel.count({ where: { companyId: actor.companyId } });
     const channel = await this.prisma.chat_Channel.create({
       data: { companyId: actor.companyId, type: 'whatsapp', provider: 'evolution', color: COLORS[count % COLORS.length], settings: normalizeSettings({}) as any, ...data } as any,
@@ -153,8 +183,11 @@ export class ChatChannelsService {
 
   async update(actor: ChatActor, id: number, body: Record<string, unknown>) {
     const current = await this.load(actor.companyId, id);
+    body = await this.sectorKey(actor.companyId, body);
     const data = this.clean(body, true);
     await this.assertBot(actor.companyId, data.defaultBotId);
+    await this.assertEntry(actor.companyId, data, current);
+    if (data.sectorId) await this.sectors.assert(actor.companyId, data.sectorId);
     await this.prisma.chat_Channel.update({ where: { id }, data: data as any });
     if (body.memberIds !== undefined) await this.saveMembers(actor.companyId, id, body.memberIds);
     return this.get(actor, id);
@@ -296,11 +329,13 @@ export class ChatChannelsService {
   async hidePhone(actor: ChatActor, id: number, body: { phone?: unknown; name?: unknown }) {
     const channel = await this.load(actor.companyId, id);
     if (channel.type !== 'whatsapp') throw new BadRequestException('No Instagram, oculte pela própria conversa.');
-    const phone = phoneDigits(String(body.phone ?? ''));
+    const phone = phoneKey(String(body.phone ?? ''));
     if (phone.length < 12 || phone.length > 13) throw new BadRequestException('Digite o celular com DDD (ex.: 11 91234-5678).');
     const jid = `${phone}@s.whatsapp.net`;
-    const found = await this.prisma.chat_Contact.findMany({ where: { channelId: id, OR: [{ externalId: jid }, { phone }] } });
-    if (!found.some((c) => c.externalId === jid)) {
+    // com e sem o nono dígito: o WhatsApp pode identificar a pessoa de um jeito ou de outro
+    const phones = phoneVariants(phone);
+    const found = await this.prisma.chat_Contact.findMany({ where: { channelId: id, OR: [{ externalId: { in: phones.map((p) => `${p}@s.whatsapp.net`) } }, { phone: { in: phones } }] } });
+    if (!found.length) {
       found.push(await this.prisma.chat_Contact.create({ data: { companyId: actor.companyId, channelId: id, externalId: jid, phone, name: body.name ? String(body.name).slice(0, 160) : null } }));
     }
     for (const contact of found) await this.hideContact(contact.id, actor.userId);

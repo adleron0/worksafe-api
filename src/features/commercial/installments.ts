@@ -34,3 +34,14 @@ export function workMarksProblem(installments: Array<{ dueRule: string; workPerc
   }
   return null;
 }
+
+/**
+ * O que impede as parcelas de irem para o cliente: a soma tem que fechar o
+ * total e os marcos de % da obra têm que crescer. Vale para o envio da proposta
+ * e para a venda rápida, que nasce aceita.
+ */
+export function installmentsProblem(total: number, installments: Array<{ percent: number | null; amount: number | null; dueRule: string; workPercent?: number | null }>): string | null {
+  const planned = installmentValues(total, installments).reduce((sum, value) => sum + value, 0);
+  if (Math.abs(planned - round2(total)) > 0.005) return 'As parcelas não somam o total da proposta';
+  return workMarksProblem(installments);
+}

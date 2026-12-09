@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { EvolutionProvider } from './providers/evolution.provider';
 import { ChatChannelsService, ChatActor } from './chat-channels.service';
-import { SECTORS, normalizeSettings, spDayStart } from './chat.settings';
+import { normalizeSettings, spDayStart } from './chat.settings';
 
 const DAY = 86400000;
 const median = (values: number[]) => {
@@ -151,7 +151,7 @@ export class ChatMetricsService implements OnModuleInit, OnModuleDestroy {
     this.allowed(actor);
     const days = [1, 7, 30, 90].includes(Number(query.days)) ? Number(query.days) : 30;
     const from = days === 1 ? spDayStart() : new Date(spDayStart().getTime() - (days - 1) * DAY);
-    const channels = await this.prisma.chat_Channel.findMany({ where: { companyId: actor.companyId, active: true, ...(Number(query.channelId) > 0 ? { id: Number(query.channelId) } : {}) }, select: { id: true, name: true, color: true, type: true, sector: true } });
+    const channels = await this.prisma.chat_Channel.findMany({ where: { companyId: actor.companyId, active: true, ...(Number(query.channelId) > 0 ? { id: Number(query.channelId) } : {}) }, select: { id: true, name: true, color: true, type: true, sectorId: true } });
     const ids = channels.map((c) => c.id);
     const empty = { days, from, channels: channels.map((c) => ({ id: c.id, name: c.name })), totals: null, firstResponse: null, bySector: [], byUser: [], byChannel: [], byDay: [], byHour: [] };
     if (!ids.length) return empty;
@@ -192,12 +192,13 @@ export class ChatMetricsService implements OnModuleInit, OnModuleDestroy {
         GROUP BY 1`,
       this.prisma.chat_Contact.count({ where: { companyId: actor.companyId, channelId: { in: ids }, hidden: false, firstInboundAt: { gte: from } } }),
       this.prisma.chat_Conversation.count({ where: { companyId: actor.companyId, channelId: { in: ids }, status: 'resolvida', resolvedAt: { gte: from } } }),
-      this.prisma.chat_Conversation.findMany({ where: { companyId: actor.companyId, channelId: { in: ids }, OR: [{ lastMessageAt: { gte: from } }, { status: { not: 'resolvida' } }] }, select: { id: true, channelId: true, sector: true, assignedUserId: true, status: true } }),
+      this.prisma.chat_Conversation.findMany({ where: { companyId: actor.companyId, channelId: { in: ids }, OR: [{ lastMessageAt: { gte: from } }, { status: { not: 'resolvida' } }] }, select: { id: true, channelId: true, sectorId: true, assignedUserId: true, status: true } }),
     ]);
 
     const convById = new Map(conversations.map((c) => [c.id, c]));
     const channelById = new Map(channels.map((c) => [c.id, c]));
-    const sectorOf = (conversationId: number, channelId: number) => convById.get(conversationId)?.sector ?? channelById.get(channelId)?.sector ?? null;
+    const sectorOf = (conversationId: number, channelId: number) => convById.get(conversationId)?.sectorId ?? channelById.get(channelId)?.sectorId ?? null;
+    const sectorRows = await this.prisma.chat_Sector.findMany({ where: { companyId: actor.companyId }, select: { id: true, name: true } });
     const waitOf = (t: (typeof turns)[number]) => (t.answered ? Math.max(0, (t.answered.getTime() - t.asked.getTime()) / 1000) : null);
     const isBot = (t: { botId: number | null; origin: string | null }) => !!t.botId || t.origin === 'bot';
 
@@ -235,7 +236,7 @@ export class ChatMetricsService implements OnModuleInit, OnModuleDestroy {
 
     // por setor
     const sectors = new Map<string, { conversations: Set<number>; inbound: number; outbound: number; turns: typeof turns }>();
-    const sectorKey = (s: string | null) => s ?? 'sem_setor';
+    const sectorKey = (s: number | null) => (s == null ? 'sem_setor' : String(s));
     for (const [conversationId, c] of perConv) {
       const conv = convById.get(conversationId);
       const key = sectorKey(sectorOf(conversationId, conv?.channelId ?? 0));
@@ -253,9 +254,9 @@ export class ChatMetricsService implements OnModuleInit, OnModuleDestroy {
     const bySector = [...sectors.entries()].map(([key, e]) => {
       const fr = summarize(e.turns);
       return {
-        sector: key === 'sem_setor' ? null : key, name: SECTORS.find((s) => s.id === key)?.name ?? 'Sem setor',
+        sector: key === 'sem_setor' ? null : Number(key), name: sectorRows.find((s) => String(s.id) === key)?.name ?? 'Sem setor',
         conversations: e.conversations.size, inbound: e.inbound, outbound: e.outbound,
-        open: openNow.filter((c) => sectorKey(c.sector ?? channelById.get(c.channelId)?.sector ?? null) === key).length,
+        open: openNow.filter((c) => sectorKey(c.sectorId ?? channelById.get(c.channelId)?.sectorId ?? null) === key).length,
         medianSec: fr.medianSec, within1h: fr.within1h, unanswered: fr.unanswered,
       };
     }).sort((a, b) => b.conversations - a.conversations);

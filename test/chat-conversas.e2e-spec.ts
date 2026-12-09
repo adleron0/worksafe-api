@@ -105,7 +105,7 @@ describe('Conversas: WhatsApp pelo Evolution (e2e)', () => {
 
     const list = await api().get('/chat/conversations').set(auth(company.id)).expect(200);
     expect(list.body.items).toHaveLength(1);
-    expect(list.body.items[0]).toMatchObject({ sector: 'servicos', unread: 1, lastMessagePreview: 'Bom dia, queria um orçamento', customer: { id: customer.id, name: 'Construtora Alfa' }, contact: { phone: '5511988887777', name: 'Carlos Cliente' } });
+    expect(list.body.items[0]).toMatchObject({ sector: { name: 'Serviços' }, ticketId: expect.any(Number), unread: 1, lastMessagePreview: 'Bom dia, queria um orçamento', customer: { id: customer.id, name: 'Construtora Alfa' }, contact: { phone: '5511988887777', name: 'Carlos Cliente' } });
     expect(list.body.counts).toMatchObject({ abertas: 1, sem_dono: 1, nao_lidas: 1 });
     expect(await db.chat_Message.count()).toBe(1);
   });
@@ -192,7 +192,7 @@ describe('Conversas: WhatsApp pelo Evolution (e2e)', () => {
     expect(channel.statusReason).toMatch(/bloqueou/);
   });
 
-  it('quem não vê tudo enxerga só os números da sua equipe; assumir, transferir e resolver deixam histórico', async () => {
+  it('quem não vê tudo enxerga só a fila dos seus setores; assumir, transferir e resolver deixam histórico', async () => {
     const { company, db } = await cenario();
     const other = await makeSeller(company.id);
     const { id, secret } = await conectado(company.id);
@@ -203,15 +203,17 @@ describe('Conversas: WhatsApp pelo Evolution (e2e)', () => {
     expect(outsider.body.items).toHaveLength(0);
     await api().get(`/chat/conversations/${conv.id}`).set(auth(company.id, ['view_conversas'], other.id)).expect(404);
 
-    await api().put(`/chat/channels/${id}`).set(auth(company.id)).send({ memberIds: [userId, other.id] }).expect(200);
+    const servicos = await db.chat_Sector.findFirstOrThrow({ where: { companyId: company.id, key: 'servicos' } });
+    const comercial = await db.chat_Sector.findFirstOrThrow({ where: { companyId: company.id, key: 'comercial' } });
+    await api().patch(`/chat/sectors/${servicos.id}`).set(auth(company.id)).send({ members: [{ userId: other.id }] }).expect(200);
     const insider = await api().get('/chat/conversations').set(auth(company.id, ['view_conversas', 'responder_conversas'], other.id)).expect(200);
     expect(insider.body.items).toHaveLength(1);
 
     await api().patch(`/chat/conversations/${conv.id}`).set(auth(company.id, ['view_conversas'], other.id)).send({ assignedUserId: 'me' }).expect(200);
-    await api().patch(`/chat/conversations/${conv.id}`).set(auth(company.id)).send({ sector: 'comercial' }).expect(200);
+    await api().patch(`/chat/conversations/${conv.id}`).set(auth(company.id)).send({ sectorId: comercial.id }).expect(200);
     const done = await api().patch(`/chat/conversations/${conv.id}`).set(auth(company.id)).send({ status: 'resolvida' }).expect(200);
     expect(done.body.status).toBe('resolvida');
-    expect(done.body.messages.filter((m: any) => m.direction === 'note').map((m: any) => m.text)).toEqual(['Assumiu a conversa', 'Transferida para o setor Comercial', 'Conversa resolvida']);
+    expect(done.body.messages.filter((m: any) => m.direction === 'note').map((m: any) => m.text)).toEqual(['Assumiu a conversa', 'Transferida para Comercial', 'Conversa resolvida']);
 
     // cliente escreve de novo: reabre
     await hook(id, secret, inbound('V2', '5511933332222', 'mais uma coisa')).expect(200);

@@ -12,4 +12,8 @@ export const chatHooks: {
   botHumanReply: ((conversationId: number) => void) | null;
   /** áudio baixado: a transcrição decide se roda (registrado pelo ChatTranscribeService) */
   audioReady?: ((messageId: number) => void) | null;
-} = { instagramMessage: null, botInbound: null, botHumanReply: null, audioReady: null };
+  /** cliente escreveu no Direct: trilha → fila do setor → bot (registrado pelo ChatFlowService) */
+  afterInbound?: ((conversationId: number, messageId: number, opts: { reopened: boolean; resolvedAt: Date | null }) => Promise<void>) | null;
+  /** o bot passou a conversa para um setor: distribuição e avisos da fila (registrado pelo ChatFlowService) */
+  sectorEntered?: ((conversationId: number) => unknown) | null;
+} = { instagramMessage: null, botInbound: null, botHumanReply: null, audioReady: null, afterInbound: null, sectorEntered: null };

@@ -127,11 +127,12 @@ describe('Conversas fase 3: respostas rápidas e etiquetas (e2e)', () => {
     const { company } = await cenario();
     const READ = ['view_conversas'];
     await api().post('/chat/quick-replies').set(auth(company.id, READ)).send({ shortcut: 'x', text: 'y' }).expect(403);
-    const a = (await api().post('/chat/quick-replies').set(auth(company.id)).send({ shortcut: ' Orçamento Rápido ', title: 'Pedir dados do orçamento', text: 'Olá {primeiro_nome}! Me passa o endereço?', sector: 'servicos' }).expect(201)).body;
-    expect(a).toMatchObject({ shortcut: 'orcamento-rapido', title: 'Pedir dados do orçamento', sector: 'servicos', uses: 0 });
+    const servicos = (await api().get('/chat/sectors').set(auth(company.id)).expect(200)).body.find((s: { key: string }) => s.key === 'servicos');
+    const a = (await api().post('/chat/quick-replies').set(auth(company.id)).send({ shortcut: ' Orçamento Rápido ', title: 'Pedir dados do orçamento', text: 'Olá {primeiro_nome}! Me passa o endereço?', sectorId: servicos.id }).expect(201)).body;
+    expect(a).toMatchObject({ shortcut: 'orcamento-rapido', title: 'Pedir dados do orçamento', sectorId: servicos.id, uses: 0 });
     expect((await api().post('/chat/quick-replies').set(auth(company.id)).send({ shortcut: 'orcamento-rapido', text: 'outra' }).expect(409)).body.message).toMatch(/\/orcamento-rapido/);
     await api().post('/chat/quick-replies').set(auth(company.id)).send({ shortcut: 'z', text: '' }).expect(400);
-    await api().post('/chat/quick-replies').set(auth(company.id)).send({ shortcut: 'z', text: 'ok', sector: 'marte' }).expect(400);
+    await api().post('/chat/quick-replies').set(auth(company.id)).send({ shortcut: 'z', text: 'ok', sectorId: 999999 }).expect(400);
     const b = (await api().post('/chat/quick-replies').set(auth(company.id)).send({ shortcut: 'pix', text: 'Nossa chave PIX é o CNPJ.' }).expect(201)).body;
     expect(b.title).toBe('pix');
     await api().post(`/chat/quick-replies/${b.id}/used`).set(auth(company.id, READ)).expect(200);

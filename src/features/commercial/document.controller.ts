@@ -73,6 +73,9 @@ export class PublicProposalController {
   @Public() @Throttle({ default: { limit: 60, ttl: 60000 } }) @Get(':key')
   view(@Param('key') key: string, @Req() req: Request) { return this.documents.publicView(key, metaOf(req)); }
 
+  @Public() @Throttle({ default: { limit: 30, ttl: 60000 } }) @Get(':key/files/:fileId')
+  file(@Param('key') key: string, @Param('fileId', ParseIntPipe) fileId: number, @Query('download') download?: string) { return this.documents.publicFile(key, fileId, download === '1'); }
+
   @Public() @Throttle({ default: { limit: 5, ttl: 60000 } }) @Post(':key/code')
   code(@Param('key') key: string) { return this.documents.requestCode(key); }
 

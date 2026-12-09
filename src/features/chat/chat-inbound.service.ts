@@ -2,13 +2,19 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Chat_Channel, Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ChatChannelsService } from './chat-channels.service';
-import { isOptOut, normalizeSettings, outOfHours, phoneDigits, previewOf } from './chat.settings';
+import { isOptOut, normalizeSettings, outOfHours, phoneDigits, phoneKey, phoneVariants, previewOf } from './chat.settings';
 import { ChatSendService } from './chat-send.service';
 import { ChatEventsService } from './chat-events.service';
 import { ChatBotService } from './chat-bot.service';
 import { ChatMediaService, MEDIA_TYPES } from './chat-media.service';
+import { ChatFlowService } from './chat-flow.service';
 
 type Json = Record<string, any>;
+
+/** Quem escreveu: jid usado pelo WhatsApp, telefone e o @lid (quando vier). `typed` = digitado na tela, não veio do WhatsApp. */
+export interface ChatWho { jid: string; phone: string | null; lid?: string | null; pushName?: string | null; typed?: boolean }
+
+const isP2002 = (error: unknown) => (error as Prisma.PrismaClientKnownRequestError)?.code === 'P2002';
 
 export function readMessage(message: Json | undefined): { type: string; text: string; media: Json | null } {
   const m = message ?? {};
@@ -51,6 +57,7 @@ export class ChatInboundService {
     private readonly events: ChatEventsService,
     private readonly media: ChatMediaService,
     private readonly bot: ChatBotService,
+    private readonly flow: ChatFlowService,
   ) {}
 
   async handle(channel: Chat_Channel, body: Json) {
@@ -94,39 +101,84 @@ export class ChatInboundService {
     }
   }
 
-  private jidOf(key: Json): { jid: string; phone: string | null } | null {
+  jidOf(key: Json): ChatWho | null {
     const remote = String(key?.remoteJid ?? '');
     if (!remote || remote.endsWith('@g.us') || remote === 'status@broadcast' || remote.endsWith('@broadcast') || remote.endsWith('@newsletter')) return null;
     const alt = [key?.remoteJidAlt, key?.senderPn, key?.participantPn].find((v) => typeof v === 'string' && v.includes('@s.whatsapp.net')) as string | undefined;
+    const lid = [remote, key?.remoteJidAlt, key?.senderLid, key?.participantLid].find((v) => typeof v === 'string' && v.endsWith('@lid')) as string | undefined;
     const pnJid = remote.endsWith('@s.whatsapp.net') ? remote : alt;
-    const phone = pnJid ? phoneDigits(pnJid.split('@')[0].split(':')[0]) : null;
-    return { jid: pnJid ?? remote, phone };
+    const phone = pnJid ? phoneKey(pnJid.split('@')[0].split(':')[0]) : null;
+    return { jid: pnJid ?? remote, phone, lid: lid ?? null };
   }
 
-  /** O contato foi ocultado (pelo jid ou pelo telefone)? */
-  async hidden(channelId: number, who: { jid: string; phone: string | null }) {
-    const found = await this.prisma.chat_Contact.findFirst({ where: { channelId, hidden: true, OR: [{ externalId: who.jid }, ...(who.phone ? [{ phone: who.phone }] : [])] }, select: { id: true } });
+  /** Telefone nas formas que o WhatsApp usa (com e sem o nono dígito), como jid. */
+  private jidsOf(phone: string | null | undefined) {
+    return phoneVariants(phone).map((p) => `${p}@s.whatsapp.net`);
+  }
+
+  /** O contato foi ocultado (pelo jid, @lid ou telefone, com ou sem o nono dígito)? */
+  async hidden(channelId: number, who: ChatWho) {
+    const phones = phoneVariants(who.phone);
+    const found = await this.prisma.chat_Contact.findFirst({
+      where: { channelId, hidden: true, OR: [{ externalId: { in: [who.jid, ...this.jidsOf(who.phone)] } }, ...(phones.length ? [{ phone: { in: phones } }] : []), ...(who.lid ? [{ lid: who.lid }, { externalId: who.lid }] : [])] },
+      select: { id: true },
+    });
     return !!found;
   }
 
+  /**
+   * O contato que já existe para esta pessoa: pelo jid; senão pelo @lid; senão
+   * pelo telefone com ou sem o nono dígito (o WhatsApp manda um, a equipe digita o outro).
+   */
+  private async findContact(channelId: number, who: ChatWho) {
+    const exact = await this.prisma.chat_Contact.findUnique({ where: { channelId_externalId: { channelId, externalId: who.jid } } });
+    if (exact) return exact;
+    const phones = phoneVariants(who.phone);
+    const or: Prisma.Chat_ContactWhereInput[] = [
+      ...(who.lid ? [{ lid: who.lid }, { externalId: who.lid }] : []),
+      ...(phones.length ? [{ externalId: { in: this.jidsOf(who.phone) } }, { phone: { in: phones } }] : []),
+    ];
+    if (!or.length) return null;
+    // a que tem conversa mais recente primeiro (se já houver duplicada de antes)
+    return this.prisma.chat_Contact.findFirst({ where: { channelId, OR: or }, orderBy: { updatedAt: 'desc' } });
+  }
+
   /** Acha (ou cria) contato e conversa; vincula o cliente pelo telefone. */
-  async contactAndConversation(channel: Chat_Channel, who: { jid: string; phone: string | null; pushName?: string | null }) {
-    let contact = await this.prisma.chat_Contact.findUnique({ where: { channelId_externalId: { channelId: channel.id, externalId: who.jid } } });
+  async contactAndConversation(channel: Chat_Channel, who: ChatWho) {
+    let contact = await this.findContact(channel.id, who);
     if (!contact) {
       const customerId = who.phone ? await this.findCustomer(channel.companyId, who.phone) : null;
       contact = await this.prisma.chat_Contact
-        .create({ data: { companyId: channel.companyId, channelId: channel.id, externalId: who.jid, phone: who.phone, pushName: who.pushName ?? null, customerId } })
+        .create({ data: { companyId: channel.companyId, channelId: channel.id, externalId: who.jid, phone: who.phone, lid: who.lid ?? null, pushName: who.pushName ?? null, customerId } })
         .catch(async (error) => {
-          if ((error as Prisma.PrismaClientKnownRequestError).code === 'P2002') return this.prisma.chat_Contact.findUniqueOrThrow({ where: { channelId_externalId: { channelId: channel.id, externalId: who.jid } } });
+          if (isP2002(error)) return this.prisma.chat_Contact.findUniqueOrThrow({ where: { channelId_externalId: { channelId: channel.id, externalId: who.jid } } });
           throw error;
         });
-    } else if (who.pushName && who.pushName !== contact.pushName) {
-      contact = await this.prisma.chat_Contact.update({ where: { id: contact.id }, data: { pushName: who.pushName } });
+    } else {
+      const data: Prisma.Chat_ContactUpdateInput = {};
+      if (who.pushName && who.pushName !== contact.pushName) data.pushName = who.pushName;
+      if (who.lid && contact.lid !== who.lid) data.lid = who.lid;
+      if (who.phone && !contact.phone) data.phone = who.phone;
+      // o jid de verdade é o que o WhatsApp mandou: troca o digitado (ou o @lid) por ele
+      const real = !who.typed && who.jid.endsWith('@s.whatsapp.net') && contact.externalId !== who.jid;
+      if (real) {
+        if (contact.externalId.endsWith('@lid') && !contact.lid) data.lid = contact.externalId;
+        data.externalId = who.jid;
+        data.phone = who.phone ?? contact.phone;
+      }
+      if (Object.keys(data).length) {
+        contact = await this.prisma.chat_Contact.update({ where: { id: contact.id }, data }).catch(async (error) => {
+          if (!isP2002(error)) throw error;
+          // outro contato já tem esse jid (duplicado de antes): fica como está, só sem trocar o jid
+          const { externalId: _skip, ...rest } = data;
+          return Object.keys(rest).length ? this.prisma.chat_Contact.update({ where: { id: contact!.id }, data: rest }) : contact!;
+        });
+      }
     }
     let conversation = await this.prisma.chat_Conversation.findUnique({ where: { channelId_contactId: { channelId: channel.id, contactId: contact.id } } });
     if (!conversation) {
       conversation = await this.prisma.chat_Conversation
-        .create({ data: { companyId: channel.companyId, channelId: channel.id, contactId: contact.id, sector: channel.sector } })
+        .create({ data: { companyId: channel.companyId, channelId: channel.id, contactId: contact.id, sectorId: channel.entry === 'trilha' ? null : channel.sectorId } })
         .catch(async (error) => {
           if ((error as Prisma.PrismaClientKnownRequestError).code === 'P2002') return this.prisma.chat_Conversation.findUniqueOrThrow({ where: { channelId_contactId: { channelId: channel.id, contactId: contact!.id } } });
           throw error;
@@ -135,16 +187,20 @@ export class ChatInboundService {
     return { contact, conversation };
   }
 
-  /** Cliente cujo telefone (ou de um contato dele) termina com os mesmos 10 dígitos. */
+  /**
+   * Cliente cujo telefone (ou de um contato dele) é o mesmo: DDD + número, com
+   * ou sem o nono dígito ("(11) 98888-7777" bate com 551188887777 do WhatsApp).
+   */
   async findCustomer(companyId: number, phone: string): Promise<number | null> {
-    const tail = phone.replace(/\D/g, '').slice(-10);
-    if (tail.length < 10) return null;
+    // últimos 10 dígitos das duas formas: 1988887777 (com o 9) e 1188887777 (sem)
+    const tails = [...new Set(phoneVariants(phone).map((p) => p.slice(-10)))].filter((t) => t.length === 10);
+    if (!tails.length) return null;
     const rows = await this.prisma.$queryRaw<{ id: number }[]>`
       SELECT c.id FROM "Customer" c
       WHERE c."companyId" = ${companyId} AND (
-        right(regexp_replace(coalesce(c.phone, ''), '\\D', '', 'g'), 10) = ${tail}
-        OR right(regexp_replace(coalesce(c.phone2, ''), '\\D', '', 'g'), 10) = ${tail}
-        OR EXISTS (SELECT 1 FROM "Customer_Contacts" cc WHERE cc."customerId" = c.id AND right(regexp_replace(coalesce(cc.phone, ''), '\\D', '', 'g'), 10) = ${tail})
+        right(regexp_replace(coalesce(c.phone, ''), '\\D', '', 'g'), 10) = ANY(${tails}::text[])
+        OR right(regexp_replace(coalesce(c.phone2, ''), '\\D', '', 'g'), 10) = ANY(${tails}::text[])
+        OR EXISTS (SELECT 1 FROM "Customer_Contacts" cc WHERE cc."customerId" = c.id AND right(regexp_replace(coalesce(cc.phone, ''), '\\D', '', 'g'), 10) = ANY(${tails}::text[]))
       )
       ORDER BY c.id LIMIT 1`.catch(() => []);
     return rows[0]?.id ?? null;
@@ -164,6 +220,8 @@ export class ChatInboundService {
       const sentAt = item.messageTimestamp ? new Date(Number(item.messageTimestamp) * (Number(item.messageTimestamp) < 1e12 ? 1000 : 1)) : new Date();
       if (await this.hidden(channel.id, who)) continue; // contato oculto: nada é gravado
       const { contact, conversation } = await this.contactAndConversation(channel, { ...who, pushName: fromMe ? null : item.pushName });
+      // eco do que o sistema está mandando agora (chegou antes da resposta do envio): não é "resposta pelo celular"
+      if (fromMe && (await this.claimEcho(conversation.id, String(item.key.id), type, text))) continue;
       const hasFile = MEDIA_TYPES.includes(type);
       let created;
       try {
@@ -175,7 +233,7 @@ export class ChatInboundService {
           },
         });
       } catch (error) {
-        if ((error as Prisma.PrismaClientKnownRequestError).code === 'P2002') continue;
+        if (isP2002(error)) continue;
         throw error;
       }
       stored++;
@@ -185,7 +243,7 @@ export class ChatInboundService {
         data: {
           lastMessageAt: sentAt, lastMessagePreview: previewOf(type, text), lastDirection: fromMe ? 'out' : 'in',
           ...(fromMe ? { unread: 0 } : { unread: { increment: 1 }, status: 'aberta' }),
-          ...(reopened ? { resolvedAt: null, sector: conversation.sector ?? channel.sector } : {}),
+          ...(reopened ? { resolvedAt: null, sectorId: conversation.sectorId ?? (channel.entry === 'trilha' ? null : channel.sectorId) } : {}),
         },
       });
       if (hasFile) this.media.fetchWhatsApp(created.id);
@@ -200,10 +258,11 @@ export class ChatInboundService {
           where: { id: contact.id },
           data: { ...(contact.firstInboundAt ? {} : { firstInboundAt: sentAt }), ...(optOut && !contact.optOut ? { optOut: true, optOutAt: new Date() } : {}) },
         });
-        if (!optOut && !contact.optOut) {
-          await this.outOfHoursReply(channel, conversation.id, contact.id);
-          this.bot.onInbound(conversation.id, created.id);
-        }
+        // trilha (se o número usa) → atendimento na fila do setor (protocolo, distribuição, horário) → bot
+        await this.flow.afterInbound({
+          channel, conversationId: conversation.id, messageId: created.id, reopened, resolvedAt: conversation.resolvedAt, optOut: optOut || contact.optOut,
+          closedReply: () => this.outOfHoursReply(channel, conversation.id, contact.id),
+        });
         if (optOut && !contact.optOut) {
           await this.prisma.chat_Message.create({
             data: { companyId: channel.companyId, channelId: channel.id, conversationId: conversation.id, direction: 'note', type: 'text', status: 'sent', origin: 'system', text: 'O cliente pediu para não receber mais mensagens. Os envios para este contato foram travados.' },
@@ -212,6 +271,25 @@ export class ChatInboundService {
       }
     }
     return stored;
+  }
+
+  /**
+   * O Evolution avisa pelo webhook a mensagem que acabou de sair quase junto da
+   * resposta do envio, às vezes antes. Se há uma mensagem do sistema "enviando"
+   * nesta conversa com o mesmo conteúdo (o texto chega com a assinatura na
+   * frente), o aviso é dela: só guarda o id do WhatsApp.
+   */
+  private async claimEcho(conversationId: number, externalId: string, type: string, text: string) {
+    const inflight = await this.prisma.chat_Message.findMany({ where: { conversationId, direction: 'out', status: 'sending', externalId: null }, orderBy: { id: 'asc' }, take: 5 });
+    const echo = inflight.find((m) => m.type === type && (type !== 'text' || text === m.text || text.endsWith(`\n${m.text}`)));
+    if (!echo) return false;
+    try {
+      const done = await this.prisma.chat_Message.updateMany({ where: { id: echo.id, externalId: null }, data: { externalId } });
+      return done.count > 0;
+    } catch (error) {
+      if (isP2002(error)) return true;
+      throw error;
+    }
   }
 
   /**

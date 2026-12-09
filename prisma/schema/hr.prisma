@@ -75,11 +75,19 @@ model Hr_EmployeeEvent {
   companyId  Int
   employeeId Int
   employee   Hr_Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  // ferias | afastamento | suspensao | advertencia | desligamento | mudanca_funcao
+  // ferias | atestado | licenca | folga | falta | afastamento | suspensao | advertencia | desligamento | mudanca_funcao
   type       String      @db.VarChar(20)
+  // licença: maternidade | paternidade | casamento | luto | doacao_sangue | outra
+  subtype    String?     @db.VarChar(30)
   startDate  DateTime    @db.Date
   endDate    DateTime?   @db.Date
   reason     String?     @db.VarChar(1000)
+
+  // anexo (atestado, aviso de férias assinado) no armazenamento privado; sai só pela API
+  fileKey  String? @db.VarChar(300)
+  fileName String? @db.VarChar(200)
+  fileMime String? @db.VarChar(100)
+  fileSize Int?
 
   createdByUserId Int?
   createdAt       DateTime  @default(now())
@@ -202,4 +210,23 @@ model Hr_ActivityEmployee {
 
   @@unique([activityId, employeeId])
   @@index([employeeId])
+}
+
+// Dias sem expediente da empresa além dos feriados nacionais (que o sistema
+// calcula sozinho): feriado municipal ou estadual, recesso, ponte.
+model Hr_Holiday {
+  id        Int      @id @default(autoincrement())
+  companyId Int
+  name      String   @db.VarChar(120)
+  // municipal | estadual | recesso | outro
+  kind      String   @default("municipal") @db.VarChar(20)
+  startDate DateTime @db.Date
+  endDate   DateTime @db.Date
+
+  createdByUserId Int?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @default(now()) @updatedAt
+  inactiveAt      DateTime?
+
+  @@index([companyId, startDate, endDate])
 }

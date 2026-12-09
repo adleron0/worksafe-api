@@ -5,13 +5,16 @@ import { EvolutionProvider, ProviderError } from './providers/evolution.provider
 import { ChatEventsService } from './chat-events.service';
 import { ChatMedia, ChatMediaService } from './chat-media.service';
 import { ChatChannelsService } from './chat-channels.service';
-import { previewOf } from './chat.settings';
+import { phoneKey, previewOf } from './chat.settings';
 import { hasLink, hasShortener, normalizeSettings, signText, spDayStart, textHash } from './chat.settings';
 import { signerOf } from './chat-signature';
-import { CloudConfig, CloudProvider, cloudConfigOf } from './providers/cloud.provider';
+import { CloudConfig, CloudProvider, CloudTemplateSend, cloudConfigOf } from './providers/cloud.provider';
+import type { Interactive } from './chat-flow.engine';
 
 const MAX_TEXT = 4000;
 const REPEAT_LIMIT = 5;
+/** Mensagem "enviando" há mais que isto ficou sem resposta (a API reiniciou no meio do envio). */
+const STUCK_MS = 3 * 60000;
 
 /**
  * Fila de envio com ritmo de pessoa. Nada fala direto com o WhatsApp: a
@@ -25,6 +28,7 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ChatSendService.name);
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private lastRecover = 0;
   /** Nos testes: sem intervalo nem "digitando". */
   fast = process.env.NODE_ENV === 'test';
 
@@ -56,10 +60,11 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
    * Valida as proteções e põe na fila. `isNew` = o contato nunca escreveu para
    * este número (conta no limite de contatos novos do dia).
    */
-  async enqueue(params: { channel: Chat_Channel; conversationId: number; contact: { id: number; optOut: boolean; firstInboundAt: Date | null }; text: string; userId?: number | null; botId?: number | null; confirmedNew?: boolean; origin?: 'system' | 'bot' | 'auto'; type?: string; media?: ChatMedia | null }) {
+  async enqueue(params: { channel: Chat_Channel; conversationId: number; contact: { id: number; optOut: boolean; firstInboundAt: Date | null }; text: string; userId?: number | null; botId?: number | null; confirmedNew?: boolean; origin?: 'system' | 'bot' | 'auto' | 'trilha'; type?: string; media?: ChatMedia | null; interactive?: Interactive | null; template?: CloudTemplateSend | null }) {
     const { channel, contact } = params;
     const text = String(params.text ?? '').trim();
-    const type = params.media ? params.type ?? 'document' : 'text';
+    const type = params.template ? 'template' : params.media ? params.type ?? 'document' : 'text';
+    if (params.template && channel.provider !== 'cloud') throw new BadRequestException('Modelos aprovados só existem no WhatsApp oficial.');
     if (!text && type === 'text') throw new BadRequestException('Escreva a mensagem.');
     if (text.length > MAX_TEXT) throw new BadRequestException(`A mensagem passou de ${MAX_TEXT} caracteres.`);
     if (channel.status === 'banido') throw new BadRequestException('Este número foi bloqueado pelo WhatsApp. Os envios estão pausados.');
@@ -69,7 +74,7 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
 
     const settings = normalizeSettings(channel.settings);
     const isNew = !contact.firstInboundAt;
-    if (isNew) {
+    if (isNew && type !== 'template') {
       if (hasLink(text)) throw new BadRequestException('Na primeira mensagem para quem nunca falou com este número, mande sem link. Depois que a pessoa responder, o link pode ir.');
       const alreadyTalked = await this.prisma.chat_Message.count({ where: { conversationId: params.conversationId, direction: 'out', status: { notIn: ['failed'] } } });
       if (!alreadyTalked) {
@@ -88,7 +93,8 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
 
     const message = await this.prisma.chat_Message.create({
       data: {
-        companyId: channel.companyId, channelId: channel.id, conversationId: params.conversationId, direction: 'out', type, text, media: (params.media as any) ?? undefined,
+        companyId: channel.companyId, channelId: channel.id, conversationId: params.conversationId, direction: 'out', type, text,
+        media: params.template ? ({ template: params.template } as any) : params.interactive ? ({ interactive: params.interactive } as any) : (params.media as any) ?? undefined,
         status: 'queued', origin: params.origin ?? (params.botId ? 'bot' : 'system'), sentByUserId: params.userId ?? null, sentByBotId: params.botId ?? null,
         textHash: hash, scheduledAt: new Date(), sentAt: new Date(),
       },
@@ -116,6 +122,10 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
     if (this.running) return;
     this.running = true;
     try {
+      if (Date.now() - this.lastRecover > 60000) {
+        this.lastRecover = Date.now();
+        await this.recoverStuck();
+      }
       const due = await this.prisma.chat_Message.findMany({ where: { status: 'queued', scheduledAt: { lte: new Date() } }, distinct: ['channelId'], select: { channelId: true }, take: 50 });
       // um número lento (ou fora do ar) não segura os outros
       await Promise.all(due.map(async ({ channelId }) => {
@@ -129,6 +139,24 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Envio que ficou no meio (deploy ou queda entre "enviando" e a resposta do
+   * WhatsApp): não dá para saber se chegou, então vira "falhou" com o aviso para
+   * conferir no celular antes de tentar de novo. Assim não conta nos limites
+   * nem fica girando para sempre na tela.
+   */
+  async recoverStuck(olderThanMs = STUCK_MS) {
+    const stuck = await this.prisma.chat_Message.findMany({ where: { status: 'sending', direction: 'out', scheduledAt: { lt: new Date(Date.now() - olderThanMs) } }, take: 100 });
+    for (const message of stuck) {
+      const done = await this.prisma.chat_Message.updateMany({
+        where: { id: message.id, status: 'sending' },
+        data: { status: 'failed', error: 'Não deu para confirmar se esta mensagem saiu (o servidor reiniciou durante o envio). Confira no celular antes de tentar de novo.' },
+      });
+      if (done.count) this.changed(message);
+    }
+    return stuck.length;
+  }
+
   private rand(min: number, max: number) {
     return Math.round((min + Math.random() * (max - min)) * 1000);
   }
@@ -137,7 +165,7 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
   private async blockedUntil(channel: Chat_Channel): Promise<Date | null> {
     const { limites } = normalizeSettings(channel.settings);
     const now = Date.now();
-    const count = (since: Date) => this.prisma.chat_Message.count({ where: { channelId: channel.id, direction: 'out', origin: { in: ['system', 'bot', 'auto'] }, status: { in: ['sending', 'sent', 'delivered', 'read'] }, sentAt: { gte: since } } });
+    const count = (since: Date) => this.prisma.chat_Message.count({ where: { channelId: channel.id, direction: 'out', origin: { in: ['system', 'bot', 'auto', 'trilha'] }, status: { in: ['sending', 'sent', 'delivered', 'read'] }, sentAt: { gte: since } } });
     const [minute, hour, day] = await Promise.all([count(new Date(now - 60000)), count(new Date(now - 3600000)), count(spDayStart())]);
     if (day >= limites.porDia) return new Date(spDayStart().getTime() + 24 * 3600000 + 60000);
     if (hour >= limites.porHora) return new Date(now + 5 * 60000);
@@ -173,7 +201,8 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
       UPDATE "Chat_Channel" SET "nextSendAt" = ${new Date(Date.now() + typing + gap)}
       WHERE id = ${channelId} AND ("nextSendAt" IS NULL OR "nextSendAt" <= ${new Date()})`;
     if (!claimed) return false;
-    const took = await this.prisma.chat_Message.updateMany({ where: { id: next.id, status: 'queued' }, data: { status: 'sending' } });
+    // scheduledAt marca quando começou a enviar (para achar envio que ficou no meio)
+    const took = await this.prisma.chat_Message.updateMany({ where: { id: next.id, status: 'queued' }, data: { status: 'sending', scheduledAt: new Date() } });
     if (!took.count) return false;
 
     const contact = await this.prisma.chat_Contact.findFirst({ where: { conversations: { some: { id: next.conversationId } } } });
@@ -185,7 +214,8 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
       const to = contact.externalId.endsWith('@s.whatsapp.net') ? contact.externalId.split('@')[0] : contact.externalId;
       const signer = ['system', 'bot'].includes(next.origin) ? await signerOf(this.prisma, channel, { userId: next.sentByUserId, botId: next.sentByBotId }) : null;
       const signed = { ...next, text: signText(next.text, signer, 'whatsapp') };
-      const { externalId } = cloud ? await this.deliverCloud(cloud, to, signed) : await this.deliver(channel.instanceName!, to, signed, typing);
+      const { externalId, remoteJid } = cloud ? await this.deliverCloud(cloud, to, signed) : await this.deliver(channel.instanceName!, to, signed, typing);
+      await this.realJid(contact, remoteJid);
       const known = externalId ? await this.prisma.chat_Message.findUnique({ where: { externalId } }) : null;
       if (known && known.id !== next.id) {
         // o eco do webhook chegou antes da resposta: junta as duas
@@ -201,8 +231,22 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
     return true;
   }
 
+  /**
+   * O WhatsApp respondeu com o jid de verdade (ex.: sem o nono dígito, quando a
+   * equipe digitou com o 9): o contato passa a usar esse, e a resposta do
+   * cliente cai na mesma conversa.
+   */
+  private async realJid(contact: { id: number; externalId: string; lid: string | null }, remoteJid: string | null | undefined) {
+    if (!remoteJid || !remoteJid.endsWith('@s.whatsapp.net') || remoteJid === contact.externalId) return;
+    const phone = phoneKey(remoteJid.split('@')[0].split(':')[0]);
+    await this.prisma.chat_Contact
+      .update({ where: { id: contact.id }, data: { externalId: remoteJid, phone, ...(contact.externalId.endsWith('@lid') && !contact.lid ? { lid: contact.externalId } : {}) } })
+      .catch((error) => this.logger.warn(`Contato ${contact.id}: não troquei o jid (${(error as Error).message})`));
+  }
+
   /** Texto, arquivo ou áudio de voz. */
   private async deliver(instance: string, to: string, message: Chat_Message, typing: number) {
+    if (message.type === 'template') throw new BadRequestException('Modelos aprovados só saem pelo WhatsApp oficial.');
     if (message.type === 'text') return this.provider.sendText(instance, to, message.text, typing);
     const media = (message.media as ChatMedia | null) ?? {};
     if (!media.key) throw new BadRequestException('O arquivo desta mensagem não foi encontrado.');
@@ -214,11 +258,16 @@ export class ChatSendService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * WhatsApp oficial: mensagem livre só até 24 h depois da última do cliente
-   * (fora disso a Meta exige modelo aprovado, que o sistema ainda não manda).
+   * (fora disso só modelo aprovado, mandado como `template`).
    */
   private async deliverCloud(cfg: CloudConfig, to: string, message: Chat_Message) {
+    const extra = (message.media ?? {}) as { template?: CloudTemplateSend; interactive?: Interactive };
+    // modelo aprovado: o único jeito de retomar a conversa depois das 24 h
+    if (message.type === 'template' && extra.template) return this.cloud.sendTemplate(cfg, to, extra.template);
     const last = await this.prisma.chat_Message.findFirst({ where: { conversationId: message.conversationId, direction: 'in' }, orderBy: { id: 'desc' }, select: { sentAt: true } });
     if (!last || Date.now() - last.sentAt.getTime() > 24 * 3600000) throw new ProviderError('WhatsApp oficial: passaram mais de 24 h desde a última mensagem do cliente. A Meta só deixa mandar modelo aprovado; peça para o cliente escrever ou use outro número.');
+    // menu da trilha: lista ou botões do WhatsApp (o texto numerado fica na caixa)
+    if (message.type === 'text' && extra.interactive) return this.cloud.sendInteractive(cfg, to, extra.interactive);
     if (message.type === 'text') return this.cloud.sendText(cfg, to, message.text);
     const media = (message.media as ChatMedia | null) ?? {};
     if (!media.key) throw new BadRequestException('O arquivo desta mensagem não foi encontrado.');

@@ -31,7 +31,19 @@ export interface DocumentData {
   seller?: { name: string | null; email: string | null; phone: string | null };
   /** proposta de locação: como é cobrada (no lugar das parcelas), caução e prazo */
   rentalTerms?: string[] | null;
+  /** datas escondidas do cliente */
+  hidden?: HiddenDate[];
 }
+
+/**
+ * Datas que a proposta pode esconder do cliente (interruptores do passo Documento):
+ * validade = emissão e validade; prazo = prazo de execução, dias úteis e cronograma;
+ * vencimentos = a coluna de vencimento das parcelas. A expiração continua valendo por dentro.
+ */
+export const HIDDEN_DATES = ['validade', 'prazo', 'vencimentos'] as const;
+export type HiddenDate = (typeof HIDDEN_DATES)[number];
+export const parseHiddenDates = (value: unknown): HiddenDate[] =>
+  Array.isArray(value) ? HIDDEN_DATES.filter((key) => value.includes(key)) : [];
 
 export interface TermText { id: number; title: string; body: string }
 
@@ -184,6 +196,12 @@ function classicPaymentTable(data: DocumentData, c: Classic): string {
   if (data.rentalTerms?.length) return rentalTermsHtml(data);
   if (!data.installments.length) return '<p>A combinar.</p>';
   const many = data.installments.length > 1;
+  if (data.hidden?.includes('vencimentos')) {
+    const rows = data.installments.map((inst, index) =>
+      `<tr><td style="${cTd(c, true)}">${many ? `${index + 1}` : 'Única'}</td><td style="${cTd(c, false)}">${escape(inst.description || (many ? `Parcela ${index + 1} de ${data.installments.length}` : 'Pagamento único'))}</td>`
+      + `<td style="${cTd(c, true)}${RIGHT}">${money(inst.value)}</td></tr>`);
+    return `<table style="${cTable}"><thead><tr><th style="${cTh(c)}">Parcela</th><th style="${cTh(c)}">Descrição</th><th style="${cTh(c)}${RIGHT}">Valor</th></tr></thead><tbody>${rows.join('')}</tbody></table>${depositNote(data)}`;
+  }
   const rows = data.installments.map((inst, index) =>
     `<tr><td style="${cTd(c, true)}">${many ? `${index + 1}` : 'Única'}</td><td style="${cTd(c, false)}">${escape(dueText(inst))}${inst.description && inst.description !== dueText(inst) ? ` <span style="color:#555">— ${escape(inst.description)}</span>` : ''}</td>`
     + `<td style="${cTd(c, true)}${RIGHT}">${money(inst.value)}</td></tr>`);
@@ -227,6 +245,9 @@ function itemsTable(data: DocumentData, mode: ItemsMode): string {
   return `<table style="${TABLE}"><thead>${head}</thead><tbody>${rows.join('')}</tbody></table>`;
 }
 
+/** Tira "N dias úteis" do detalhe da mão de obra (prazo escondido). */
+const stripWorkDays = (detail?: string) => detail?.split(' · ').filter((part) => !/^\d+ (dia útil|dias úteis)$/.test(part)).join(' · ') || undefined;
+
 const pctBr = (value: number) => `${String(Math.round(value * 100) / 100).replace('.', ',')}%`;
 
 function dueText(inst: DocumentData['installments'][number]): string {
@@ -241,9 +262,11 @@ function dueText(inst: DocumentData['installments'][number]): string {
 function paymentTable(data: DocumentData): string {
   if (data.rentalTerms?.length) return rentalTermsHtml(data);
   if (!data.installments.length) return '<p>A combinar.</p>';
+  const due = !data.hidden?.includes('vencimentos');
   const rows = data.installments.map((inst, index) =>
     `<tr><td style="${TD}">${escape(inst.description || (data.installments.length === 1 ? 'Pagamento único' : `Parcela ${index + 1} de ${data.installments.length}`))}</td>`
-    + `<td style="${TD}">${escape(dueText(inst))}</td><td style="${TD}${RIGHT}">${money(inst.value)}</td></tr>`);
+    + (due ? `<td style="${TD}">${escape(dueText(inst))}</td>` : '') + `<td style="${TD}${RIGHT}">${money(inst.value)}</td></tr>`);
+  if (!due) return `<table style="${TABLE}"><thead><tr><th style="${TH}">Parcela</th><th style="${TH}${RIGHT}">Valor</th></tr></thead><tbody>${rows.join('')}</tbody></table>${depositNote(data)}`;
   return `<table style="${TABLE}"><thead><tr><th style="${TH}">Parcela</th><th style="${TH}">Vencimento</th><th style="${TH}${RIGHT}">Valor</th></tr></thead><tbody>${rows.join('')}</tbody></table>${depositNote(data)}`;
 }
 
@@ -276,7 +299,12 @@ export const VARIABLES: Array<{ key: string; label: string; block?: boolean }> =
 ];
 
 /** Monta o documento: troca variáveis (com escape) e blocos no corpo já sanitizado. */
-export function renderDocument(body: string, data: DocumentData, terms: TermText[], mode: ItemsMode): string {
+export function renderDocument(body: string, input: DocumentData, terms: TermText[], mode: ItemsMode): string {
+  const hidden = new Set(input.hidden ?? []);
+  // prazo escondido: some o prazo, os dias úteis dos itens e o cronograma
+  const data: DocumentData = hidden.has('prazo')
+    ? { ...input, workDays: 0, schedule: undefined, sections: input.sections.map((section) => ({ ...section, items: section.items.map((item) => ({ ...item, detail: stripWorkDays(item.detail) })) })) }
+    : input;
   // o modelo de orçamento (o que tem o bloco de cabeçalho) usa tabelas e termos com a aparência dele
   const classic: Classic | null = data.brand && /\{\{\s*cabecalho\s*\}\}/.test(body) ? { color: data.brand.color, on: textOnColor(data.brand.color) } : null;
   const blocks: Record<string, string> = classic
@@ -297,6 +325,7 @@ export function renderDocument(body: string, data: DocumentData, terms: TermText
       seller: data.seller ?? { name: data.sellerName, email: null, phone: null },
       number: data.number, title: data.title, date: data.date, validUntil: data.validUntil, workDays: data.workDays, total: data.total,
       totalInWords: moneyInWords(data.total), installments: data.installments, images: data.images ?? [], schedule: data.schedule, kind: data.kind, rentalSummary: data.rentalTerms?.[0] ?? null,
+      hideValidity: hidden.has('validade'),
     };
     for (const [key, build] of Object.entries(BRAND_BLOCKS)) blocks[key] = build(blockData);
   } else {
@@ -304,6 +333,16 @@ export function renderDocument(body: string, data: DocumentData, terms: TermText
     for (const key of Object.keys(BRAND_BLOCKS)) blocks[key] = '';
   }
   let html = sanitizeBody(body);
+  // variável de data escondida: some a linha, o item de lista ou o parágrafo inteiro em que ela está
+  // ("Esta proposta é válida até {{proposta.validade}}." não fica pela metade)
+  const hiddenVars = [...(hidden.has('validade') ? ['proposta.validade', 'proposta.data'] : []), ...(hidden.has('prazo') ? ['prazo.dias'] : [])];
+  for (const key of hiddenVars) {
+    const name = key.replace('.', '\\.');
+    for (const tag of ['li', 'tr', 'p', 'h1', 'h2', 'h3', 'h4']) {
+      html = html.replace(new RegExp(`<${tag}\\b[^>]*>(?:(?!</?${tag}\\b)[\\s\\S])*?\\{\\{\\s*${name}\\s*\\}\\}(?:(?!</?${tag}\\b)[\\s\\S])*?</${tag}>`, 'g'), '');
+    }
+    html = html.replace(new RegExp(`\\{\\{\\s*${name}\\s*\\}\\}`, 'g'), '');
+  }
   // Modelos já gravados escrevem "CNPJ {{cliente.cnpj}}"; para pessoa física o rótulo vira CPF.
   if (docLabel(data.customer.cnpj) === 'CPF') html = html.replace(/CNPJ(:?\s*)(\{\{\s*cliente\.cnpj\s*\}\})/g, 'CPF$1$2');
   // Bloco sozinho num parágrafo troca o parágrafo inteiro (tabela dentro de <p> é HTML inválido).
@@ -312,7 +351,7 @@ export function renderDocument(body: string, data: DocumentData, terms: TermText
     html = html.replace(alone, () => block).replace(new RegExp(`\\{\\{\\s*${key}\\s*\\}\\}`, 'g'), () => block);
   }
   html = html.replace(/\{\{\s*([a-z_.]+)\s*\}\}/g, (match, key: string) => (key in values ? escape(values[key]).replace(/\n/g, '<br>') : match));
-  if (data.brand) {
+  if (data.brand || hiddenVars.length) {
     // Seção que ficou vazia (identidade ainda não preenchida, proposta sem descrição ou sem imagens)
     // não deixa um título solto: some o parágrafo vazio e o título que não tem nada embaixo.
     html = html.replace(/<p>\s*<\/p>/g, '');

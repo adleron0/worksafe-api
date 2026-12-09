@@ -303,6 +303,19 @@ model Commercial_Proposal {
   documentBody        String?
   itemsMode           String                     @default("detalhado") @db.VarChar(20)
   termIds             Int[]                      @default([])
+  // datas escondidas do cliente: validade (emissão e validade), prazo (prazo e cronograma), vencimentos
+  hiddenDates         String[]                   @default([])
+
+  // CRM: etapa do funil (escolhida pela equipe, separada da situação automática)
+  stageId             Int?
+  stage               Commercial_Stage?          @relation(fields: [stageId], references: [id], onDelete: SetNull)
+  // etapa que pede aprovação: pendente | aprovada; a etapa de antes volta se a aprovação for negada
+  stageApproval       String?                    @db.VarChar(20)
+  stagePreviousId     Int?
+  stageMovedAt        DateTime?
+  stageMovedByUserId  Int?
+  stageApprovedAt     DateTime?
+  stageApprovedByUserId Int?
   // link público: /proposta/<publicKey>
   publicKey           String?                    @unique @db.VarChar(40)
   frozenHtml          String?
@@ -327,10 +340,35 @@ model Commercial_Proposal {
   inactiveAt DateTime?
 
   @@index([dealId])
+  @@index([companyId, stageId])
   @@unique([companyId, number])
   @@index([companyId, status])
   @@index([companyId, customerId])
   @@index([companyId, year, sequence])
+}
+
+/**
+ * CRM: etapas do funil de propostas, criadas por cada empresa. A proposta anda
+ * entre elas à vontade (arrastando no quadro); a situação (enviada, visualizada,
+ * aceita...) continua automática e separada. Etapa com aprovação: a proposta só
+ * fica nela depois que alguém autorizado aprova.
+ */
+model Commercial_Stage {
+  id               Int     @id @default(autoincrement())
+  companyId        Int
+  name             String  @db.VarChar(60)
+  color            String  @default("#64748b") @db.VarChar(9)
+  order            Int     @default(0)
+  requiresApproval Boolean @default(false)
+  // quem pode aprovar: estas pessoas; vazio = qualquer um com a permissão de aprovar etapas
+  approverIds      Int[]   @default([])
+  proposals        Commercial_Proposal[]
+
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @default(now()) @updatedAt
+  inactiveAt DateTime?
+
+  @@index([companyId, order])
 }
 
 model Commercial_ProposalSection {

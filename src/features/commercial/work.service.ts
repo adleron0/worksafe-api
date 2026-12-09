@@ -1,3 +1,4 @@
+import { lockContract } from './locks';
 import { BadRequestException, ConflictException, GoneException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
@@ -268,6 +269,7 @@ export class WorkMeasurementService {
     const plan = planOf(contract.measurementPlan)!;
     const recordId = await this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(740131::int, ${contractId}::int)`;
+      if ((await lockContract(tx, contractId)) === 'cancelado') throw new ConflictException('Contrato cancelado: não recebe faturamento novo');
       const locked = await tx.commercial_Measurement.updateMany({ where: { id, status: 'aprovada' }, data: { status: 'faturada', invoiceNumber: invoice.invoiceNumber } });
       if (!locked.count) throw new ConflictException('Este boletim mudou enquanto você faturava: atualize a tela');
       const created = await this.measurements.createRecord(tx, {
@@ -292,7 +294,10 @@ export class WorkMeasurementService {
   }
 
   /** Soma a caução retida na conta a receber da caução do contrato (cria na primeira vez). */
-  private async addDeposit(tx: Tx, contract: Prisma.Commercial_ContractGetPayload<object>, plan: ContractPlan, amount: number, companyId: number) {
+  private async addDeposit(tx: Tx, stale: Prisma.Commercial_ContractGetPayload<object>, plan: ContractPlan, amount: number, companyId: number) {
+    // relida com a venda travada: a conta da caução pode ter nascido em outro faturamento ao mesmo tempo
+    await lockContract(tx, stale.id);
+    const contract = await tx.commercial_Contract.findUniqueOrThrow({ where: { id: stale.id } });
     const current = contract.depositRecordId ? await tx.financialRecords.findUnique({ where: { id: contract.depositRecordId } }) : null;
     if (current && !current.inactiveAt && current.status === 'waiting') {
       const total = round2(Number(current.value) + amount);
@@ -324,8 +329,11 @@ export class WorkMeasurementService {
     const depositRecord = deposit > 0 && contract.depositRecordId ? await this.prisma.financialRecords.findUnique({ where: { id: contract.depositRecordId } }) : null;
     if (depositRecord && depositRecord.status === 'received') throw new ConflictException('A caução deste contrato já foi recebida: estorne a baixa dela antes');
     await this.prisma.$transaction(async (tx) => {
+      await lockContract(tx, contractId);
+      // só desfaz se o boletim ainda estiver faturado (dois cliques não devolvem a caução duas vezes)
+      const back = await tx.commercial_Measurement.updateMany({ where: { id, status: 'faturada' }, data: { status: 'aprovada', financialRecordId: null, invoiceNumber: null } });
+      if (!back.count) throw new ConflictException('Este boletim mudou enquanto você mexia nele: atualize a tela');
       if (record) await tx.financialRecords.update({ where: { id: record.id }, data: { inactiveAt: new Date(), status: 'cancelled' } });
-      await tx.commercial_Measurement.update({ where: { id }, data: { status: 'aprovada', financialRecordId: null, invoiceNumber: null } });
       if (depositRecord) {
         const rest = round2(Number(depositRecord.value) - deposit);
         if (rest > 0.005) await tx.financialRecords.update({ where: { id: depositRecord.id }, data: { value: rest, ...(await commissionFor(tx, contract, rest)) } });

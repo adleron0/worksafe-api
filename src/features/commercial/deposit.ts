@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { classificationDefaults } from 'src/features/financial/classification';
 import { commissionFor } from './measurement.service';
 import { pctOf } from 'src/common/money';
+import { lockContract } from './locks';
 
 /**
  * Caução contratual das parcelas (plano 12): cada nota de parcela retém
@@ -36,6 +37,8 @@ async function dueOf(tx: Tx, contract: DepositContract) {
 /** Soma a caução na conta a receber da caução do contrato (cria na primeira vez). */
 export async function addDeposit(tx: Tx, contract: DepositContract, amount: number) {
   if (!(amount > 0)) return;
+  // venda travada: duas notas faturadas juntas somam na mesma conta da caução, em vez de criar duas
+  await lockContract(tx, contract.id);
   const fresh = await tx.commercial_Contract.findUniqueOrThrow({ where: { id: contract.id } });
   const current = fresh.depositRecordId ? await tx.financialRecords.findUnique({ where: { id: fresh.depositRecordId } }) : null;
   if (current && !current.inactiveAt && current.status === 'waiting') {
@@ -58,6 +61,7 @@ export async function addDeposit(tx: Tx, contract: DepositContract, amount: numb
 /** Devolve a caução de uma parcela desfeita (cancela a conta da caução quando zera). */
 export async function removeDeposit(tx: Tx, contractId: number, amount: number) {
   if (!(amount > 0)) return null;
+  await lockContract(tx, contractId);
   const contract = await tx.commercial_Contract.findUniqueOrThrow({ where: { id: contractId } });
   const record = contract.depositRecordId ? await tx.financialRecords.findUnique({ where: { id: contract.depositRecordId } }) : null;
   if (!record || record.inactiveAt) return null;

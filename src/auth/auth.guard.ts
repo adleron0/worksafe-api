@@ -116,8 +116,9 @@ export class AuthGuard implements CanActivate {
         throw new UnauthorizedException('Invalid permissions format');
       }
 
+      // "a|b" numa entrada = basta uma delas (ex.: Comercial ou RH no cadastro de profissionais)
       const hasPermission = requiredPermissions.every((permission) =>
-        userPermissionsArray.includes(permission),
+        permission.split('|').some((option) => userPermissionsArray.includes(option)),
       );
 
       if (!hasPermission) {

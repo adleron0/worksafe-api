@@ -162,14 +162,23 @@ describe('Bot de RH: ferramentas (e2e)', () => {
     // de novo no mesmo período: recusa já no prepare
     await expect(ausencia.prepare!(ctx, { funcionarioId: emp.id, tipo: 'ferias', inicio: day(5), fim: day(12) }, deps)).rejects.toThrow(/Já existe férias/);
 
-    // atestado em aberto vira afastamento com o motivo; depois encerra
-    const atestado = await ausencia.prepare!(ctx, { funcionarioId: emp.id, tipo: 'atestado', inicio: day(20), motivo: '3 dias' }, deps);
+    // atestado é tipo próprio e pede até quando; depois o fim é corrigido
+    await expect(ausencia.prepare!(ctx, { funcionarioId: emp.id, tipo: 'atestado', inicio: day(20), motivo: '3 dias' }, deps)).rejects.toThrow(/informe até quando/);
+    const atestado = await ausencia.prepare!(ctx, { funcionarioId: emp.id, tipo: 'atestado', inicio: day(20), fim: day(21), motivo: '3 dias' }, deps);
     expect(atestado.summary).toContain('atestado médico');
     const out = await ausencia.execute!(ctx, atestado.payload, deps);
     const registroId = (out.data as any).registroId;
-    expect(await db.hr_EmployeeEvent.findUniqueOrThrow({ where: { id: registroId } })).toMatchObject({ type: 'afastamento', reason: 'Atestado médico: 3 dias', endDate: null });
+    expect(await db.hr_EmployeeEvent.findUniqueOrThrow({ where: { id: registroId } })).toMatchObject({ type: 'atestado', reason: '3 dias' });
     const encerrado = await run('encerrar_ausencia', { funcionarioId: emp.id, registroId, fim: day(22) });
-    expect(encerrado.registro).toMatchObject({ tipo: 'Afastamento', de: day(20), ate: day(22) });
+    expect(encerrado.registro).toMatchObject({ tipo: 'Atestado médico', de: day(20), ate: day(22) });
+
+    // licença pede o tipo; folga sem fim vale um dia
+    await expect(ausencia.prepare!(ctx, { funcionarioId: emp.id, tipo: 'licenca', inicio: day(30), fim: day(34) }, deps)).rejects.toThrow(/Licença: diga qual/);
+    const licenca = await ausencia.prepare!(ctx, { funcionarioId: emp.id, tipo: 'licenca', tipoLicenca: 'paternidade', inicio: day(30), fim: day(34) }, deps);
+    await ausencia.execute!(ctx, licenca.payload, deps);
+    expect(await db.hr_EmployeeEvent.findFirstOrThrow({ where: { employeeId: emp.id, type: 'licenca' } })).toMatchObject({ subtype: 'paternidade' });
+    const folga = await ausencia.prepare!(ctx, { funcionarioId: emp.id, tipo: 'folga', inicio: day(40) }, deps);
+    expect(folga.payload.endDate).toBe(day(40));
 
     // sem create_funcionarios, a rota recusa o cadastro
     await expect(run('cadastrar_funcionario', { nome: 'Pedro Alves' }, ctxOf(['view_funcionarios']))).rejects.toThrow(ToolRefusal);

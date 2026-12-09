@@ -5,6 +5,7 @@ import { randomInt, randomUUID } from 'crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { EmailService } from 'src/features/email/email.service';
 import { ContractService } from './contract.service';
+import { CompanyFileService } from 'src/features/files/file.service';
 import { Annotation, Brand, DEFAULT_COLOR, ProposalImage, Schedule, safeImageUrl, validColor } from './document.blocks';
 import { ITEMS_MODES, TermText, blank, clean, escape, sanitizeBody, sha256, validCpf } from './document.render';
 
@@ -15,6 +16,7 @@ type Body = Record<string, any>;
 const KINDS: CommercialProposalKind[] = ['servico', 'treinamento', 'locacao'];
 const CODE_TTL_MINUTES = 15;
 const CODE_MAX_ATTEMPTS = 5;
+const CODE_RESEND_SECONDS = 60;
 
 // ---------------------------------------------------------------- padrões
 
@@ -132,7 +134,8 @@ const pct = (value: unknown) => Math.round(Math.min(100, Math.max(0, Number(valu
 
 @Injectable()
 export class DocumentService {
-  constructor(private readonly prisma: PrismaService, private readonly email: EmailService, private readonly contracts: ContractService, private readonly dealEvents: DealEvents) {}
+  constructor(private readonly prisma: PrismaService, private readonly email: EmailService, private readonly contracts: ContractService, private readonly dealEvents: DealEvents,
+    private readonly files: CompanyFileService) {}
 
   // ------------------------------------------------------------------ carga
 
@@ -509,7 +512,7 @@ export class DocumentService {
     if (!/^[a-f0-9-]{20,40}$/i.test(String(key))) throw new NotFoundException('Proposta não encontrada');
     const row = await this.prisma.commercial_Proposal.findFirst({
       where: { publicKey: key, inactiveAt: null },
-      select: { id: true, companyId: true, entityId: true, number: true, title: true, status: true, validUntil: true, frozenHtml: true, frozenHash: true, viewedAt: true,
+      select: { id: true, companyId: true, entityId: true, number: true, title: true, status: true, validUntil: true, hiddenDates: true, revision: true, frozenHtml: true, frozenHash: true, viewedAt: true,
         contactEmail: true, rootId: true, decidedAt: true, total: true, sellerId: true, acceptCodeHash: true, acceptCodeExpiresAt: true, acceptCodeAttempts: true },
     });
     if (!row || !row.frozenHtml) throw new NotFoundException('Proposta não encontrada');
@@ -559,6 +562,8 @@ export class DocumentService {
       row.sellerId ? this.prisma.user.findUnique({ where: { id: row.sellerId }, select: { name: true } }) : null,
     ]);
     const open = row.status === 'visualizada';
+    const showContent = row.status !== 'substituida' && row.status !== 'cancelada';
+    const attachments = showContent ? await this.files.clientFiles(row.companyId, await this.familyIds(row)) : [];
     const accepted = row.status === 'aceita'
       ? await this.prisma.commercial_ProposalEvent.findFirst({ where: { proposalId: row.id, type: 'aceita' }, orderBy: { id: 'desc' }, select: { name: true, role: true, createdAt: true } })
       : null;
@@ -566,12 +571,32 @@ export class DocumentService {
       company: { name: company?.comercial_name ?? '', logoUrl: brand.logoUrl, color: brand.color },
       // para a barra de ação da página: valor e com quem falar
       total: Number(row.total), contact: { name: seller?.name ?? null, phone: brand.phone || null, email: brand.email || null },
-      number: row.number, title: row.title, status: row.status, validUntil: row.validUntil ? row.validUntil.toISOString().slice(0, 10) : null,
+      number: row.number, title: row.title, status: row.status,
+      // validade escondida no documento também não aparece na barra da página (a expiração vale igual)
+      validUntil: row.validUntil && !row.hiddenDates.includes('validade') ? row.validUntil.toISOString().slice(0, 10) : null,
       // versão substituída ou cancelada não mostra mais o conteúdo
-      html: row.status === 'substituida' || row.status === 'cancelada' ? null : row.frozenHtml, hash: row.frozenHash,
+      html: showContent ? row.frozenHtml : null, hash: row.frozenHash,
+      // arquivos que a equipe marcou "cliente vê" (desta versão e das anteriores)
+      attachments,
       canDecide: open, requiresCode: open && this.codeRequired(row), codeEmail: open && this.codeRequired(row) ? this.maskEmail(row.contactEmail) : null,
       accepted: accepted ? { name: accepted.name, role: accepted.role, at: accepted.createdAt } : null,
     };
+  }
+
+  /** Esta versão e as anteriores da mesma proposta: os anexos marcados nelas valem para a revisão. */
+  private async familyIds(row: { id: number; companyId: number; rootId: number | null; revision: number }) {
+    const root = row.rootId ?? row.id;
+    const rows = await this.prisma.commercial_Proposal.findMany({
+      where: { companyId: row.companyId, OR: [{ id: root }, { rootId: root }], revision: { lte: row.revision } }, select: { id: true },
+    });
+    return rows.map((item) => item.id);
+  }
+
+  /** Link temporário de um anexo para quem tem o link da proposta (versão substituída ou cancelada não entrega mais nada). */
+  async publicFile(key: string, fileId: number, download: boolean) {
+    const row = await this.byKey(key);
+    if (row.status === 'substituida' || row.status === 'cancelada') throw new GoneException('Esta versão da proposta não está mais disponível');
+    return this.files.clientFileLink(row.companyId, await this.familyIds(row), fileId, download);
   }
 
   private async openForDecision(key: string) {
@@ -586,6 +611,10 @@ export class DocumentService {
   async requestCode(key: string) {
     const row = await this.openForDecision(key);
     if (!this.codeRequired(row)) return { required: false };
+    // um código por minuto: pedir de novo zera as tentativas, então sem esse intervalo dava para chutar sem limite
+    if (row.acceptCodeExpiresAt && row.acceptCodeExpiresAt.getTime() - CODE_TTL_MINUTES * 60000 + CODE_RESEND_SECONDS * 1000 > Date.now()) {
+      throw new BadRequestException('Um código acabou de ser enviado. Confira o e-mail ou aguarde um minuto para pedir outro.');
+    }
     const code = String(randomInt(0, 1000000)).padStart(6, '0');
     await this.send(row.contactEmail!, `Código de confirmação — proposta ${row.number}`,
       `<p>Use o código abaixo para confirmar o aceite da proposta ${escape(row.number)}:</p><p style="font-size:24px;letter-spacing:4px"><strong>${code}</strong></p><p>O código vale por ${CODE_TTL_MINUTES} minutos. Se você não pediu este código, ignore este e-mail.</p>`);
@@ -607,17 +636,18 @@ export class DocumentService {
     if (body.declaration !== true) throw new BadRequestException('É preciso declarar que tem poderes para representar a empresa');
     if (body.termsAccepted !== true) throw new BadRequestException('É preciso concordar com os termos da proposta');
     // quem aceita tem de ter lido exatamente este documento
-    if (!blank(body.hash) && body.hash !== row.frozenHash) throw new ConflictException('O documento mudou. Recarregue a página.');
+    if (row.frozenHash ? body.hash !== row.frozenHash : !blank(body.hash)) throw new ConflictException('O documento mudou. Recarregue a página.');
 
     const required = this.codeRequired(row);
     if (required) {
       if (!row.acceptCodeHash || !row.acceptCodeExpiresAt) throw new BadRequestException('Peça o código de confirmação');
       if (row.acceptCodeExpiresAt.getTime() < Date.now()) throw new BadRequestException('O código venceu. Peça um novo.');
-      if (row.acceptCodeAttempts >= CODE_MAX_ATTEMPTS) throw new BadRequestException('Muitas tentativas. Peça um novo código.');
-      if (sha256(`${row.id}:${String(body.code ?? '').replace(/\D/g, '')}`) !== row.acceptCodeHash) {
-        await this.prisma.commercial_Proposal.update({ where: { id: row.id }, data: { acceptCodeAttempts: { increment: 1 } } });
-        throw new BadRequestException('Código incorreto');
-      }
+      // a tentativa é gasta antes de conferir, de uma vez só no banco: pedidos em paralelo não passam do limite
+      const spent = await this.prisma.commercial_Proposal.updateMany({
+        where: { id: row.id, acceptCodeHash: row.acceptCodeHash, acceptCodeAttempts: { lt: CODE_MAX_ATTEMPTS } }, data: { acceptCodeAttempts: { increment: 1 } },
+      });
+      if (!spent.count) throw new BadRequestException('Muitas tentativas. Peça um novo código.');
+      if (sha256(`${row.id}:${String(body.code ?? '').replace(/\D/g, '')}`) !== row.acceptCodeHash) throw new BadRequestException('Código incorreto');
     }
 
     await this.prisma.$transaction(async (tx) => {

@@ -363,6 +363,36 @@ export const WRITE_TOOLS: ToolDefinition[] = [
     },
   },
   {
+    name: 'mover_etapa_proposta',
+    title: 'Preparando a mudança de etapa',
+    description: 'Muda a proposta de etapa no funil do CRM (as etapas que a empresa criou, como "Orçamento" ou "Negociação"). Não muda a situação (enviada, aceita...). Etapa com aprovação fica esperando um aprovador. Precisa da confirmação da pessoa no cartão.',
+    inputSchema: obj({ propostaId: int('Id da proposta'), etapa: str('Nome da etapa de destino'), observacao: str('Observação (vai para o histórico)') }, ['propostaId', 'etapa']),
+    permissions: ['update_comercial'],
+    risk: 'sensitive',
+    prepare: async (ctx, input, deps) => {
+      const id = positiveInt(input.propostaId);
+      if (!id) throw new ToolRefusal('Informe o id da proposta');
+      const row: any = await asRefusal(() => deps.proposals.get(proposalActor(ctx), id));
+      const stages = await deps.prisma.commercial_Stage.findMany({ where: { companyId: ctx.companyId, inactiveAt: null }, orderBy: [{ order: 'asc' }, { id: 'asc' }], select: { id: true, name: true, requiresApproval: true } });
+      if (!stages.length) throw new ToolRefusal('A empresa ainda não criou as etapas do funil (Comercial → Propostas → Kanban → Etapas)');
+      const wanted = text(input.etapa, 60).toLowerCase();
+      const target = stages.find((stage) => stage.name.toLowerCase() === wanted) ?? stages.find((stage) => stage.name.toLowerCase().includes(wanted));
+      if (!target) throw new ToolRefusal(`Não há etapa "${input.etapa}". As etapas são: ${stages.map((stage) => stage.name).join(', ')}`);
+      return {
+        summary: `Mover a proposta ${proposalLine(row)} de "${row.stage?.name ?? 'sem etapa'}" para "${target.name}"?`,
+        details: [{ label: 'Cliente', value: row.customer?.name ?? '—' }, ...(target.requiresApproval ? [{ label: 'Aprovação', value: 'Esta etapa pede aprovação: a proposta fica esperando um aprovador' }] : []),
+          ...(input.observacao ? [{ label: 'Observação', value: text(input.observacao, 300) }] : [])],
+        payload: { proposalId: id, stageId: target.id, note: text(input.observacao, 300) },
+      };
+    },
+    execute: async (ctx, payload, deps) => {
+      const actor = proposalActor(ctx);
+      // quem aprova e não é dono da proposta já aprova ao mover: vale a permissão de quem confirmou
+      const row: any = await asRefusal(() => deps.stages.move({ userId: actor.userId, companyId: actor.companyId, seesAll: actor.seesAll, permissions: ctx.permissions ?? [] }, payload.proposalId, { stageId: payload.stageId, note: payload.note }));
+      return { message: `Proposta agora na etapa "${row.stage?.name ?? 'sem etapa'}"${row.stageApproval === 'pendente' ? ', esperando aprovação' : ''}.`, link: `/comercial/propostas/${payload.proposalId}` };
+    },
+  },
+  {
     name: 'mover_os',
     title: 'Preparando a passagem da OS',
     description: 'Passa uma OS para outra etapa (agendada, em_execucao, concluida, encerrada, cancelada). Agendar pede início previsto; cancelar pede motivo. Precisa da confirmação da pessoa no cartão.',

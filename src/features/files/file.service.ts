@@ -188,7 +188,7 @@ export class CompanyFileService {
     const status = statusOf(file, day);
     return {
       id: file.id, folderId: file.folderId, entity: file.entity, entityId: file.entityId, name: file.name, fileName: file.fileName, mimeType: file.mimeType, size: Number(file.size), notes: file.notes,
-      inline: opensInline(file.mimeType), uploadedBy: file.uploadedByUserId ? names.get(file.uploadedByUserId) ?? null : null, createdAt: file.createdAt,
+      inline: opensInline(file.mimeType), clientVisible: file.clientVisible, uploadedBy: file.uploadedByUserId ? names.get(file.uploadedByUserId) ?? null : null, createdAt: file.createdAt,
       typeId: file.typeId, typeName: file.type?.name ?? null, issueDate: iso(file.issueDate), expiryDate: iso(file.expiryDate), warnDays: file.warnDays,
       status, statusLabel: DOCUMENT_STATUS_LABEL[status],
     };
@@ -472,7 +472,7 @@ export class CompanyFileService {
     const expiry = await this.expiryOf(actor.companyId, { issueDate: null, expiryDate: null, ...body, typeId: 'typeId' in body ? body.typeId : current.typeId }, null);
     // mantém o nome mostrado quando o tipo de arquivo é o mesmo; se mudou (PDF por imagem), vale o nome do novo
     const name = extensionOf(downloadName(current.name, current.fileName)) === extensionOf(fileName) ? current.name : fileName;
-    return { folderId: current.folderId, entity: current.entity, entityId: current.entityId, name, ...expiry, warnDays: 'warnDays' in body ? expiry.warnDays : current.warnDays, notes: 'notes' in body ? cleanName(body.notes, 500) || null : current.notes };
+    return { folderId: current.folderId, entity: current.entity, entityId: current.entityId, clientVisible: current.clientVisible, name, ...expiry, warnDays: 'warnDays' in body ? expiry.warnDays : current.warnDays, notes: 'notes' in body ? cleanName(body.notes, 500) || null : current.notes };
   }
 
   async upload(actor: FileActor, file: UploadedFile | undefined, body: Body) {
@@ -667,11 +667,19 @@ export class CompanyFileService {
       if (target.id !== file.folderId) moved = target.id;
     }
     if ('notes' in body) data.notes = cleanName(body.notes, 500) || null;
+    let visibility: boolean | null = null;
+    if ('clientVisible' in body) {
+      // só arquivo de proposta vai para a página do cliente
+      if (file.entity !== 'proposal') throw new BadRequestException('Só os arquivos de uma proposta podem ser mostrados ao cliente');
+      const value = body.clientVisible === true || body.clientVisible === 'true';
+      if (value !== file.clientVisible) { data.clientVisible = value; visibility = value; }
+    }
     if (['typeId', 'issueDate', 'expiryDate', 'warnDays'].some((key) => key in body)) Object.assign(data, await this.expiryOf(actor.companyId, body, file));
     const updated = await this.prisma.$transaction(async (tx) => {
       // as versões anteriores acompanham o arquivo quando ele muda de pasta
       if (moved) await tx.file_Item.updateMany({ where: this.groupWhere(file), data: { folderId: moved } });
       const row = await tx.file_Item.update({ where: { id }, data, include: WITH_TYPE });
+      if (visibility !== null) await recordFlowEvent(tx, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: 'visibilidade', userId: actor.userId, note: visibility ? 'o cliente passa a ver pela página da proposta' : 'o cliente deixa de ver' });
       if (renamed) await recordFlowEvent(tx, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: 'renomeado', userId: actor.userId, note: `${file.name} → ${renamed}` });
       if (moved) await recordFlowEvent(tx, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: 'movido', userId: actor.userId, note: tree.chain(moved).map((item) => item.name).join(' › ') });
       return row;
@@ -697,6 +705,31 @@ export class CompanyFileService {
     const inline = !download && opensInline(file.mimeType);
     // o que não é seguro abrir no navegador sai sempre como download, sem tipo que o navegador execute
     return { body, fileName: downloadName(file.name, file.fileName), mimeType: opensInline(file.mimeType) ? file.mimeType : 'application/octet-stream', inline };
+  }
+
+  // ------------------------------------------------------------------ página pública da proposta
+
+  /** Os arquivos marcados "cliente vê" das propostas dadas (a versão e as anteriores): só o que a página pública precisa. */
+  async clientFiles(companyId: number, proposalIds: number[]) {
+    if (!proposalIds.length) return [];
+    const rows = await this.prisma.file_Item.findMany({
+      where: { companyId, entity: 'proposal', entityId: { in: proposalIds }, clientVisible: true, ...CURRENT },
+      select: { id: true, name: true, fileName: true, mimeType: true, size: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], take: 50,
+    });
+    return rows.map((row) => ({ id: row.id, name: downloadName(row.name, row.fileName), mimeType: row.mimeType, size: Number(row.size), inline: opensInline(row.mimeType) }));
+  }
+
+  /** Link temporário de um arquivo "cliente vê" para quem tem o link da proposta. Fora da lista, responde como inexistente. */
+  async clientFileLink(companyId: number, proposalIds: number[], id: number, download: boolean) {
+    const file = proposalIds.length && Number.isInteger(id) && id > 0
+      ? await this.prisma.file_Item.findFirst({ where: { id, companyId, entity: 'proposal', entityId: { in: proposalIds }, clientVisible: true, ...CURRENT } })
+      : null;
+    if (!file) throw new NotFoundException('Arquivo não encontrado');
+    const inline = !download && opensInline(file.mimeType);
+    const fileName = downloadName(file.name, file.fileName);
+    const url = await this.storage.linkTo(file.fileKey, { fileName, inline, seconds: LINK_SECONDS, contentType: opensInline(file.mimeType) ? file.mimeType : 'application/octet-stream' });
+    await recordFlowEvent(this.prisma, FILE_ENTITY, { companyId, entityId: id, type: download ? 'download' : 'visualizado', userId: null, note: 'cliente, pela página da proposta' });
+    return { url, fileName, inline };
   }
 
   /** Para quem administra: tudo o que aconteceu com o arquivo e com as versões dele (envio, quem abriu, quem baixou, mudanças). */
