@@ -8,6 +8,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
+import { setTeam } from './setup/escala';
 
 /**
  * Documentos de funcionário (RH): tipos configuráveis, envio para o armazenamento
@@ -203,15 +204,15 @@ describe('Documentos de funcionário (e2e)', () => {
     const order = await db.service_Order.create({ data: {
       companyId: company.id, number: 'OS-2026-0001', year: 2026, sequence: 1, contractId: 9001, proposalId: 9001, customerId: 9001, title: 'Montagem', status: 'agendada', scope: [], checklist: [],
       plannedStart: new Date(`${day(5)}T00:00:00.000Z`), plannedEnd: new Date(`${day(40)}T00:00:00.000Z`),
-      team: [{ name: 'José da Silva', role: 'Alpinista N2', employeeId: employee.id }, { name: 'Ana Souza', role: 'Soldador', employeeId: ana.id }, { name: 'Diarista', role: 'Ajudante' }],
     } });
+    await setTeam(order.id, [{ name: 'José da Silva', role: 'Alpinista N2', employeeId: employee.id }, { name: 'Ana Souza', role: 'Soldador', employeeId: ana.id }]);
     await enviar(company.id, employee.id, { typeId: typeId('ASO'), issueDate: day(-10) }).expect(201); // em dia
     await enviar(company.id, employee.id, { typeId: typeId('NR-35'), issueDate: day(-720) }).expect(201); // vence em ~10 dias: antes do fim da obra
     await enviar(company.id, ana.id, { typeId: typeId('NR-33'), issueDate: day(-400) }, undefined, { content: Buffer.from('nr33'), name: 'nr 33: ana.pdf', type: 'application/pdf' }).expect(201); // vencido
 
     const matrix = (await api().get(`/service-orders/${order.id}/team-documents`).set(auth(company.id, [...OS, ...VIEW])).expect(200)).body;
     expect(matrix.until).toBe(day(40));
-    expect(matrix.outside).toEqual(['Diarista']);
+    expect(matrix.outside).toEqual([]); // na Escala só entra quem tem cadastro
     expect(matrix.rows.map((row: any) => [row.name, row.role])).toEqual([['Ana Souza', 'Soldador'], ['José da Silva', 'Alpinista N2']]);
     const cell = (name: string, type: string) => matrix.rows.find((row: any) => row.name === name).cells.find((item: any) => item.typeId === typeId(type)).status;
     expect(cell('José da Silva', 'ASO')).toBe('em_dia');

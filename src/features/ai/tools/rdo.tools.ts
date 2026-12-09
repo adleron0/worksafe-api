@@ -98,6 +98,8 @@ export const RDO_TOOLS: ToolDefinition[] = [
         entrada: row.startTime, saida: row.endTime, intervaloMin: row.breakMinutes, clima: { entrada: row.weather, saida: row.weatherEnd },
         frente: { entrada: row.startCondition, notaEntrada: row.startNote, saida: row.endCondition, notaSaida: row.endNote },
         equipe: row.crew.map((member: any) => ({ nome: member.name, funcao: member.role || null, horas: member.hours, extras: member.overtime, entrou: member.in || undefined, saiu: member.out || undefined, motivoSaida: member.leaveReason || undefined })),
+        naoVieram: (row.absent ?? []).map((item: any) => ({ nome: item.name, funcao: item.role || null, situacao: item.status, motivo: item.auto ? 'Escalado e fora do RDO' : item.reason || undefined })),
+        escaladosForaDoRdo: (row.scheduledOut ?? []).map((item: any) => item.name),
         feito: row.activities ? text(row.activities, 1500) : null,
         avanco: row.progress.map((item: any) => ({ etapa: item.title, percentual: item.percent })),
         ocorrencias: row.occurrences.map((item: any) => ({ tipo: item.type, descricao: text(item.description, 300), horasPerdidas: item.hoursLost })),

@@ -6,6 +6,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
+import { setTeam } from './setup/escala';
 import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
 
 /**
@@ -102,9 +103,11 @@ describe('Perfis e Minha esteira (e2e)', () => {
     expect((await listar(auth(company.id, ['list_ordens_de_servico']))).total).toBe(1);
 
     // escalado na equipe (ligado ao usuário), passa a ver
-    await api().put(`/service-orders/${id}`).set(h).send({ team: [{ name: 'João', role: 'Alpinista N1', userId: 999999 }] }).expect(400);
-    const saved = (await api().put(`/service-orders/${id}`).set(h).send({ team: [{ name: 'João', role: 'Alpinista N1', userId: field.id }, { name: 'Sem login', role: 'Ajudante' }] }).expect(200)).body;
-    expect(saved.team).toEqual([{ name: 'João', role: 'Alpinista N1', userId: field.id }, { name: 'Sem login', role: 'Ajudante', userId: null }]);
+    await testDb().service_Order.update({ where: { id }, data: { plannedStart: new Date(`${day(-1)}T00:00:00.000Z`), plannedEnd: new Date(`${day(10)}T00:00:00.000Z`) } });
+    const joao = await testDb().hr_Employee.create({ data: { companyId: company.id, name: 'João', userId: field.id } });
+    await setTeam(id, [{ employeeId: joao.id, role: 'Alpinista N1' }, { name: 'Sem login', role: 'Ajudante' }]);
+    const saved = (await api().get(`/service-orders/${id}`).set(h).expect(200)).body;
+    expect(saved.team.map((member: any) => [member.name, member.role, member.userId])).toEqual([['João', 'Alpinista N1', field.id], ['Sem login', 'Ajudante', null]]);
     expect((await listar(f)).rows.map((row: any) => row.id)).toEqual([id]);
     await api().get(`/service-orders/${id}`).set(f).expect(200);
 
@@ -120,7 +123,7 @@ describe('Perfis e Minha esteira (e2e)', () => {
     await rdo(auth(company.id, ['list_ordens_de_servico', 'update_ordens_de_servico', 'all_ordens_de_servico']), id, { date: day(-1) }).expect(403);
 
     // tirado da equipe, deixa de ver a OS e o RDO que lançou; como responsável, volta a ver
-    await api().put(`/service-orders/${id}`).set(h).send({ team: [] }).expect(200);
+    await setTeam(id, []);
     await api().get(`/service-orders/${id}`).set(f).expect(404);
     await api().get(`/service-reports/${report.id}`).set(f).expect(404);
     await api().patch(`/service-reports/${report.id}/reopen`).set(f).send({ note: 'corrigir' }).expect(404);
@@ -219,7 +222,7 @@ describe('Perfis e Minha esteira (e2e)', () => {
     const field = await makeSeller(company.id);
     const f = auth(company.id, FIELD, field.id);
     expect((await esteira(f)).blocks.map((block: any) => [block.key, block.count])).toEqual([['os_atrasadas', 0], ['rdo_hoje', 0]]);
-    await api().put(`/service-orders/${id}`).set(h).send({ team: [{ name: 'Campo', role: 'Alpinista N1', userId: field.id }] }).expect(200);
+    await setTeam(id, [{ name: 'Campo', role: 'Alpinista N1', userId: field.id }]); // login sem cadastro: a passagem cria o cadastro ligado
     expect((await esteira(f)).blocks.map((block: any) => [block.key, block.count])).toEqual([['os_atrasadas', 1], ['rdo_hoje', 0]]);
     expect((await esteira(auth(company.id, ['list_pedidos_de_compra', 'update_pedidos_de_compra']))).blocks.map((block: any) => block.key)).toEqual(['compras_comprar', 'compras_receber']);
     expect((await esteira(auth(company.id, ['list_financeiro']))).blocks.map((block: any) => block.key)).toEqual(['faturar', 'pagar_atrasadas', 'pagar_semana', 'receber_vencidas']);

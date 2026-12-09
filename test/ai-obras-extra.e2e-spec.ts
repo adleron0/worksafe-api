@@ -6,6 +6,7 @@ import { ToolContext, ToolDefinition, ToolRefusal } from 'src/features/ai/tools/
 import { bootTestApp, shutdownTestApp } from './setup/app';
 import { testDb } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
+import { runReportMigration } from './setup/escala';
 
 /**
  * Ferramentas de obras (Bruno, e leituras para Financeiro e Comercial). O
@@ -71,11 +72,12 @@ describe('Obras: OS da proposta, avanço, A faturar, diário e medição (e2e)',
     await deps.api.call(ctx, 'PATCH', `commercial/proposals/status/${created.id}`, { body: { status: 'aceita' } });
     const contract = await db.commercial_Contract.findFirstOrThrow({ where: { proposalId: created.id } });
     const order = await db.service_Order.findUniqueOrThrow({ where: { contractId: contract.id } });
-    const rdo = (date: string, progress: Array<{ step: number; title: string; percent: number }>, extraRdo: Record<string, unknown> = {}) => db.service_DailyReport.create({ data: {
+    // gravado direto no banco, como um RDO antigo: a passagem para a Escala confirma a equipe
+    const rdo = async (date: string, progress: Array<{ step: number; title: string; percent: number }>, extraRdo: Record<string, unknown> = {}) => { const report = await db.service_DailyReport.create({ data: {
       companyId: company.id, orderId: order.id, date: new Date(`${date}T00:00:00.000Z`), status: 'fechado', weather: 'bom',
       crew: [{ name: 'João', role: 'Alpinista N1', hours: 8, overtime: 1 }, { name: 'Pedro', role: 'Alpinista N1', hours: 8, overtime: 0 }],
       activities: 'Jateamento do costado norte', progress, occurrences: [], photos: [], ...extraRdo,
-    } as any });
+    } as any }); await runReportMigration(); return report; };
     const run = (name: string, input: Record<string, unknown> = {}, c = ctx) => tool(name).run!(c, input, deps) as Promise<any>;
     const sensitive = async (name: string, input: Record<string, unknown>, c = ctx) => {
       const prepared = await tool(name).prepare!(c, input, deps);

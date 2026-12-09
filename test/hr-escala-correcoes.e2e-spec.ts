@@ -14,6 +14,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
+import { setTeam } from './setup/escala';
 
 /**
  * Correções da escala (05/12/2026): avisos do bot que escala, parte do dia no
@@ -21,7 +22,7 @@ import { makeCompany, makeSeller } from './setup/factories';
  * da escala com corte por data e desligado fora da equipe e do estoque.
  */
 describe('Escala: correções (e2e)', () => {
-  const OS = ['list_ordens_de_servico', 'view_ordens_de_servico', 'update_ordens_de_servico', 'update_rdo', 'all_ordens_de_servico'];
+  const OS = ['list_ordens_de_servico', 'view_ordens_de_servico', 'update_ordens_de_servico', 'update_rdo', 'all_ordens_de_servico', 'update_escala'];
   const RH = ['list_funcionarios', 'view_funcionarios', 'create_funcionarios', 'update_funcionarios', 'update_ocorrencias_funcionarios', 'view_documentos_funcionarios', 'update_documentos_funcionarios', 'view_alocacao'];
   const ALL = [...OS, ...RH];
   let jwt: JwtService;
@@ -56,36 +57,38 @@ describe('Escala: correções (e2e)', () => {
       companyId: company.id, number: `OS-2026-000${number}`, year: 2026, sequence: number, contractId: 9000 + number, proposalId: 9000 + number, customerId: 9000 + number,
       title: `Obra ${number}`, status: 'agendada', scope: [], checklist: [], plannedStart: date(5), plannedEnd: date(15), ...extra,
     } });
-    const equipe = (id: number, team: any[]) => api().put(`/service-orders/${id}`).set(auth(company.id)).send({ team });
+    /** Escala pela Escala: a obra inteira, com domingo (o teste não depende do dia da semana). */
+    const equipe = (id: number, people: any[], from: string, to: string, shift?: string) => api().post('/service-assignments').set(auth(company.id)).send({ orderId: id, people, from, to, shift, includeSundays: true });
     const ctx: ToolContext = { userId, companyId: company.id, permissions: ALL, origin: 'bots' };
     const tool = (list: typeof READ_TOOLS, name: string, input: Record<string, unknown>) => list.find((item) => item.name === name)!.run!(ctx, input, deps) as Promise<any>;
     return { db, company, alpinista, jose, ana, os, equipe, tool };
   }
 
   it('bot escalar_equipe_os: avisa só de quem tem conflito de verdade, pela parte do dia', async () => {
-    const { jose, ana, os, equipe, tool } = await cenario();
+    const { jose, ana, os, tool } = await cenario();
     const a = await os(1);
     const b = await os(2);
     // José está de manhã na obra A; Ana o dia inteiro
-    await equipe(a.id, [{ employeeId: jose.id, shift: 'manha' }, { employeeId: ana.id }]).expect(200);
+    await setTeam(a.id, [{ employeeId: jose.id, shift: 'manha' }, { employeeId: ana.id }]);
 
     // na obra B, José à tarde não conflita; Ana (dia inteiro na A) conflita
-    const out = await tool(WRITE_TOOLS, 'escalar_equipe_os', { osId: b.id, pessoas: [{ funcionarioId: jose.id, parteDoDia: 'tarde' }, { funcionarioId: ana.id }] });
-    expect(out.equipe.map((member: any) => member.nome)).toEqual(['José da Silva', 'Ana Souza']);
-    expect(out.avisos).toEqual([{ nome: 'Ana Souza', conflitos: ['OS OS-2026-0001 — Obra 1'], pendencias: [], indisponivel: [] }]);
-    const saved = await testDb().service_Order.findUniqueOrThrow({ where: { id: b.id } });
-    expect((saved.team as any[])[0]).toMatchObject({ employeeId: jose.id, shift: 'tarde' });
+    const out = await tool(WRITE_TOOLS, 'escalar_equipe_os', { osId: b.id, pessoas: [{ funcionarioId: jose.id, parteDoDia: 'tarde' }, { funcionarioId: ana.id }], incluirDomingos: true });
+    expect(out.periodo).toEqual({ de: day(5), ate: day(15) });
+    expect(out.avisos.filter((item: string) => !item.includes('ASO'))).toEqual([expect.stringMatching(/^Ana Souza: também escalado na OS-2026-0001 em 11 dias/)]);
+    const rows = await testDb().service_Assignment.findMany({ where: { orderId: b.id, employeeId: jose.id } });
+    expect(rows).toHaveLength(11);
+    expect(rows.every((row) => row.shift === 'tarde')).toBe(true);
 
-    // ninguém ocupado: nenhum aviso (antes, todo escalado vinha com aviso)
+    // ninguém ocupado: nenhum aviso de conflito
     const c = await os(3, { plannedStart: date(40), plannedEnd: date(45) });
-    expect((await tool(WRITE_TOOLS, 'escalar_equipe_os', { osId: c.id, pessoas: [{ funcionarioId: jose.id }] })).avisos).toEqual([]);
+    expect((await tool(WRITE_TOOLS, 'escalar_equipe_os', { osId: c.id, pessoas: [{ funcionarioId: jose.id }] })).avisos.filter((item: string) => !item.includes('ASO'))).toEqual([]);
   });
 
   it('parte do dia no servidor: livre por turno na escala, no bot e no mapa', async () => {
     const { company, jose, ana, os, equipe, tool } = await cenario();
     const a = await os(1, { status: 'em_execucao', startedAt: date(-1), plannedStart: date(-1), plannedEnd: date(3) });
     const b = await os(2, { plannedStart: date(0), plannedEnd: date(3) });
-    await equipe(a.id, [{ employeeId: jose.id, shift: 'manha' }]).expect(200);
+    await setTeam(a.id, [{ employeeId: jose.id, shift: 'manha' }]);
 
     const options = async (shift?: string) => (await api().get(`/service-orders/${b.id}/team-options`).query({ from: day(0), to: day(0), ...(shift ? { shift } : {}) }).set(auth(company.id, OS)).expect(200)).body.employees;
     const free = (list: any[], name: string) => list.find((employee: any) => employee.name === name).free;
@@ -113,7 +116,7 @@ describe('Escala: correções (e2e)', () => {
     const tr = (await api().post('/company-entities').set(h).send({ cnpj: '11222333000181', corporateName: 'WorkSafe Treinamentos Ltda', tradeName: 'WorkSafe Treinamentos', kinds: ['treinamento'] }).expect(201)).body;
     const a = await os(1, { plannedStart: date(0), plannedEnd: date(3), entityId: servicos.id });
     const b = await os(2, { plannedStart: date(0), plannedEnd: date(3), entityId: tr.id });
-    await equipe(a.id, [{ employeeId: jose.id }]).expect(200);
+    await setTeam(a.id, [{ employeeId: jose.id }]);
 
     // usuário limitado a Treinamentos
     const limited = await makeSeller(company.id);
@@ -178,10 +181,10 @@ describe('Escala: correções (e2e)', () => {
   it('leitura da escala: obra concluída antes da janela não entra', async () => {
     const { company, jose, os, equipe } = await cenario();
     const old = await os(1, { status: 'em_execucao', plannedStart: date(-40), plannedEnd: date(-20), startedAt: date(-40) });
-    await equipe(old.id, [{ employeeId: jose.id }]).expect(200);
+    await setTeam(old.id, [{ employeeId: jose.id, to: day(-20) }]);
     await testDb().service_Order.update({ where: { id: old.id }, data: { status: 'concluida', finishedAt: date(-20) } });
     const now = await os(2, { plannedStart: date(0), plannedEnd: date(2) });
-    await equipe(now.id, [{ employeeId: jose.id }]).expect(200);
+    await setTeam(now.id, [{ employeeId: jose.id }]);
     const map = (await api().get(`/employees/allocation?from=${day(-5)}&to=${day(5)}`).set(auth(company.id)).expect(200)).body;
     expect(map.spans.map((span: any) => span.number)).toEqual(['OS-2026-0002']);
     const past = (await api().get(`/employees/allocation?from=${day(-30)}&to=${day(-25)}`).set(auth(company.id)).expect(200)).body;
@@ -191,25 +194,28 @@ describe('Escala: correções (e2e)', () => {
   it('desligado: não entra em equipe nova nem recebe item, mas fica nas equipes antigas e devolve', async () => {
     const { db, company, jose, ana, os, equipe } = await cenario();
     const a = await os(1, { plannedStart: date(-10), plannedEnd: date(-2) });
-    await equipe(a.id, [{ employeeId: ana.id }]).expect(200);
+    await setTeam(a.id, [{ employeeId: ana.id }]);
     // antes de sair, Ana recebeu uma luva
     const luva = await db.stock_Item.create({ data: { companyId: company.id, code: 'LUV-1', name: 'Luva' } });
     const move = (from: any, to: any, type: string) => db.$transaction((tx) => postMovement(tx as any, { companyId: company.id, type: type as any, date: day(0), userId, skipUsableCheck: true, lines: [{ itemId: luva.id, quantity: 1, unitCost: 10, from, to }] } as any));
     await move(EXTERNAL, holder('funcionario', ana.id), 'entrada_avulsa');
     // Ana desligada ontem
     await db.hr_Employee.update({ where: { id: ana.id }, data: { terminationDate: date(-1) } });
-    // a obra antiga continua com ela e aceita mudar o resto da equipe
-    await equipe(a.id, [{ employeeId: ana.id }, { employeeId: jose.id }]).expect(200);
+    // a obra antiga continua com ela e aceita escalar o resto da equipe
+    await equipe(a.id, [{ employeeId: jose.id }], day(-10), day(-2)).expect(200);
+    expect((await api().get(`/service-orders/${a.id}`).set(auth(company.id)).expect(200)).body.team.map((member: any) => member.name)).toEqual(['Ana Souza', 'José da Silva']);
 
     const b = await os(2, { plannedStart: date(3), plannedEnd: date(8) });
-    const refused = await equipe(b.id, [{ employeeId: ana.id }]).expect(400);
+    const refused = await equipe(b.id, [{ employeeId: ana.id }], day(3), day(8)).expect(400);
     expect(refused.body.message).toContain('foi desligado');
-    // obra que começou antes do desligamento ainda aceita
+    // obra que começou antes do desligamento ainda aceita (até o dia anterior ao desligamento)
     const c = await os(3, { plannedStart: date(-5), plannedEnd: date(-2) });
-    await equipe(c.id, [{ employeeId: ana.id }]).expect(200);
+    const partial = (await equipe(c.id, [{ employeeId: ana.id }], day(-5), day(0)).expect(200)).body;
+    expect(partial.created).toBe(4);
+    expect(partial.skipped.map((item: any) => item.date)).toEqual([day(-1), day(0)]);
     // cadastro inativo não entra
     await db.hr_Employee.update({ where: { id: jose.id }, data: { inactiveAt: new Date() } });
-    await equipe(b.id, [{ employeeId: jose.id }]).expect(400);
+    await equipe(b.id, [{ employeeId: jose.id }], day(3), day(8)).expect(400);
 
     // estoque: não recebe; devolver continua liberado
     await expect(move(EXTERNAL, holder('funcionario', ana.id), 'entrada_avulsa')).rejects.toThrow('foi desligado e não pode receber itens');

@@ -7,6 +7,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
+import { setTeam } from './setup/escala';
 
 /**
  * Locais da empresa (CTs, bases) e pontos no mapa: cadastro de locais, ponto do
@@ -154,10 +155,14 @@ describe('Locais e pontos no mapa (e2e)', () => {
     const role = await db.commercial_Professional.create({ data: { companyId: company.id, name: 'Alpinista N2', salary: 4200 } });
     const person = async (name: string, extra: Record<string, any> = {}) => db.hr_Employee.create({ data: { companyId: company.id, name, roles: { create: [{ professionalId: role.id, isPrimary: true }] }, ...extra } });
     const [jose, ana, bruno, carla, diego, eva] = await Promise.all(['José', 'Ana', 'Bruno', 'Carla', 'Diego', 'Eva'].map((name) => person(name)));
-    const os = (number: number, customerId: number, team: any[], extra: Record<string, any> = {}) => db.service_Order.create({ data: {
-      companyId: company.id, number: `OS-2026-000${number}`, year: 2026, sequence: number, contractId: 9000 + number, proposalId: 9000 + number, customerId, title: `Obra ${number}`, status: 'em_execucao',
-      scope: [], checklist: [], plannedStart: date(-2), startedAt: date(-2), plannedEnd: date(5), team, ...extra,
-    } });
+    const os = async (number: number, customerId: number, team: any[], extra: Record<string, any> = {}) => {
+      const order = await db.service_Order.create({ data: {
+        companyId: company.id, number: `OS-2026-000${number}`, year: 2026, sequence: number, contractId: 9000 + number, proposalId: 9000 + number, customerId, title: `Obra ${number}`, status: 'em_execucao',
+        scope: [], checklist: [], plannedStart: date(-2), startedAt: date(-2), plannedEnd: date(5), ...extra,
+      } });
+      await setTeam(order.id, team);
+      return order;
+    };
     // duas obras no mesmo cliente (mesmo ponto), uma com ponto próprio, uma sem ponto nenhum
     const a = await os(1, alfa.id, [{ name: 'José', role: 'Alpinista N2', employeeId: jose.id, shift: 'manha' }]);
     await os(2, alfa.id, [{ name: 'Ana', role: 'Alpinista N2', employeeId: ana.id }]);

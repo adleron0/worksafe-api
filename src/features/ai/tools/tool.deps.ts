@@ -9,6 +9,7 @@ import { OrderResultService } from 'src/features/operations/order-result.service
 import { DailyReportService } from 'src/features/operations/daily-report.service';
 import { PurchaseOrderService } from 'src/features/operations/purchase-order.service';
 import { ServiceOrderService } from 'src/features/operations/service-order.service';
+import { AssignmentService } from 'src/features/operations/assignment.service';
 import { PayableService } from 'src/features/financial/payable.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { PrivateStorageService } from 'src/common/storage/private-storage.service';
@@ -53,6 +54,7 @@ export class ToolDeps {
     readonly activities: ActivityService,
     readonly pipeline: PipelineService,
     readonly orders: ServiceOrderService,
+    readonly assignments: AssignmentService,
     readonly reports: DailyReportService,
     readonly results: OrderResultService,
     readonly purchases: PurchaseOrderService,

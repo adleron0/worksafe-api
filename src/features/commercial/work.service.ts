@@ -4,7 +4,8 @@ import { randomBytes } from 'crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { assertNoAuthorizedInvoice, attachToInvoice, coverageInvoice } from 'src/features/fiscal/fiscal.guards';
 import { classificationDefaults } from 'src/features/financial/classification';
-import { CrewMember, Occurrence, StepProgress } from 'src/features/operations/daily-report.service';
+import { Occurrence, StepProgress } from 'src/features/operations/daily-report.service';
+import { crewOfReports } from 'src/features/operations/report-crew';
 import { DocumentService } from './document.service';
 import { ContractPlan, contractPlanOf, parsePlan, planProblem } from './measurement.plan';
 import { MeasurementActor, MeasurementService, commissionFor, measurementLabel } from './measurement.service';
@@ -396,8 +397,10 @@ export class WorkMeasurementService {
     let hours = 0, overtime = 0, hoursLost = 0;
     const occurrences: Array<{ date: string | null; type: string; description: string; hoursLost: number }> = [];
     const photos: Array<{ date: string | null; url: string; caption: string }> = [];
+    // a equipe de cada RDO como a Escala confirmou
+    const crews = await crewOfReports(this.prisma, reports.map((r) => r.id));
     const days = reports.map((r) => {
-      const crew = (r.crew as unknown as CrewMember[]) ?? [];
+      const crew = crews.get(r.id) ?? [];
       for (const member of crew) {
         const key = member.role || 'Equipe';
         const entry = roles.get(key) ?? { role: key, people: 0, hours: 0, overtime: 0 };

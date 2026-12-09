@@ -166,7 +166,7 @@ export const HR_TOOLS: ToolDefinition[] = [
   {
     name: 'mapa_alocacao',
     title: 'Montando o mapa de alocação',
-    description: 'Quem está onde num período: por obra (OS) as pessoas escaladas, as atividades fora de obra, as turmas, quem está indisponível (férias, afastamento) e quem está livre. Para só montar escala, quem_esta_livre é mais direto.',
+    description: 'Quem está onde num período, pela Escala: por obra (OS) as pessoas escaladas (e quantos dias o RDO já confirmou), as faltas, as atividades fora de obra, as turmas, quem está indisponível (férias, afastamento) e quem está livre. Para só montar escala, quem_esta_livre é mais direto.',
     inputSchema: obj({ de: date('Início (padrão: hoje)'), ate: date('Fim (padrão: 7 dias depois do início)') }),
     permissions: ['view_alocacao'],
     risk: 'read',
@@ -182,7 +182,7 @@ export const HR_TOOLS: ToolDefinition[] = [
         if (!overlaps(span.start, span.end, from, to)) continue;
         busy.add(span.employeeId);
         const obra = obras.get(span.orderId) ?? { os: `OS ${span.number} · ${span.title}`, cliente: span.customer, local: span.location, pessoas: [] };
-        obra.pessoas.push({ nome: name.get(span.employeeId), funcao: span.role || null, de: span.start, ate: span.end, turno: span.shift });
+        obra.pessoas.push({ nome: name.get(span.employeeId), funcao: span.role || null, de: span.start, ate: span.end, turno: span.shift, diasConfirmadosNoRdo: span.confirmed ?? 0 });
         obras.set(span.orderId, obra);
       }
       const atividades = (out.activities ?? []).filter((span: any) => overlaps(span.start, span.end, from, to)).map((span: any) => {
@@ -197,8 +197,10 @@ export const HR_TOOLS: ToolDefinition[] = [
         busy.add(span.employeeId);
         return { nome: name.get(span.employeeId), motivo: span.label, de: span.start, ate: span.end };
       });
+      const faltas = (out.missed ?? []).map((day: any) => ({ nome: name.get(day.employeeId), data: day.date, obra: day.orderId ? obras.get(day.orderId)?.os ?? `OS ${day.number}` : 'Obra de outro CNPJ do grupo', turno: day.shift }));
       return {
         periodo: { de: from, ate: to },
+        faltas,
         obras: [...obras.entries()].map(([orderId, obra]) => ({ ...obra, link: `/servicos/ordens-de-servico/${orderId}` })),
         atividades, turmas, indisponiveis,
         livres: (out.employees ?? []).filter((employee: any) => !busy.has(employee.id)).map((employee: any) => ({ id: employee.id, nome: employee.name, funcao: employee.primaryRole })),

@@ -20,7 +20,7 @@ export const OCCURRENCES_VIEW_PERMISSION = 'view_ocorrencias_funcionarios';
 export const OCCURRENCES_WRITE_PERMISSION = 'update_ocorrencias_funcionarios';
 
 export const CONTRACT_TYPES = [
-  { id: 'clt', name: 'CLT' }, { id: 'pj', name: 'PJ' }, { id: 'temporario', name: 'Temporário' }, { id: 'estagio', name: 'Estágio' },
+  { id: 'clt', name: 'CLT' }, { id: 'pj', name: 'PJ' }, { id: 'temporario', name: 'Temporário' }, { id: 'estagio', name: 'Estágio' }, { id: 'terceiro', name: 'Terceiro' },
 ];
 /** O que alguém lança no histórico. `period`: tem começo e fim e deixa a pessoa indisponível. */
 export const EVENT_TYPES = [
@@ -246,6 +246,8 @@ export class EmployeeService {
         employeeId: span.employeeId, start: span.start, end: span.end, label: actor.seesOccurrences || span.type === 'ferias' ? span.label : STATUS_LABEL.indisponivel,
       })),
       worked: worked.filter((row) => ids.has(row.employeeId)),
+      // faltas na Escala (dia a dia), para quem quer saber quem não veio
+      missed: window.days.filter((day) => day.status === 'falta' && ids.has(day.employeeId)).map((day) => ({ employeeId: day.employeeId, orderId: day.hidden ? null : day.orderId, number: day.hidden ? null : day.number ?? null, date: day.date, shift: day.shift })),
     };
   }
 
@@ -363,7 +365,7 @@ export class EmployeeService {
     const withPeople = new Set([...sites.values()].flatMap((site) => site.groups.map(() => site.key)));
     return {
       today, date: day,
-      sites: [...sites.values()].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')).map((site) => ({ ...site, people: new Set(site.groups.flatMap((group) => group.people.map((person) => person.employeeId))).size })),
+      sites: [...sites.values()].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')).map((site) => ({ ...site, groups: [...site.groups].sort((a, b) => a.label.localeCompare(b.label, 'pt-BR')), people: new Set(site.groups.flatMap((group) => group.people.map((person) => person.employeeId))).size })),
       // clientes com ponto e sem ninguém lá hoje: a tela mostra discretos, se pedido
       customers: customers.filter((customer) => !withPeople.has(`${customer.latitude!.toFixed(5)},${customer.longitude!.toFixed(5)}`)).map((customer) => ({ id: customer.id, name: customer.name, latitude: customer.latitude, longitude: customer.longitude })),
       free: employees.filter((employee) => !busy.has(employee.id) && !away.has(employee.id)).map(brief),

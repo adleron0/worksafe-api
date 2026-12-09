@@ -7,9 +7,9 @@ import { STATUS_LABEL } from './employee.service';
 /**
  * Alocação: onde cada funcionário está escalado e quando está indisponível.
  *
- * Nada é gravado para isso. A alocação sai da equipe da OS (com as datas da
- * obra, ou o período da pessoa dentro dela) e a indisponibilidade sai do
- * histórico do funcionário (férias, afastamento, suspensão).
+ * A alocação em obra sai da Escala (`Service_Assignment`, uma linha por pessoa,
+ * OS, dia e turno, confirmada pelo RDO); as atividades fora de OS, as turmas e a
+ * indisponibilidade (férias, afastamento, suspensão) são lidas na hora.
  */
 type Db = PrismaService | Prisma.TransactionClient;
 /** A parte do dia: a mesma divisão do RDO. */
@@ -19,14 +19,25 @@ export const shiftOf = (value: unknown): Shift => (SHIFTS.some((shift) => shift.
 /** Duas partes do dia se cruzam: dia inteiro cruza com qualquer uma; manhã só com manhã, e assim por diante. */
 export const shiftsClash = (a: Shift, b: Shift) => a === 'integral' || b === 'integral' || a === b;
 
-export interface TeamEntry { name: string; role: string; userId?: number | null; employeeId?: number | null; professionalId?: number | null; from?: string | null; to?: string | null; shift?: string | null }
 export interface AllocationSpan {
   employeeId: number; orderId: number; number: string; title: string; status: ServiceOrderStatus; role: string;
   /** null = a obra ainda não tem data marcada */
   start: string | null; end: string | null; shift: Shift;
   /** Obra de um CNPJ do grupo que o usuário não vê: conta como ocupado, sem número nem título. */
   hidden?: boolean;
+  /** Dias da Escala dentro do trecho (o trecho junta dias seguidos; o domingo vazio não quebra). */
+  days?: number;
+  /** Quantos desses dias o RDO já confirmou. */
+  confirmed?: number;
 }
+/** Um dia da Escala, como está: previsto, confirmado pelo RDO, falta ou dispensado. */
+export interface AssignmentDay {
+  id: number; employeeId: number; orderId: number; date: string; shift: Shift; status: string; origin: string; role: string; hidden?: boolean;
+  /** número da OS (vazio quando é de outro CNPJ que o usuário não vê) */
+  number?: string;
+}
+/** Status da Escala que ocupam a pessoa naquele dia (falta e dispensado deixam livre). */
+export const OCCUPYING_STATUSES = ['previsto', 'presente'];
 /** Atividade fora de OS (aula, treinamento, atividade no CT...) de uma pessoa. */
 export interface ActivitySpan {
   employeeId: number; activityId: number; typeId: number; typeName: string; color: string; occupies: boolean; location: string | null; placeId: number | null; notes: string | null;
@@ -52,7 +63,7 @@ const UNAVAILABLE_LABEL: Record<string, string> = { ferias: 'Férias', afastamen
 /** Dois períodos se cruzam? Fim em branco = sem data para acabar. */
 export const overlaps = (aStart: string, aEnd: string | null, bStart: string, bEnd: string | null) => aStart <= (bEnd ?? '9999-12-31') && bStart <= (aEnd ?? '9999-12-31');
 
-type OrderRow = { id: number; number: string; title: string; status: ServiceOrderStatus; team: Prisma.JsonValue; plannedStart: Date | null; plannedEnd: Date | null; startedAt: Date | null; finishedAt: Date | null; entityId?: number | null };
+type OrderRow = { status: ServiceOrderStatus; plannedStart: Date | null; plannedEnd: Date | null; startedAt: Date | null; finishedAt: Date | null };
 
 /** Rótulos de obra e turma de outro CNPJ do grupo (o usuário limitado não vê o que é, só que a pessoa está ocupada). */
 export const HIDDEN_ORDER = 'Obra de outro CNPJ do grupo';
@@ -79,27 +90,83 @@ export function orderPeriod(order: Pick<OrderRow, 'status' | 'plannedStart' | 'p
   return { start, end: planned ? later(planned, start) : start };
 }
 
-/** As alocações que saem da equipe de cada OS (só quem está ligado ao cadastro). */
-export function spansOf(orders: OrderRow[], today: string, isHidden: (entityId: number | null | undefined) => boolean = () => false): AllocationSpan[] {
+/** Dia seguinte (YYYY-MM-DD). */
+const nextDay = (value: string, days = 1) => new Date(asDate(value).getTime() + days * 86400000).toISOString().slice(0, 10);
+const isSunday = (value: string) => asDate(value).getUTCDay() === 0;
+
+type AssignmentRow = { id: number; employeeId: number; orderId: number; date: Date; shift: string; status: string; origin: string; role: string };
+type AssignmentOrder = { id: number; number: string; title: string; status: ServiceOrderStatus; entityId: number | null };
+
+/**
+ * Trechos do mapa a partir dos dias da Escala: dias seguidos da mesma pessoa, na
+ * mesma obra, turno e função viram uma barra. Um domingo sem escala no meio não
+ * quebra a barra (a obra não trabalha no domingo, a pessoa continua lá).
+ */
+export function spansFromAssignments(rows: AssignmentRow[], orders: Map<number, AssignmentOrder>, isHidden: (entityId: number | null | undefined) => boolean = () => false): AllocationSpan[] {
+  const sorted = [...rows].filter((row) => OCCUPYING_STATUSES.includes(row.status))
+    .sort((a, b) => a.employeeId - b.employeeId || a.orderId - b.orderId || a.shift.localeCompare(b.shift) || a.role.localeCompare(b.role) || a.date.getTime() - b.date.getTime());
   const out: AllocationSpan[] = [];
-  for (const order of orders) {
-    const period = orderPeriod(order, today);
-    const hidden = isHidden(order.entityId);
-    for (const member of ((order.team as unknown as TeamEntry[]) ?? [])) {
-      if (!member?.employeeId) continue;
-      // período da pessoa dentro da obra, quando informado; senão a obra inteira
-      const start = member.from ?? period.start;
-      const end = member.to ?? period.end ?? start;
-      out.push({
-        employeeId: member.employeeId, orderId: order.id, number: hidden ? HIDDEN_ORDER : order.number, title: hidden ? '' : order.title, status: order.status, role: member.role,
-        start: start ?? null, end: start ? end ?? start : null, shift: shiftOf(member.shift), ...(hidden ? { hidden: true } : {}),
-      });
+  let current: AllocationSpan | null = null;
+  let key = '';
+  for (const row of sorted) {
+    const order = orders.get(row.orderId);
+    if (!order) continue;
+    const date = iso(row.date)!;
+    const rowKey = `${row.employeeId}|${row.orderId}|${row.shift}|${row.role}`;
+    const follows = current && key === rowKey && (date === nextDay(current.end!) || (date === nextDay(current.end!, 2) && isSunday(nextDay(current.end!))));
+    if (current && follows) {
+      current.end = date;
+      current.days = (current.days ?? 0) + 1;
+      if (row.status === 'presente') current.confirmed = (current.confirmed ?? 0) + 1;
+      continue;
     }
+    const hidden = isHidden(order.entityId);
+    current = {
+      employeeId: row.employeeId, orderId: order.id, number: hidden ? HIDDEN_ORDER : order.number, title: hidden ? '' : order.title, status: order.status, role: row.role,
+      start: date, end: date, shift: shiftOf(row.shift), days: 1, confirmed: row.status === 'presente' ? 1 : 0, ...(hidden ? { hidden: true } : {}),
+    };
+    key = rowKey;
+    out.push(current);
   }
   return out;
 }
 
-const ACTIVE_ORDER: Prisma.Service_OrderWhereInput = { inactiveAt: null, status: { not: 'cancelada' }, team: { not: Prisma.DbNull } };
+/** Os dias da Escala numa janela (de todos os CNPJs do grupo: quem está numa obra de outro CNPJ não está livre). */
+export async function assignmentsWindow(prisma: Db, companyId: number, from: string, to: string, allowed: number[] | null = entityScope.allowed()) {
+  const rows = await prisma.service_Assignment.findMany({
+    where: { companyId, date: { gte: asDate(from), lte: asDate(to) }, order: { inactiveAt: null, status: { not: 'cancelada' } } },
+    select: { id: true, employeeId: true, orderId: true, date: true, shift: true, status: true, origin: true, role: true },
+    orderBy: [{ date: 'asc' }, { id: 'asc' }], take: ASSIGNMENT_LIMIT,
+  });
+  if (rows.length === ASSIGNMENT_LIMIT) warnLimit('dias da escala', from, to);
+  const orderIds = [...new Set(rows.map((row) => row.orderId))];
+  const orders = orderIds.length ? await entityScope.run(null, async () => await prisma.service_Order.findMany({
+    where: { id: { in: orderIds } }, select: { id: true, number: true, title: true, status: true, entityId: true },
+  })) : [];
+  const orderOf = new Map(orders.map((order) => [order.id, order]));
+  const isHidden = hiddenFor(allowed);
+  const days: AssignmentDay[] = rows.filter((row) => orderOf.has(row.orderId)).map((row) => ({
+    id: row.id, employeeId: row.employeeId, orderId: row.orderId, date: iso(row.date)!, shift: shiftOf(row.shift), status: row.status, origin: row.origin, role: row.role,
+    ...(isHidden(orderOf.get(row.orderId)!.entityId) ? { hidden: true } : { number: orderOf.get(row.orderId)!.number }),
+  }));
+  const spans = spansFromAssignments(rows, orderOf, isHidden);
+  // a barra que encosta na borda da janela mostra o período de verdade (até 28/12, não "até o fim da janela")
+  const edge = spans.filter((span) => span.start === from || span.end === to);
+  if (edge.length) {
+    const bounds = await prisma.service_Assignment.groupBy({
+      by: ['orderId', 'employeeId', 'shift'],
+      where: { companyId, status: { in: OCCUPYING_STATUSES }, OR: edge.map((span) => ({ orderId: span.orderId, employeeId: span.employeeId, shift: span.shift })) },
+      _min: { date: true }, _max: { date: true },
+    });
+    const boundOf = new Map(bounds.map((item) => [`${item.orderId}|${item.employeeId}|${item.shift}`, item]));
+    for (const span of edge) {
+      const bound = boundOf.get(`${span.orderId}|${span.employeeId}|${span.shift}`);
+      if (span.start === from && bound?._min.date) span.start = iso(bound._min.date)!;
+      if (span.end === to && bound?._max.date) span.end = iso(bound._max.date)!;
+    }
+  }
+  return { rows, orders: orderOf, days, spans };
+}
 
 const digits = (value: string | null | undefined) => String(value ?? '').replace(/\D/g, '');
 /** A data no horário de Brasília de um instante gravado com hora (as turmas guardam data e hora). */
@@ -110,6 +177,7 @@ const MAX_CLASS_DAYS = 62;
 const ORDER_LIMIT = 3000;
 const CLASS_LIMIT = 2000;
 const REPORT_LIMIT = 10000;
+const ASSIGNMENT_LIMIT = 20000;
 const warnLimit = (what: string, from: string, to: string) => console.warn(`[alocação] ${what} de ${from} a ${to} chegaram ao teto de leitura; a escala pode estar incompleta`);
 
 /**
@@ -166,24 +234,10 @@ export async function classSpans(prisma: Db, companyId: number, from: string, to
 }
 
 /** Alocações e indisponibilidades que tocam uma janela de datas. */
-export async function allocationWindow(prisma: Db, companyId: number, from: string, to: string, today = allocationToday()) {
+export async function allocationWindow(prisma: Db, companyId: number, from: string, to: string, _today = allocationToday()) {
   const allowed = entityScope.allowed();
-  const [orders, events, activities, classes] = await Promise.all([
-    // todas as obras do grupo, sem a trava de CNPJ: quem está numa obra de outro CNPJ não está livre
-    entityScope.run(null, async () => await prisma.service_Order.findMany({
-      where: {
-        companyId, ...ACTIVE_ORDER,
-        AND: [
-          // começa até o fim da janela (ou ainda sem data)
-          { OR: [{ plannedStart: null, startedAt: null }, { plannedStart: { lte: asDate(to) } }, { startedAt: { lte: asDate(to) } }] },
-          // e não terminou antes da janela: concluída antes do início fica de fora
-          { OR: [{ finishedAt: null }, { finishedAt: { gte: asDate(from) } }] },
-        ],
-      },
-      select: { id: true, number: true, title: true, status: true, team: true, plannedStart: true, plannedEnd: true, startedAt: true, finishedAt: true, entityId: true },
-      // as mais recentes primeiro: se um dia o teto for atingido, saem as mais antigas
-      orderBy: [{ id: 'desc' }], take: ORDER_LIMIT,
-    })),
+  const [escala, events, activities, classes] = await Promise.all([
+    assignmentsWindow(prisma, companyId, from, to, allowed),
     prisma.hr_EmployeeEvent.findMany({
       where: { companyId, inactiveAt: null, type: { in: UNAVAILABLE_TYPES }, startDate: { lte: asDate(to) }, OR: [{ endDate: null }, { endDate: { gte: asDate(from) } }] },
       select: { employeeId: true, type: true, startDate: true, endDate: true },
@@ -194,12 +248,12 @@ export async function allocationWindow(prisma: Db, companyId: number, from: stri
     }),
     classSpans(prisma, companyId, from, to, allowed),
   ]);
-  if (orders.length === ORDER_LIMIT) warnLimit('obras', from, to);
-  // a leitura vem das mais recentes para as mais antigas (por causa do teto); a resposta volta na ordem das OS
-  const all = spansOf([...orders].sort((a, b) => a.id - b.id), today, hiddenFor(allowed));
   return {
-    spans: all.filter((span) => span.start && overlaps(span.start, span.end, from, to)),
-    undated: all.filter((span) => !span.start),
+    spans: escala.spans,
+    /** Dias da Escala, um a um (previsto, confirmado, falta), para o mapa pintar cada dia. */
+    days: escala.days,
+    /** A escala é por dia: não existe mais pessoa escalada em obra sem data (a obra sem data aparece em "a escalar"). */
+    undated: [] as AllocationSpan[],
     activities: activities.flatMap((activity) => activity.employees.map((member): ActivitySpan => ({
       employeeId: member.employeeId, activityId: activity.id, typeId: activity.typeId, typeName: activity.type.name, color: activity.type.color, occupies: activity.type.occupies,
       location: activity.location, placeId: activity.placeId, notes: activity.notes, start: iso(activity.startDate)!, end: iso(activity.endDate)!, shift: shiftOf(activity.shift),
@@ -260,21 +314,21 @@ export async function teamOptions(prisma: Db, companyId: number, input: { from: 
 
 export interface WorkedDay { employeeId: number; date: string; orderId: number; hours: number }
 
-/** Os dias em que cada funcionário trabalhou de fato, conforme os RDOs lançados na janela. */
+/** Os dias em que cada funcionário trabalhou de fato: a Escala confirmada pelos RDOs (presente) na janela. */
 export async function workedDays(prisma: Db, companyId: number, from: string, to: string): Promise<WorkedDay[]> {
-  const reports = await prisma.service_DailyReport.findMany({
-    where: { companyId, inactiveAt: null, date: { gte: asDate(from), lte: asDate(to) } }, select: { orderId: true, date: true, crew: true },
-    orderBy: [{ date: 'asc' }, { id: 'asc' }], take: REPORT_LIMIT,
+  const rows = await prisma.service_Assignment.findMany({
+    where: { companyId, status: 'presente', reportId: { not: null }, date: { gte: asDate(from), lte: asDate(to) } },
+    select: { orderId: true, employeeId: true, date: true, hours: true, overtime: true },
+    orderBy: [{ date: 'asc' }, { id: 'asc' }], take: REPORT_LIMIT * 20,
   });
-  if (reports.length === REPORT_LIMIT) warnLimit('RDOs', from, to);
+  if (rows.length === REPORT_LIMIT * 20) warnLimit('dias confirmados', from, to);
   const byKey = new Map<string, WorkedDay>();
-  for (const report of reports) for (const member of ((report.crew as unknown as Array<{ employeeId?: number | null; hours?: number; overtime?: number }>) ?? [])) {
-    if (!member?.employeeId) continue;
-    const date = iso(report.date)!;
+  for (const line of rows) {
+    const date = iso(line.date)!;
     // dois turnos no mesmo dia e na mesma obra somam
-    const key = `${member.employeeId}|${date}|${report.orderId}`;
-    const row = byKey.get(key) ?? { employeeId: member.employeeId, date, orderId: report.orderId, hours: 0 };
-    row.hours = Math.round((row.hours + (Number(member.hours) || 0) + (Number(member.overtime) || 0)) * 100) / 100;
+    const key = `${line.employeeId}|${date}|${line.orderId}`;
+    const row = byKey.get(key) ?? { employeeId: line.employeeId, date, orderId: line.orderId, hours: 0 };
+    row.hours = Math.round((row.hours + (line.hours ?? 0) + (line.overtime ?? 0)) * 100) / 100;
     byKey.set(key, row);
   }
   return [...byKey.values()];

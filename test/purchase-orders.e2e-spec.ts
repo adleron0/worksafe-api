@@ -6,6 +6,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
+import { setTeam } from './setup/escala';
 
 /**
  * Pedidos de compra: solicitar, aprovar (permissão própria), comprar (gera as
@@ -171,7 +172,8 @@ describe('Pedidos de compra (e2e)', () => {
     expect(blind.body.rows[0].status).toBe('aprovado');
 
     // escalado na obra (pelo usuário) passa a enxergar a OS, ainda sem valores
-    await db.service_Order.update({ where: { id: order.id }, data: { team: [{ name: 'Encarregado', role: 'Supervisor', userId }] } });
+    if (!order.plannedStart) await db.service_Order.update({ where: { id: order.id }, data: { plannedStart: new Date(), plannedEnd: new Date() } });
+    await setTeam(order.id, [{ name: 'Encarregado', role: 'Supervisor', userId }]);
     const team = await api().get(path).set(auth(company.id, OBRA)).expect(200);
     expect(team.body.seesValues).toBe(false);
 

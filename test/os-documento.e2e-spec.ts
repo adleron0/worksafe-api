@@ -6,6 +6,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeSeller } from './setup/factories';
+import { setTeam } from './setup/escala';
 import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
 
 /**
@@ -59,7 +60,8 @@ describe('OS como documento (e2e)', () => {
     await api().patch(`/commercial/proposals/status/${proposal.id}`).set(h).send({ status: 'enviada' }).expect(200);
     const accepted = (await api().patch(`/commercial/proposals/status/${proposal.id}`).set(h).send({ status: 'aceita', customerOrderNumber: '4500' }).expect(200)).body;
     const id = accepted.contract.serviceOrder.id as number;
-    await api().put(`/service-orders/${id}`).set(h).send({ team: [{ name: 'João da Silva', role: 'Alpinista N1' }, { name: 'Pedro Souza', role: 'Alpinista N1' }], safety: 'Trabalho em altura: cinto paraquedista e talabarte duplo' }).expect(200);
+    await api().put(`/service-orders/${id}`).set(h).send({ safety: 'Trabalho em altura: cinto paraquedista e talabarte duplo', plannedStart: new Date().toISOString().slice(0, 10) }).expect(200);
+    await setTeam(id, [{ name: 'João da Silva', role: 'Alpinista N1' }, { name: 'Pedro Souza', role: 'Alpinista N1' }]);
     return { company, h, id, proposal: accepted };
   }
   const iniciar = async (h: Record<string, string>, id: number, start: string) => {

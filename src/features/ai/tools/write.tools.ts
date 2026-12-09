@@ -2,7 +2,7 @@ import { asRefusal, brl, isDate, iso, money, orderActor, activityActor, positive
 import { CacheService } from 'src/common/cache/cache.service';
 import { ImageIntakeService } from '../images/image-intake.service';
 import { ToolDefinition, ToolRefusal } from './tool.types';
-import { Shift, shiftOf, shiftsClash } from 'src/features/hr/allocation';
+import { Shift, shiftOf } from 'src/features/hr/allocation';
 
 /** As telas e o site leem blog e turmas de cache: gravar direto precisa limpar como as rotas limpam. */
 const BLOG_CACHE = ['blog/posts:*', 'blog-posts-public:*', 'blog-post-slug:*', 'cache:*/blog/posts*', 'cache:*/blog-posts-public*', 'cache:*/blog-post-slug*'];
@@ -133,51 +133,61 @@ export const WRITE_TOOLS: ToolDefinition[] = [
   {
     name: 'escalar_equipe_os',
     title: 'Escalando a equipe na OS',
-    description: 'Inclui funcionários do cadastro na equipe de uma OS (mantém quem já está). Antes, use quem_esta_livre. Devolve a equipe resultante e os avisos (conflito, férias, documento vencido) — os avisos não bloqueiam.',
+    description: 'Escala funcionários do cadastro numa OS (a Escala: um registro por pessoa e dia, sem domingo). Sem período, usa as datas da obra. Antes, use quem_esta_livre. Devolve quantos dias entraram, os dias pulados e os avisos (outra obra, férias, documento vencido) — os avisos não bloqueiam.',
     inputSchema: obj({
       osId: int('Id da OS'),
       pessoas: { type: 'array', items: obj({
         funcionarioId: int('Id do funcionário'), profissionalId: int('Opcional: id da função (profissional) na obra'),
         parteDoDia: str('Opcional: parte do dia na obra (sem ela, o dia inteiro)', { enum: ['integral', 'manha', 'tarde', 'noite'] }),
       }, ['funcionarioId']) },
+      de: str('Opcional: primeiro dia (AAAA-MM-DD); sem ele, o início da obra'),
+      ate: str('Opcional: último dia (AAAA-MM-DD); sem ele, o fim previsto da obra'),
+      incluirDomingos: { type: 'boolean', description: 'Opcional: escalar também aos domingos' },
     }, ['osId', 'pessoas']),
-    permissions: ['update_ordens_de_servico'],
+    permissions: ['update_escala'],
     risk: 'draft',
     run: async (ctx, input, deps) => {
       const id = positiveInt(input.osId);
       if (!id) throw new ToolRefusal('Informe o id da OS');
       const actor = orderActor(ctx);
       const order: any = await asRefusal(() => deps.orders.get(actor, id));
-      const team = Array.isArray(order.team) ? [...order.team] : [];
-      const present = new Set(team.map((member: any) => member.employeeId).filter(Boolean));
+      const day = (value: unknown) => (value ? String(value instanceof Date ? value.toISOString() : value).slice(0, 10) : null);
+      const from = isDate(input.de) ? input.de : day(order.startedAt) ?? day(order.plannedStart);
+      const to = isDate(input.ate) ? input.ate : day(order.finishedAt) ?? day(order.plannedEnd) ?? from;
+      if (!from) throw new ToolRefusal('A OS não tem data de início: informe o período (de e ate)');
+      // uma chamada por parte do dia: cada linha da Escala tem a sua
+      const byShift = new Map<Shift, Array<{ employeeId: number; professionalId?: number }>>();
+      const seen = new Set<number>();
       for (const person of Array.isArray(input.pessoas) ? input.pessoas : []) {
         const employeeId = positiveInt(person?.funcionarioId);
-        if (!employeeId || present.has(employeeId)) continue;
+        if (!employeeId || seen.has(employeeId)) continue;
+        seen.add(employeeId);
         const shift = shiftOf(person?.parteDoDia);
-        team.push({ employeeId, professionalId: positiveInt(person?.profissionalId) ?? undefined, ...(shift !== 'integral' ? { shift } : {}) });
-        present.add(employeeId);
+        byShift.set(shift, [...(byShift.get(shift) ?? []), { employeeId, professionalId: positiveInt(person?.profissionalId) ?? undefined }]);
       }
-      const options: any = await asRefusal(() => deps.orders.teamOptions(actor, id, {}));
-      const updated: any = await asRefusal(() => deps.orders.update(actor, id, { team }));
-      // a parte do dia de cada um nesta obra: só conflita o que cai na mesma parte (manhã aqui e tarde lá, não)
-      const shiftOfMember = new Map<number, Shift>((updated.team ?? []).filter((member: any) => member.employeeId).map((member: any) => [member.employeeId, shiftOf(member.shift)]));
+      if (!seen.size) throw new ToolRefusal('Informe pelo menos um funcionário');
+      let created = 0;
+      const skipped: any[] = [];
+      const warnings: string[] = [];
+      for (const [shift, people] of byShift) {
+        const result = await asRefusal(() => deps.assignments.schedule(actor, { orderId: id, people, from, to, shift, includeSundays: input.incluirDomingos === true }));
+        created += result.created + result.updated;
+        skipped.push(...result.skipped);
+        warnings.push(...result.warnings);
+      }
+      // documentos: o vencido, o que falta e o que vence antes do fim da obra
+      const options: any = await asRefusal(() => deps.orders.teamOptions(actor, id, { from, to }));
       const DOC_KIND: Record<string, string> = { vencido: 'vencido', faltando: 'faltando', vence_antes: 'vence antes do fim da obra' };
-      const warnings = (options.employees ?? [])
-        .filter((employee: any) => present.has(employee.id))
-        .map((employee: any) => {
-          const shift = shiftOfMember.get(employee.id) ?? 'integral';
-          const conflitos = [
-            ...(employee.busy ?? []).filter((item: any) => shiftsClash(shiftOf(item.shift), shift)).map((item: any) => [item.hidden ? item.number : `OS ${item.number}`, item.title].filter(Boolean).join(' — ')),
-            ...(employee.activities ?? []).filter((item: any) => shiftsClash(shiftOf(item.shift), shift)).map((item: any) => item.typeName),
-          ];
-          // o "a vencer" depois do fim da obra não atrapalha
-          const pendencias = (employee.documents ?? []).filter((issue: any) => DOC_KIND[issue.kind]).map((issue: any) => `${issue.typeName} ${DOC_KIND[issue.kind]}`);
-          const indisponivel = (employee.unavailable ?? []).map((item: any) => item.label);
-          return { nome: employee.name, conflitos, pendencias, indisponivel };
-        })
-        .filter((warning: any) => warning.conflitos.length || warning.pendencias.length || warning.indisponivel.length);
+      for (const employee of (options.employees ?? []).filter((item: any) => seen.has(item.id))) {
+        const pending = (employee.documents ?? []).filter((issue: any) => DOC_KIND[issue.kind]).map((issue: any) => `${issue.typeName} ${DOC_KIND[issue.kind]}`);
+        if (pending.length) warnings.push(`${employee.name}: ${pending.join(', ')}.`);
+      }
+      // pulados agrupados por pessoa e motivo (domingo, RDO fechado...) para não listar dia a dia
+      const groups = new Map<string, number>();
+      for (const item of skipped) groups.set(`${item.name}: ${item.reason}`, (groups.get(`${item.name}: ${item.reason}`) ?? 0) + 1);
       return {
-        os: updated.number, equipe: (updated.team ?? []).map((member: any) => ({ nome: member.name, funcao: member.role ?? null })),
+        os: order.number, periodo: { de: from, ate: to }, diasEscalados: created,
+        pulados: [...groups].map(([motivo, dias]) => `${motivo} (${dias} dia${dias === 1 ? '' : 's'})`),
         avisos: warnings, link: `/servicos/ordens-de-servico/${id}`,
       };
     },

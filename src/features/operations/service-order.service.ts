@@ -5,6 +5,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { FlowDefinition, assertMove, listFlowEvents, recordFlowEvent } from 'src/common/flow/flow';
 import { SHIFTS, orderPeriod, shiftOf, teamOptions } from 'src/features/hr/allocation';
 import { OrderResultService } from './order-result.service';
+import { orderPeople } from './assignment.queries';
 import { Schedule, donePercent, parseSchedule, plannedPercent, stepsOf as scheduleSteps } from './order-schedule';
 
 /**
@@ -22,7 +23,8 @@ export const ALL_ORDERS_PERMISSION = 'all_ordens_de_servico';
 
 /**
  * "Só as minhas": sem a permissão de ver todas, a pessoa enxerga as OS em que é
- * responsável, em que está escalada na equipe, ou que nasceram de uma venda sua.
+ * responsável, em que está na Escala (pelo funcionário ligado ao login), ou que
+ * nasceram de uma venda sua.
  */
 export async function ordersVisibleTo(prisma: PrismaService, actor: Pick<OrderActor, 'userId' | 'companyId' | 'seesAll'>): Promise<Prisma.Service_OrderWhereInput> {
   if (actor.seesAll) return {};
@@ -33,8 +35,8 @@ export async function ordersVisibleTo(prisma: PrismaService, actor: Pick<OrderAc
   ]);
   return { OR: [
     { responsibleUserId: actor.userId },
-    { team: { array_contains: [{ userId: actor.userId }] } },
-    ...(employee ? [{ team: { array_contains: [{ employeeId: employee.id }] } }] : []),
+    // escalado na Escala da obra (em qualquer dia), pelo funcionário ligado ao login
+    ...(employee ? [{ assignments: { some: { employeeId: employee.id } } }] : []),
     ...(sold.length ? [{ contractId: { in: sold.map((contract) => contract.id) } }] : []),
   ] };
 }
@@ -289,7 +291,12 @@ export class ServiceOrderService {
       contactName: row.contactName, contactPhone: row.contactPhone, contactEmail: row.contactEmail, location: row.location,
       // ponto no mapa: o da própria obra, o do local da empresa ou, sem eles, o do cliente
       point: await this.pointOf(row),
-      responsible, team: (row.team as unknown as TeamMember[]) ?? [],
+      // a equipe sai da Escala (só leitura aqui): uma linha por pessoa, com o período e os dias
+      responsible, team: (await orderPeople(this.prisma, row.id)).map((person) => ({
+        name: person.name, role: person.role, employeeId: person.employeeId, professionalId: person.professionalId, userId: person.userId,
+        from: person.from, to: person.to, shift: person.shifts.length === 1 ? person.shifts[0] : null,
+        days: person.days, confirmed: person.confirmed, absences: person.absences,
+      })),
       plannedStart: iso(row.plannedStart), plannedEnd: iso(row.plannedEnd), startedAt: iso(row.startedAt), finishedAt: iso(row.finishedAt),
       scope: row.scope, schedule: row.schedule, baseline: row.baseline, checklist: (row.checklist as unknown as ChecklistItem[]) ?? [],
       safety: row.safety, publicEnabled: row.publicEnabled, canSeeValues: !!actor.canSeeValues,
@@ -331,22 +338,17 @@ export class ServiceOrderService {
     const base = { users, stages: STATUSES.map((id) => ({ id, name: SERVICE_ORDER_FLOW.labels[id] })), moves: SERVICE_ORDER_FLOW.moves };
     if (!orderId) return base;
     const row = await this.byId(actor, orderId);
-    return { ...base, responsibles: await this.responsiblesOf(actor.companyId, (row.team as unknown as TeamMember[]) ?? [], users) };
+    return { ...base, responsibles: await this.responsiblesOf(row.id, users) };
   }
 
-  /** A equipe separada entre quem tem usuário (pode ser responsável) e quem não tem. O usuário do funcionário é o do cadastro de hoje: o login pode ter sido ligado depois da escala. */
-  private async responsiblesOf(companyId: number, team: TeamMember[], users: Array<{ id: number; name: string }>) {
-    const employeeIds = team.map((member) => member?.employeeId).filter((id): id is number => !!id);
-    const employees = employeeIds.length ? await this.prisma.hr_Employee.findMany({ where: { id: { in: employeeIds }, companyId }, select: { id: true, userId: true } }) : [];
-    const userOfEmployee = new Map(employees.map((employee) => [employee.id, employee.userId]));
+  /** A equipe da Escala separada entre quem tem usuário ativo (pode ser responsável) e quem não tem. */
+  private async responsiblesOf(orderId: number, users: Array<{ id: number; name: string }>) {
     const active = new Set(users.map((user) => user.id));
     const withUser: Array<{ userId: number; name: string; role: string; employeeId: number | null }> = [];
     const withoutUser: Array<{ name: string; role: string; employeeId: number | null }> = [];
-    for (const member of team) {
-      if (!member?.name) continue;
-      const userId = member.employeeId ? userOfEmployee.get(member.employeeId) ?? null : member.userId ?? null;
-      const entry = { name: member.name, role: member.role ?? '', employeeId: member.employeeId ?? null };
-      if (userId && active.has(userId)) { if (!withUser.some((item) => item.userId === userId)) withUser.push({ ...entry, userId }); }
+    for (const person of await orderPeople(this.prisma, orderId)) {
+      const entry = { name: person.name, role: person.role, employeeId: person.employeeId };
+      if (person.userId && active.has(person.userId)) withUser.push({ ...entry, userId: person.userId });
       else withoutUser.push(entry);
     }
     return { team: withUser, withoutUser };
@@ -369,81 +371,17 @@ export class ServiceOrderService {
     });
   }
 
-  /**
-   * Equipe escalada. A pessoa vem do cadastro de funcionários (`employeeId`) ou é
-   * avulsa (só o nome). O nome e a função ficam gravados como texto: são a
-   * fotografia da escala, mesmo que o cadastro mude depois.
-   */
-  private async teamOf(companyId: number, value: unknown, context: { previous: TeamMember[]; start: string | null } = { previous: [], start: null }): Promise<TeamMember[]> {
-    if (!Array.isArray(value)) throw new BadRequestException('Equipe inválida');
-    if (value.length > 60) throw new BadRequestException('Pessoas demais na equipe');
-    const id = (raw: unknown) => (Number(raw) > 0 ? Number(raw) : null);
-    const employeeIds = [...new Set(value.map((raw) => id((raw as Body)?.employeeId)).filter((item): item is number => !!item))];
-    const professionalIds = [...new Set(value.map((raw) => id((raw as Body)?.professionalId)).filter((item): item is number => !!item))];
-    const employees = await this.prisma.hr_Employee.findMany({
-      where: { id: { in: employeeIds }, companyId },
-      select: { id: true, name: true, userId: true, inactiveAt: true, terminationDate: true, roles: { where: { isPrimary: true }, select: { professional: { select: { id: true, name: true } } } } },
-    });
-    const professionals = await this.prisma.commercial_Professional.findMany({ where: { id: { in: professionalIds }, companyId }, select: { id: true, name: true } });
-    if (employees.length !== employeeIds.length) throw new BadRequestException('Pessoa da equipe não encontrada no cadastro de funcionários');
-    if (professionals.length !== professionalIds.length) throw new BadRequestException('Função da equipe não encontrada no cadastro de profissionais');
-    const employeeOf = new Map(employees.map((employee) => [employee.id, employee]));
-    // quem já estava na equipe fica (a OS antiga continua dizendo quem foi); só quem entra agora é conferido
-    const already = new Set(context.previous.map((member) => member?.employeeId).filter(Boolean));
-    const professionalOf = new Map(professionals.map((professional) => [professional.id, professional]));
-    const seen = new Set<number>();
-    const team: TeamMember[] = [];
-    for (const raw of value as Body[]) {
-      const employee = id(raw?.employeeId) ? employeeOf.get(id(raw?.employeeId)!) : null;
-      if (employee) {
-        if (seen.has(employee.id)) throw new BadRequestException(`${employee.name} está duas vezes na equipe`);
-        seen.add(employee.id);
-        if (!already.has(employee.id)) {
-          if (employee.inactiveAt) throw new BadRequestException(`${employee.name} está com o cadastro inativo e não pode entrar na equipe`);
-          // desligado antes de a pessoa começar nesta obra (ou antes de hoje, se a obra não tem data)
-          const begins = (blank(raw?.from) ? null : String(raw.from).slice(0, 10)) ?? context.start ?? today();
-          const left = employee.terminationDate ? employee.terminationDate.toISOString().slice(0, 10) : null;
-          if (left && left <= begins) throw new BadRequestException(`${employee.name} foi desligado em ${left.split('-').reverse().join('/')} e não pode entrar na equipe`);
-        }
-      }
-      const primary = employee?.roles[0]?.professional ?? null;
-      const professional = id(raw?.professionalId) ? professionalOf.get(id(raw?.professionalId)!) : null;
-      const name = clean(raw?.name, 120) || employee?.name || '';
-      if (!name) continue;
-      const from = blank(raw?.from) ? null : dateOf(raw.from, `Período de ${name}`);
-      const to = blank(raw?.to) ? null : dateOf(raw.to, `Período de ${name}`);
-      if (from && to && to < from) throw new BadRequestException(`Período de ${name}: o fim não pode ser antes do início`);
-      team.push({
-        name, role: clean(raw?.role, 80) || professional?.name || primary?.name || '',
-        // pelo cadastro, o usuário é o do funcionário; pessoa avulsa pode ser ligada direto a um usuário, como antes
-        userId: employee ? employee.userId ?? null : id(raw?.userId),
-        ...(employee ? { employeeId: employee.id, professionalId: professional?.id ?? primary?.id ?? null, from, to } : {}),
-        // parte do dia em que a pessoa fica nesta obra; sem ela, o dia inteiro
-        ...(employee && !blank(raw?.shift) && raw.shift !== 'integral' ? { shift: this.shiftOrFail(raw.shift, name) } : {}),
-      });
-    }
-    const userIds = [...new Set(team.filter((member) => !member.employeeId).map((member) => member.userId).filter((item): item is number => !!item))];
-    if (userIds.length) {
-      const found = await this.prisma.user.count({ where: { id: { in: userIds }, companyId } });
-      if (found !== userIds.length) throw new BadRequestException('Pessoa da equipe ligada a um usuário que não existe');
-    }
-    return team;
-  }
-
-  private shiftOrFail(value: unknown, name: string): string {
-    if (!SHIFTS.some((shift) => shift.id === value)) throw new BadRequestException(`Parte do dia de ${name}: escolha dia inteiro, manhã, tarde ou noite`);
-    return String(value);
-  }
-
-  /** Quem da equipe está ligado ao cadastro, a função de cada um nesta obra e até quando a obra vai: a base dos documentos da equipe. */
+  /** Quem está na Escala da obra, a função de cada um e até quando a obra vai: a base dos documentos da equipe. */
   async linkedTeam(actor: OrderActor, id: number) {
     const row = await this.byId(actor, id);
-    const team = ((row.team as unknown as TeamMember[]) ?? []).filter((member) => member?.employeeId);
+    const people = await orderPeople(this.prisma, row.id);
     const customer = await this.prisma.customer.findUnique({ where: { id: row.customerId }, select: { name: true } });
+    const until = [orderPeriod(row, today()).end, ...people.map((person) => person.to)].filter((value): value is string => !!value).sort().pop() ?? null;
     return {
-      id: row.id, number: row.number, title: row.title, customer: customer?.name ?? null, until: orderPeriod(row, today()).end,
-      employeeIds: team.map((member) => member.employeeId as number), role: new Map(team.map((member) => [member.employeeId as number, member.role])),
-      outside: ((row.team as unknown as TeamMember[]) ?? []).filter((member) => !member?.employeeId).map((member) => member.name),
+      id: row.id, number: row.number, title: row.title, customer: customer?.name ?? null, until,
+      employeeIds: people.map((person) => person.employeeId), role: new Map(people.map((person) => [person.employeeId, person.role])),
+      // a Escala só tem gente do cadastro: não há mais pessoa avulsa fora dele
+      outside: [] as string[],
     };
   }
 
@@ -487,7 +425,7 @@ export class ServiceOrderService {
         data.responsibleUserId = user.id;
       }
     }
-    if ('team' in body) data.team = (await this.teamOf(actor.companyId, body.team, { previous: (row.team as unknown as TeamMember[]) ?? [], start: iso(row.startedAt) ?? start })) as unknown as Prisma.InputJsonValue;
+    if ('team' in body) throw new BadRequestException('A equipe agora é lançada na Escala (Pessoas → Escala), não na OS');
     if ('checklist' in body) {
       const me = actor.userId ? await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true } }) : null;
       data.checklist = this.checklistOf(body.checklist, (row.checklist as unknown as ChecklistItem[]) ?? [], me?.name ?? 'Usuário') as unknown as Prisma.InputJsonValue;
@@ -597,7 +535,11 @@ export class ServiceOrderService {
       // a conclusão libera o faturamento das parcelas "após a conclusão"; reabrir segura de novo
       if (target === 'concluida' && forward) {
         await tx.commercial_Contract.update({ where: { id: row.contractId }, data: { endDate: data.finishedAt as Date, ...(row.startedAt ? { startDate: row.startedAt } : {}) } });
+        // obra concluída solta a equipe: o previsto depois da conclusão sai da Escala
+        await tx.service_Assignment.deleteMany({ where: { orderId: id, status: 'previsto', date: { gt: data.finishedAt as Date } } });
       }
+      // cancelada: o que ainda era só plano sai da Escala (o confirmado no RDO fica)
+      if (target === 'cancelada') await tx.service_Assignment.deleteMany({ where: { orderId: id, status: 'previsto' } });
       if (!forward && row.status === 'concluida') await tx.commercial_Contract.update({ where: { id: row.contractId }, data: { endDate: null } });
       await recordFlowEvent(tx, SERVICE_ORDER_FLOW.entity, { companyId: row.companyId, entityId: id, type: forward ? 'avancou' : target === 'cancelada' ? 'cancelada' : 'voltou', from: row.status, to: target, userId: actor.userId, note });
     });

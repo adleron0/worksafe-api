@@ -7,7 +7,9 @@ import { computeBase, professionalCost } from 'src/features/commercial/pricing/e
 import { syncProgressReminders } from 'src/features/commercial/progress-measurement';
 import { OrderActor, ordersVisibleTo } from './service-order.service';
 import { Schedule, donePercent, stepsOn } from './order-schedule';
-import { shiftOf, shiftsClash } from 'src/features/hr/allocation';
+import { Shift, shiftOf, shiftsClash } from 'src/features/hr/allocation';
+import { dayAssignments } from './assignment.queries';
+import { AUTO_ABSENCE, absencesOf, absencesOfReport, crewOfReport, crewOfReports, releaseReport, resolveCrew, scheduledOfDay, scheduledOutside, syncReport } from './report-crew';
 
 /**
  * RDO — relatório diário de obra.
@@ -168,7 +170,9 @@ export class DailyReportService {
     for (const entry of labor.byRole.values()) hours.set(norm(entry.role), { role: entry.role, hours: 0, overtime: 0, budgetHours: entry.budgetHours, budgetOvertime: entry.budgetOvertime, matched: true });
     let cost = 0;
     const withoutCost = new Set<string>();
-    for (const report of reports) for (const member of (report.crew as unknown as CrewMember[]) ?? []) {
+    // a equipe de cada RDO como a Escala confirmou
+    const crews = await crewOfReports(this.prisma, reports.map((report) => report.id));
+    for (const report of reports) for (const member of crews.get(report.id) ?? []) {
       // casa primeiro pela função do cadastro; sem ela (registro antigo ou pessoa avulsa), pelo nome, como sempre foi
       const key = (member.professionalId ? labor.byProfessional.get(member.professionalId) : undefined) ?? norm(member.role || 'Sem função');
       const row = hours.get(key) ?? { role: member.role || 'Sem função', hours: 0, overtime: 0, budgetHours: 0, budgetOvertime: 0, matched: false };
@@ -223,8 +227,7 @@ export class DailyReportService {
     return spanMinutes(row.startTime, member.out, overnight) < spanMinutes(row.startTime, row.endTime, overnight);
   }
 
-  private brief(row: Service_DailyReport, userName: Map<number, string>) {
-    const crew = (row.crew as unknown as CrewMember[]) ?? [];
+  private brief(row: Service_DailyReport, userName: Map<number, string>, crew: CrewMember[]) {
     return {
       id: row.id, orderId: row.orderId, date: iso(row.date)!, shift: row.shift, shiftLabel: SHIFT_LABEL[row.shift] ?? row.shift, weather: row.weather, status: row.status,
       startTime: row.startTime, endTime: row.endTime, earlyLeaves: crew.filter((member) => this.leftEarly(member, row)).length,
@@ -251,10 +254,10 @@ export class DailyReportService {
   async list(actor: OrderActor, orderId: number) {
     const order = await this.orderOf(actor, orderId);
     const rows = await this.prisma.service_DailyReport.findMany({ where: { orderId, inactiveAt: null }, orderBy: [{ date: 'desc' }, { id: 'desc' }] });
-    const names = await this.namesOf(rows.map((row) => row.createdByUserId));
+    const [names, crews] = await Promise.all([this.namesOf(rows.map((row) => row.createdByUserId)), crewOfReports(this.prisma, rows.map((row) => row.id))]);
     return {
       order: await this.orderBrief(order), canWrite: order.status === 'em_execucao' || order.status === 'concluida',
-      rows: rows.map((row) => this.brief(row, names)), summary: await this.summaryOf(order, actor.canSeeCosts),
+      rows: rows.map((row) => this.brief(row, names, crews.get(row.id) ?? [])), summary: await this.summaryOf(order, actor.canSeeCosts),
     };
   }
 
@@ -274,7 +277,7 @@ export class DailyReportService {
     const customers = await this.prisma.customer.findMany({ where: { id: { in: orders.map((order) => order.customerId) } }, select: { id: true, name: true } });
     const customerName = new Map(customers.map((customer) => [customer.id, customer.name]));
     const orderOf = new Map(orders.map((order) => [order.id, { id: order.id, number: order.number, title: order.title, status: order.status, customer: customerName.get(order.customerId) ?? '' }]));
-    const names = await this.namesOf(rows.map((row) => row.createdByUserId));
+    const [names, crews] = await Promise.all([this.namesOf(rows.map((row) => row.createdByUserId)), crewOfReports(this.prisma, rows.map((row) => row.id))]);
     const now = today();
     const todays = await this.prisma.service_DailyReport.findMany({ where: { orderId: { in: running.map((order) => order.id) }, date: asDate(now), inactiveAt: null }, select: { id: true, orderId: true, status: true, shift: true } });
     return {
@@ -282,9 +285,22 @@ export class DailyReportService {
       running: running.map((order) => ({ ...orderOf.get(order.id)!, startedAt: iso(order.startedAt), plannedEnd: iso(order.plannedEnd), location: order.location, todayReports: todays.filter((report) => report.orderId === order.id) })),
       // avanço da obra até aquele RDO (cada RDO guarda o avanço acumulado de todas as etapas): o cartão do celular mostra
       rows: rows.map((row) => ({
-        ...this.brief(row, names), order: orderOf.get(row.orderId) ?? null,
+        ...this.brief(row, names, crews.get(row.id) ?? []), order: orderOf.get(row.orderId) ?? null,
         done: donePercent(scheduleOf.get(row.orderId), new Map(((row.progress as unknown as StepProgress[]) ?? []).map((item) => [item.step, item.percent]))),
       })),
+    };
+  }
+
+  /** Faltas e dispensas do RDO e quem estava escalado e ainda não está nele. */
+  private async attendanceOf(row: Service_DailyReport) {
+    const [absent, scheduledOut, scheduled] = await Promise.all([
+      this.prisma.service_Assignment.findMany({ where: { reportId: row.id, status: { in: ['falta', 'dispensado'] } }, include: { employee: { select: { name: true } } }, orderBy: { id: 'asc' } }),
+      scheduledOutside(this.prisma, row),
+      scheduledOfDay(this.prisma, row.orderId, row.date, row.shift),
+    ]);
+    return {
+      absent: absent.map((item) => ({ employeeId: item.employeeId, name: item.employee.name, role: item.role, status: item.status, reason: item.leaveReason === AUTO_ABSENCE ? null : item.leaveReason, auto: item.leaveReason === AUTO_ABSENCE })),
+      scheduledOut, scheduled,
     };
   }
 
@@ -296,7 +312,7 @@ export class DailyReportService {
       id: row.id, date: iso(row.date)!, shift: row.shift, weather: row.weather, status: row.status, editable: row.status !== 'fechado',
       startTime: row.startTime, endTime: row.endTime, breakMinutes: row.breakMinutes, weatherEnd: row.weatherEnd,
       startCondition: row.startCondition, endCondition: row.endCondition, startNote: row.startNote, endNote: row.endNote,
-      crew: (row.crew as unknown as CrewMember[]) ?? [], activities: row.activities,
+      crew: await crewOfReport(this.prisma, row.id), ...(await this.attendanceOf(row)), activities: row.activities,
       progress: steps.map((step) => ({ step: step.step, title: step.title, percent: saved.get(step.step) ?? 0, today: this.todaySteps(order, iso(row.date)!).includes(step.step) })),
       occurrences: (row.occurrences as unknown as Occurrence[]) ?? [], equipment: row.equipment, photos: (row.photos as unknown as Photo[]) ?? [], notes: row.notes,
       createdBy: row.createdByUserId ? names.get(row.createdByUserId) ?? null : null, closedAt: row.closedAt, closedBy: row.closedByUserId ? names.get(row.closedByUserId) ?? null : null,
@@ -320,18 +336,19 @@ export class DailyReportService {
     ]);
     const last = new Map(((previous?.progress as unknown as StepProgress[]) ?? []).map((item) => [item.step, item.percent]));
     // a equipe de ontem é o melhor palpite para hoje; sem RDO anterior, a equipe escalada na OS
-    const yesterday = (previous?.crew as unknown as CrewMember[]) ?? [];
+    const yesterday: CrewMember[] = previous ? await crewOfReport(this.prisma, previous.id) : [];
     const link = (member: { employeeId?: number | null; professionalId?: number | null }) => (member.employeeId ? { employeeId: member.employeeId, professionalId: member.professionalId ?? null } : {});
     // RDO de um turno: da equipe escalada, só quem está na obra naquela parte do dia (ou o dia inteiro)
     const wanted = (REPORT_SHIFTS as readonly string[]).includes(String(query.shift)) ? String(query.shift) : 'integral';
-    const team = ((order.team as unknown as Array<{ name: string; role: string; employeeId?: number | null; professionalId?: number | null; shift?: string | null }>) ?? [])
-      .filter((member) => wanted === 'integral' || !member.shift || member.shift === 'integral' || member.shift === wanted).map((member) => ({ name: member.name, role: member.role, hours: labor.hoursPerDay, overtime: 0, ...link(member) }));
+    // a Escala do dia manda: quem está escalado naquela parte do dia; sem escala, a equipe do RDO anterior
+    const scheduled = await dayAssignments(this.prisma, order.id, date, wanted, (a, b) => shiftsClash(shiftOf(a) as Shift, shiftOf(b) as Shift));
+    const team = scheduled.map((row) => ({ name: row.employee.name, role: row.role, hours: labor.hoursPerDay, overtime: 0, ...link(row) }));
     return {
       id: null, date, shift: wanted, weather: 'bom', status: 'rascunho', editable: true,
       // a hora de entrada costuma se repetir: parte da do último RDO; a saída é preenchida no fim do dia
       startTime: previous?.startTime ?? null, endTime: null, breakMinutes: previous?.breakMinutes ?? 60, weatherEnd: null,
       startCondition: null, endCondition: null, startNote: null, endNote: null,
-      crew: yesterday.length ? yesterday.map((member) => ({ name: member.name, role: member.role, hours: member.hours, overtime: 0, in: null, out: null, leaveReason: null, ...link(member) })) : team.map((member) => ({ ...member, in: null, out: null, leaveReason: null })), activities: null,
+      crew: !team.length && yesterday.length ? yesterday.map((member) => ({ name: member.name, role: member.role, hours: member.hours, overtime: 0, in: null, out: null, leaveReason: null, ...link(member) })) : team.map((member) => ({ ...member, in: null, out: null, leaveReason: null })), absent: [], scheduledOut: [], scheduled: await scheduledOfDay(this.prisma, order.id, asDate(date), wanted), activities: null,
       progress: this.stepsOf(order).map((step) => ({ step: step.step, title: step.title, percent: last.get(step.step) ?? 0, today: this.todaySteps(order, date).includes(step.step) })),
       occurrences: [], equipment: previous?.equipment ?? null, photos: [], notes: null,
       createdBy: null, closedAt: null, closedBy: null, order: await this.orderBrief(order), roles: this.rolesOf(order), roleOptions: await this.roleOptionsOf(order), hoursPerDay: labor.hoursPerDay,
@@ -378,9 +395,10 @@ export class DailyReportService {
     const spans: number[] = [];
     let presences = 0, hours = 0, overtime = 0, hoursLost = 0, earlyLeaves = 0;
 
+    const crews = await crewOfReports(this.prisma, reports.map((report) => report.id));
     for (const report of reports) {
       const date = iso(report.date)!;
-      const crew = (report.crew as unknown as CrewMember[]) ?? [];
+      const crew = crews.get(report.id) ?? [];
       const list = (report.occurrences as unknown as Occurrence[]) ?? [];
       const order = byOrder.get(report.orderId) ?? { days: new Set<string>(), presences: 0, hours: 0, overtime: 0, hoursLost: 0, earlyLeaves: 0 };
       const day = byDay.get(date) ?? { people: 0, hours: 0, overtime: 0, hoursLost: 0 };
@@ -541,6 +559,18 @@ export class DailyReportService {
     };
   }
 
+  /**
+   * Os dados do RDO com a equipe ligada ao cadastro: confere tudo antes (para não
+   * criar cadastro de terceiro à toa num corpo inválido) e depois liga quem veio
+   * só com o nome.
+   */
+  private async crewData(companyId: number, body: Body, order: Service_Order) {
+    this.dataOf(body, order);
+    const { crew, ...data } = this.dataOf({ ...body, crew: await resolveCrew(this.prisma, companyId, body.crew) }, order);
+    // a equipe vai para a Escala (syncReport); a coluna antiga do RDO não é mais gravada
+    return { data, crew: crew as unknown as Body[] };
+  }
+
   private assertDate(order: Service_Order, date: string) {
     if (date > today()) throw new BadRequestException('O RDO não pode ser de um dia que ainda não chegou');
     const started = iso(order.startedAt);
@@ -562,9 +592,13 @@ export class DailyReportService {
     const date = dateOf(body.date, 'Data');
     this.assertDate(order, date);
     await this.assertCrewLinks(actor.companyId, body);
-    const created = await this.prisma.service_DailyReport
-      .create({ data: { companyId: actor.companyId, orderId, date: asDate(date), createdByUserId: actor.userId || null, ...this.dataOf(body, order) } })
-      .catch((error) => this.duplicate(error));
+    const absences = absencesOf(body.absent);
+    const { data, crew } = await this.crewData(actor.companyId, body, order);
+    const created = await this.prisma.$transaction(async (tx) => {
+      const report = await tx.service_DailyReport.create({ data: { companyId: actor.companyId, orderId, date: asDate(date), createdByUserId: actor.userId || null, crew: [], ...data } });
+      await syncReport(tx, report, crew, absences, actor.userId || null);
+      return report;
+    }).catch((error) => this.duplicate(error));
     return this.present(created, order);
   }
 
@@ -575,7 +609,14 @@ export class DailyReportService {
     const date = blank(body.date) ? iso(row.date)! : dateOf(body.date, 'Data');
     this.assertDate(order, date);
     await this.assertCrewLinks(actor.companyId, body);
-    const saved = await this.prisma.service_DailyReport.update({ where: { id }, data: { date: asDate(date), ...this.dataOf(body, order) } }).catch((error) => this.duplicate(error));
+    // sem a lista de faltas no corpo, ficam as que já estavam
+    const absences = body.absent === undefined ? await absencesOfReport(this.prisma, id) : absencesOf(body.absent);
+    const { data, crew } = await this.crewData(actor.companyId, body, order);
+    const saved = await this.prisma.$transaction(async (tx) => {
+      const report = await tx.service_DailyReport.update({ where: { id }, data: { date: asDate(date), ...data } });
+      await syncReport(tx, report, crew, absences, actor.userId || null);
+      return report;
+    }).catch((error) => this.duplicate(error));
     return this.present(saved, order);
   }
 
@@ -584,7 +625,7 @@ export class DailyReportService {
     const row = await this.byId(actor.companyId, id);
     await this.orderOf(actor, row.orderId);
     if (row.status === 'fechado') throw new ConflictException('Este RDO já está fechado');
-    const crew = (row.crew as unknown as CrewMember[]) ?? [];
+    const crew: CrewMember[] = await crewOfReport(this.prisma, id);
     // dia parado não tem equipe nem atividade: nesse caso a ocorrência ou o clima explicam
     const stopped = row.weather === 'impraticavel' || ((row.occurrences as unknown as Occurrence[]) ?? []).length > 0;
     if (!crew.length && !row.activities && !stopped) throw new BadRequestException('Informe a equipe do dia ou o que foi feito antes de fechar. Se o dia foi parado, registre a ocorrência ou o clima.');
@@ -592,7 +633,13 @@ export class DailyReportService {
     if (crew.length && (!row.startTime || !row.endTime)) throw new BadRequestException('Informe a hora de entrada e a hora de saída antes de fechar o RDO.');
     const noReason = crew.find((member) => this.leftEarly(member, row) && !member.leaveReason);
     if (noReason) throw new BadRequestException(`Informe por que ${noReason.name} saiu antes.`);
-    const saved = await this.prisma.service_DailyReport.update({ where: { id }, data: { status: 'fechado', closedAt: new Date(), closedByUserId: actor.userId || null, returnNote: null, returnedAt: null, returnedByUserId: null } });
+    // fechar confirma a Escala do dia: quem estava escalado e não está no RDO vira falta
+    const absences = await absencesOfReport(this.prisma, id);
+    const saved = await this.prisma.$transaction(async (tx) => {
+      const report = await tx.service_DailyReport.update({ where: { id }, data: { status: 'fechado', closedAt: new Date(), closedByUserId: actor.userId || null, returnNote: null, returnedAt: null, returnedByUserId: null } });
+      await syncReport(tx, report, null, absences, actor.userId || null);
+      return report;
+    });
     const order = await this.orderOf(actor, row.orderId);
     // o avanço mudou: avisa se a obra chegou ao % de uma parcela (boletim por avanço); erro aqui não impede o fechamento
     if (order.contractId) await syncProgressReminders(this.prisma, order.contractId).catch(() => null);
@@ -606,9 +653,13 @@ export class DailyReportService {
     if (row.status !== 'fechado') throw new ConflictException('Este RDO não está fechado');
     const note = clean(body.note, 500);
     if (!note) throw new BadRequestException('Informe o motivo da correção');
+    const absences = await absencesOfReport(this.prisma, id);
     const saved = await this.prisma.$transaction(async (tx) => {
       await recordFlowEvent(tx, 'service_report', { companyId: row.companyId, entityId: row.id, type: 'reaberto', from: 'fechado', to: 'rascunho', userId: actor.userId, note });
-      return tx.service_DailyReport.update({ where: { id }, data: { status: 'rascunho', closedAt: null, closedByUserId: null } });
+      const report = await tx.service_DailyReport.update({ where: { id }, data: { status: 'rascunho', closedAt: null, closedByUserId: null } });
+      // as faltas que o fechamento pôs sozinho saem: o dia volta a ser editado
+      await syncReport(tx, report, null, absences, actor.userId || null);
+      return report;
     });
     return this.present(saved, await this.orderOf(actor, row.orderId));
   }
@@ -623,11 +674,14 @@ export class DailyReportService {
     const order = await this.orderOf(actor, row.orderId);
     const note = clean(body.note, 500);
     if (!note) throw new BadRequestException('Informe o que precisa ser corrigido');
+    const absences = await absencesOfReport(this.prisma, id);
     const saved = await this.prisma.$transaction(async (tx) => {
       await recordFlowEvent(tx, 'service_report', { companyId: row.companyId, entityId: row.id, type: 'devolvido', from: row.status, to: 'rascunho', userId: actor.userId, note });
-      return tx.service_DailyReport.update({
+      const report = await tx.service_DailyReport.update({
         where: { id }, data: { status: 'rascunho', closedAt: null, closedByUserId: null, returnNote: note, returnedAt: new Date(), returnedByUserId: actor.userId || null },
       });
+      await syncReport(tx, report, null, absences, actor.userId || null);
+      return report;
     });
     return this.present(saved, order);
   }
@@ -683,7 +737,7 @@ export class DailyReportService {
     const row = await this.byId(actor.companyId, id);
     const order = await this.orderOf(actor, row.orderId);
     const out: string[] = [];
-    const crew = (row.crew as unknown as CrewMember[]) ?? [];
+    const crew: CrewMember[] = await crewOfReport(this.prisma, row.id);
     const occurrences = (row.occurrences as unknown as Occurrence[]) ?? [];
     const photos = (row.photos as unknown as Photo[]) ?? [];
     const stopped = row.weather === 'impraticavel' || row.startCondition === 'impedido' || occurrences.some((item) => item.type === 'paralisacao');
@@ -702,13 +756,17 @@ export class DailyReportService {
       if (!member.role) out.push(`${member.name} está sem função.`);
       if (this.leftEarly(member, row) && !member.leaveReason) out.push(`${member.name} saiu antes sem motivo informado.`);
     }
-    const team = ((order.team as unknown as Array<{ employeeId?: number | null; name?: string }>) ?? []);
-    if (team.length) {
-      const ids = new Set(team.map((member) => member.employeeId).filter(Boolean));
-      const names = new Set(team.map((member) => norm(member.name ?? '')).filter(Boolean));
+    // quem trabalhou sem estar na Escala do dia: pode, mas avisa (a escala é o plano)
+    // só o que veio da Escala: a linha criada pelo próprio RDO é justamente a de quem estava fora
+    const scheduled = (await dayAssignments(this.prisma, row.orderId, iso(row.date)!, shiftOf(row.shift), (a, b) => shiftsClash(shiftOf(a) as Shift, shiftOf(b) as Shift))).filter((item) => item.origin === 'escala');
+    if (scheduled.length) {
+      const ids = new Set(scheduled.map((item) => item.employeeId));
+      const names = new Set(scheduled.map((item) => norm(item.employee.name)));
       const outside = crew.filter((member) => (member.employeeId ? !ids.has(member.employeeId) : !names.has(norm(member.name))));
-      if (outside.length) out.push(`Fora da equipe escalada na OS: ${outside.map((member) => member.name).join(', ')}.`);
+      if (outside.length) out.push(`Fora da Escala do dia: ${outside.map((member) => member.name).join(', ')}.`);
     }
+    const missing = await scheduledOutside(this.prisma, row);
+    if (missing.length) out.push(`Escalado e fora do RDO: ${missing.map((item) => item.name).join(', ')} (conta como falta ao fechar, se não for marcado).`);
     out.push(...(await this.sameDayClashes(row, crew)));
     for (const item of occurrences) {
       if (!item.description?.trim()) out.push(`Ocorrência de ${item.type.replace('_', ' ')} sem descrição.`);
@@ -732,22 +790,23 @@ export class DailyReportService {
    * Mesma pessoa em outro RDO do mesmo dia, numa parte do dia que se cruza com
    * esta (dia inteiro cruza com qualquer uma; manhã só com manhã). É só aviso:
    * meio período em cada obra é legítimo, e quem confere decide. A pessoa é a
-   * mesma pelo cadastro de funcionários, ou pelo nome quando é avulsa.
+   * mesma pelo cadastro de funcionários (toda a equipe do RDO está nele).
    */
   private async sameDayClashes(row: Service_DailyReport, crew: CrewMember[]): Promise<string[]> {
     if (!crew.length) return [];
     const others = await this.prisma.service_DailyReport.findMany({
       where: { companyId: row.companyId, date: row.date, inactiveAt: null, id: { not: row.id } },
-      select: { orderId: true, shift: true, crew: true }, take: 200,
+      select: { id: true, orderId: true, shift: true }, take: 200,
     });
     const clashing = others.filter((other) => shiftsClash(shiftOf(other.shift), shiftOf(row.shift)));
     if (!clashing.length) return [];
+    const crews = await crewOfReports(this.prisma, clashing.map((other) => other.id));
     const orders = await this.prisma.service_Order.findMany({ where: { id: { in: [...new Set(clashing.map((other) => other.orderId))] } }, select: { id: true, number: true } });
     const numberOf = new Map(orders.map((order) => [order.id, order.number]));
-    const same = (a: CrewMember, b: CrewMember) => (a.employeeId && b.employeeId ? a.employeeId === b.employeeId : !a.employeeId && !b.employeeId && norm(a.name) === norm(b.name));
+    const same = (a: CrewMember, b: CrewMember) => a.employeeId === b.employeeId;
     const out: string[] = [];
     for (const member of crew) {
-      const where = clashing.filter((other) => ((other.crew as unknown as CrewMember[]) ?? []).some((item) => same(member, item)));
+      const where = clashing.filter((other) => (crews.get(other.id) ?? []).some((item) => same(member, item)));
       if (!where.length) continue;
       const labels = [...new Set(where.map((other) => {
         const shift = other.shift !== 'integral' ? ` (${(SHIFT_LABEL[other.shift] ?? other.shift).toLowerCase()})` : '';
@@ -763,7 +822,10 @@ export class DailyReportService {
     const row = await this.byId(actor.companyId, id);
     await this.orderOf(actor, row.orderId);
     if (row.status === 'fechado') throw new ConflictException('RDO fechado não é apagado: reabra para corrigir');
-    await this.prisma.service_DailyReport.delete({ where: { id } });
+    await this.prisma.$transaction(async (tx) => {
+      await releaseReport(tx, id);
+      await tx.service_DailyReport.delete({ where: { id } });
+    });
     return { id };
   }
 }

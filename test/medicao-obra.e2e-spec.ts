@@ -7,6 +7,7 @@ import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/ap
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeCourse, makeSeller } from './setup/factories';
 import { blockRealNetwork, resetAsaasMock } from './setup/asaas-mock';
+import { runReportMigration } from './setup/escala';
 
 /**
  * Plano 08, fase 8: faturamento por medição de obra.
@@ -85,12 +86,15 @@ describe('Medição de obra — boletim de medição (e2e)', () => {
   async function rdo(contractId: number, date: string, progress: Array<{ step: number; title: string; percent: number }>, status = 'fechado') {
     const db = testDb();
     const order = await db.service_Order.findUniqueOrThrow({ where: { contractId } });
-    return db.service_DailyReport.create({ data: {
+    // gravado direto no banco, como um RDO antigo: a passagem para a Escala confirma a equipe
+    const report = await db.service_DailyReport.create({ data: {
       companyId: order.companyId, orderId: order.id, date: new Date(`${date}T00:00:00.000Z`), status, weather: 'bom',
       crew: [{ name: 'João', role: 'Alpinista N1', hours: 8, overtime: 1 }, { name: 'Pedro', role: 'Alpinista N1', hours: 8, overtime: 0 }],
       activities: 'Jateamento do costado norte', progress, occurrences: [{ type: 'chuva', description: 'Parada por chuva', hoursLost: 2 }],
       photos: [{ url: 'https://example.com/foto.jpg', caption: 'Costado' }],
     } });
+    await runReportMigration();
+    return report;
   }
 
   it('medição inicial (mobilização) + frentes + caução: BM sugerido pelo RDO, contestado, aprovado pelo link e faturado com retenção', async () => {

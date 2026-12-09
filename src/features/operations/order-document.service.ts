@@ -4,7 +4,9 @@ import { Prisma, Service_DailyReport, Service_Order } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { DEFAULT_COLOR, safeImageUrl, validColor } from 'src/features/commercial/document.blocks';
 import { DailyReportService, Occurrence, Photo, StepProgress } from './daily-report.service';
-import { OrderActor, SERVICE_ORDER_FLOW, TeamMember, ordersVisibleTo } from './service-order.service';
+import { OrderActor, SERVICE_ORDER_FLOW, ordersVisibleTo } from './service-order.service';
+import { orderPeople } from './assignment.queries';
+import { crewOfReports } from './report-crew';
 import { Schedule, addDays, daysBetween, donePercent, plannedPercent, projectEnd, scheduleEnd, stepDates } from './order-schedule';
 
 /**
@@ -115,12 +117,13 @@ export class OrderDocumentService {
 
   /** O conteúdo da folha da OS. `audience` decide o que entra: equipe (sistema) ou cliente (link aberto). */
   private async sheet(row: Service_Order, audience: 'equipe' | 'cliente', options: PublicOptions = DEFAULT_PUBLIC) {
-    const [company, customer, contract, responsible, reports] = await Promise.all([
+    const [company, customer, contract, responsible, reports, people] = await Promise.all([
       this.companyOf(row.companyId, row.entityId),
       this.prisma.customer.findUnique({ where: { id: row.customerId }, select: { name: true, corporateName: true, cnpj: true } }),
       this.prisma.commercial_Contract.findUnique({ where: { id: row.contractId }, select: { customerOrderNumber: true, customerOrderDate: true } }),
       row.responsibleUserId ? this.prisma.user.findUnique({ where: { id: row.responsibleUserId }, select: { name: true, phone: true } }) : null,
       this.prisma.service_DailyReport.findMany({ where: { orderId: row.id, inactiveAt: null, ...(audience === 'cliente' ? { status: 'fechado' } : {}) }, orderBy: [{ date: 'asc' }, { id: 'asc' }] }),
+      orderPeople(this.prisma, row.id),
     ]);
     const schedule = row.schedule as Schedule | null;
     const start = iso(row.startedAt) ?? iso(row.plannedStart);
@@ -130,9 +133,11 @@ export class OrderDocumentService {
     const done = running ? donePercent(schedule, last) : null;
     const planned = running && iso(row.startedAt) ? plannedPercent(schedule, iso(row.startedAt)!, iso(row.finishedAt) ?? today()) : null;
     const firstName = (name: string) => name.trim().split(/\s+/)[0] ?? '';
-    const team = ((row.team as unknown as TeamMember[]) ?? []).map((member) => ({
+    // a equipe vem da Escala: primeiro e último dia de cada um, e a parte do dia quando é uma só
+    const team = people.map((member) => ({
       name: audience === 'equipe' ? member.name : options.teamNames ? firstName(member.name) : null,
-      role: member.role, from: member.from ?? null, to: member.to ?? null, shift: member.shift ? SHIFT_LABEL[member.shift] ?? null : null,
+      role: member.role, from: member.from, to: member.to,
+      shift: member.shifts.length === 1 && member.shifts[0] !== 'integral' ? SHIFT_LABEL[member.shifts[0]] ?? null : null,
     }));
     return {
       company: { name: company.name, corporateName: company.corporateName, cnpj: company.cnpj, logoUrl: company.logoUrl, color: company.color, phone: company.phone, email: company.email, address: company.address, registrations: company.registrations },
@@ -219,12 +224,14 @@ export class OrderDocumentService {
     const options = optionsOf(row.publicOptions);
     const { reports, ...sheet } = await this.sheet(row, 'cliente', options);
     const timeline = this.timelineOf(row, reports);
+    const shown = options.reports ? [...reports].reverse().slice(0, 120) : [];
+    const crews = await crewOfReports(this.prisma, shown.map((report) => report.id));
     return {
       ...sheet, options,
       timeline: { start: timeline.start, today: timeline.today, days: timeline.days, curve: timeline.curve, projection: timeline.projection, end: timeline.end, done: timeline.done },
-      reports: options.reports ? [...reports].reverse().slice(0, 120).map((report) => ({
+      reports: options.reports ? shown.map((report) => ({
         date: iso(report.date), shift: report.shift, weather: report.weather, weatherEnd: report.weatherEnd,
-        activities: report.activities, people: ((report.crew as unknown[]) ?? []).length,
+        activities: report.activities, people: (crews.get(report.id) ?? []).length,
         progress: ((report.progress as unknown as StepProgress[]) ?? []).filter((item) => item.percent > 0).map((item) => ({ title: item.title, percent: item.percent })),
         photos: options.photos ? ((report.photos as unknown as Photo[]) ?? []).map((photo) => ({ url: photo.url, caption: photo.caption })) : [],
         occurrences: options.occurrences ? ((report.occurrences as unknown as Occurrence[]) ?? []).map((item) => ({ type: item.type, description: item.description })) : [],

@@ -82,7 +82,8 @@ model Service_Order {
   @@index([companyId, status])
   @@index([companyId, customerId])
 
-  payables Financial_Payable[]
+  payables    Financial_Payable[]
+  assignments Service_Assignment[]
 }
 
 // Histórico de passagens de qualquer esteira (ordem de serviço, depois compras e pagar).
@@ -156,6 +157,49 @@ model Service_DailyReport {
   @@unique([orderId, date, shift])
   @@index([companyId, orderId])
   @@index([companyId, date])
+}
+
+// Escala: quem trabalha em qual obra, em que dia e em que parte do dia. Uma linha
+// por pessoa × OS × dia × turno. É o único lugar da equipe: a Escala planeja
+// (previsto) e o RDO do dia confirma a mesma linha (presente, com as horas, ou falta).
+// Pessoa sempre do cadastro de funcionários (terceiro entra pelo cadastro rápido).
+model Service_Assignment {
+  id             Int           @id @default(autoincrement())
+  companyId      Int
+  orderId        Int
+  order          Service_Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  employeeId     Int
+  employee       Hr_Employee   @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  date           DateTime      @db.Date
+  // integral | manha | tarde | noite
+  shift          String        @default("integral") @db.VarChar(12)
+  // função nesta obra (cadastro de profissionais) e o nome dela na hora de escalar
+  professionalId Int?
+  role           String        @default("") @db.VarChar(80)
+
+  // previsto | presente | falta | dispensado
+  status      String  @default("previsto") @db.VarChar(12)
+  // apontamento do RDO (só quando presente)
+  hours       Float?
+  overtime    Float   @default(0)
+  // entrada e saída próprias (HH:MM), só quando diferem das do dia
+  inTime      String? @db.VarChar(5)
+  outTime     String? @db.VarChar(5)
+  leaveReason String? @db.VarChar(200)
+  // o RDO que confirmou o dia e a posição da pessoa na equipe dele
+  reportId       Int?
+  reportPosition Int?
+  // quem criou a linha: a Escala ou o RDO (pessoa de fora da escala)
+  origin      String  @default("escala") @db.VarChar(10)
+
+  createdByUserId Int?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @default(now()) @updatedAt
+
+  @@unique([orderId, employeeId, date, shift])
+  @@index([companyId, date])
+  @@index([employeeId, date])
+  @@index([reportId])
 }
 
 // Pedido de compra: compra, locação ou contratação de terceiros, para uma OS ou

@@ -121,8 +121,9 @@ describe('Operação — RDO: entrada, saída e estatísticas (e2e)', () => {
     expect(evening).toMatchObject({ startTime: '07:30', endTime: '17:00', weatherEnd: 'chuva', endCondition: 'normal', endNote: 'Área limpa e isolada' });
     // hora igual à do dia não fica repetida na pessoa
     expect(evening.crew).toEqual([
-      { ...joao, in: null, out: null, leaveReason: null },
-      { ...pedro, hours: 5, in: null, out: '13:30', leaveReason: null },
+      // a equipe passa a apontar para o cadastro (quem veio só com o nome entra como terceiro)
+      { ...joao, in: null, out: null, leaveReason: null, employeeId: expect.any(Number), professionalId: null },
+      { ...pedro, hours: 5, in: null, out: '13:30', leaveReason: null, employeeId: expect.any(Number), professionalId: null },
     ]);
     // saída antecipada pede o motivo para fechar
     expect((await fechar(h, morning.id).expect(400)).body.message).toMatch(/por que Pedro saiu antes/);
@@ -136,7 +137,7 @@ describe('Operação — RDO: entrada, saída e estatísticas (e2e)', () => {
     // o modelo do dia seguinte repete a hora de entrada e o intervalo, sem a saída nem as horas próprias de ontem
     const next = (await api().get(`/service-orders/${id}/reports/template`).query({ date: day(-1) }).set(h).expect(200)).body;
     expect(next).toMatchObject({ startTime: '07:30', endTime: null, breakMinutes: 60, weatherEnd: null, startCondition: null });
-    expect(next.crew).toEqual([{ ...joao, in: null, out: null, leaveReason: null }, { ...pedro, hours: 5, in: null, out: null, leaveReason: null }]);
+    expect(next.crew).toEqual([{ ...joao, in: null, out: null, leaveReason: null, employeeId: expect.any(Number), professionalId: null }, { ...pedro, hours: 5, in: null, out: null, leaveReason: null, employeeId: expect.any(Number), professionalId: null }]);
 
     // turno da noite vira o dia: saída "antes" da entrada vale
     const night = (await rdo(h, id, { date: day(-1), shift: 'noite', startTime: '22:00', endTime: '05:00', crew: [{ ...joao, hours: 6 }] }).expect(201)).body;

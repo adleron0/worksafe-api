@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ordersVisibleTo } from 'src/features/operations/service-order.service';
-import { TeamEntry, orderPeriod } from 'src/features/hr/allocation';
+import { orderPeriod } from 'src/features/hr/allocation';
 import { documentIssues } from 'src/features/hr/document.queries';
 import { DOCUMENTS_VIEW_PERMISSION, EmployeeDocumentService } from 'src/features/hr/document.service';
 import { CompanyFileService, FILES_MANAGE_PERMISSION, FILES_VIEW_PERMISSION, FILES_WRITE_PERMISSION } from 'src/features/files/file.service';
@@ -195,17 +195,32 @@ export class PipelineService {
       where: { companyId: actor.companyId, inactiveAt: null, status: { in: ['a_mobilizar', 'agendada', 'em_execucao'] }, AND: [visible] },
       orderBy: [{ plannedStart: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }], take: 300,
     });
+    // quem está na Escala de hoje em diante, por obra (o último dia de cada um conta para o "vence antes")
+    const rows = orders.length ? await this.prisma.service_Assignment.findMany({
+      where: { orderId: { in: orders.map((order) => order.id) }, status: { in: ['previsto', 'presente'] }, date: { gte: new Date(`${now}T00:00:00.000Z`) } },
+      select: { orderId: true, employeeId: true, date: true, employee: { select: { name: true } } }, take: 20000,
+    }) : [];
+    const byOrder = new Map<number, Map<number, { employeeId: number; name: string; last: string }>>();
+    for (const row of rows) {
+      const people = byOrder.get(row.orderId) ?? new Map();
+      const date = row.date.toISOString().slice(0, 10);
+      const current = people.get(row.employeeId);
+      if (!current || date > current.last) people.set(row.employeeId, { employeeId: row.employeeId, name: row.employee.name, last: date });
+      byOrder.set(row.orderId, people);
+    }
     const items: PipelineItem[] = [];
     for (const order of orders) {
-      const team = ((order.team as unknown as TeamEntry[]) ?? []).filter((member) => member?.employeeId);
+      const team = [...(byOrder.get(order.id)?.values() ?? [])];
       if (!team.length) continue;
-      const until = orderPeriod(order, now).end;
-      const issues = await documentIssues(this.prisma, actor.companyId, team.map((member) => member.employeeId as number), now, until);
+      const period = orderPeriod(order, now).end;
+      const lastDay = team.reduce((max, member) => (member.last > max ? member.last : max), '');
+      const until = period && period > lastDay ? period : lastDay;
+      const issues = await documentIssues(this.prisma, actor.companyId, team.map((member) => member.employeeId), now, until);
       for (const member of team) {
-        const serious = (issues.get(member.employeeId as number) ?? []).filter((issue) => issue.kind !== 'a_vencer');
+        const serious = (issues.get(member.employeeId) ?? []).filter((issue) => issue.kind !== 'a_vencer');
         if (!serious.length) continue;
         const text = serious.slice(0, 3).map((issue) => `${issue.typeName} ${issue.kind === 'vencido' ? 'vencido' : issue.kind === 'faltando' ? 'faltando' : `vence em ${br(issue.expiryDate)}`}`).join(', ');
-        items.push({ id: order.id * 100000 + (member.employeeId as number), title: member.name, subtitle: `${order.number} · ${text}${serious.length > 3 ? ` e mais ${serious.length - 3}` : ''}`, link: `/servicos/ordens-de-servico/${order.id}`, value: null, late: serious.some((issue) => issue.kind === 'vencido') });
+        items.push({ id: order.id * 100000 + member.employeeId, title: member.name, subtitle: `${order.number} · ${text}${serious.length > 3 ? ` e mais ${serious.length - 3}` : ''}`, link: `/servicos/ordens-de-servico/${order.id}`, value: null, late: serious.some((issue) => issue.kind === 'vencido') });
       }
     }
     // só aparece quando há o que resolver

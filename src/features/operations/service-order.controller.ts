@@ -11,7 +11,7 @@ import { OrderDocumentService, VALUES_PERMISSION } from './order-document.servic
 import { OrderResultService } from './order-result.service';
 import { ALL_ORDERS_PERMISSION, OrderActor, ServiceOrderService } from './service-order.service';
 
-const actorOf = (req: Request): OrderActor => {
+export const actorOf = (req: Request): OrderActor => {
   const user = (req as Request & { user?: { sub?: number; companyId?: number; permissions?: unknown } }).user;
   const permissions = permissionsOf(user?.permissions);
   return { userId: Number(user?.sub ?? 0), companyId: Number(user?.companyId ?? 0), canSeeCosts: permissions.includes(COSTS_PERMISSION), seesAll: permissions.includes(ALL_ORDERS_PERMISSION), canSeeValues: permissions.includes(VALUES_PERMISSION) };

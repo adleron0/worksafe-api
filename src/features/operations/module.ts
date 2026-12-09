@@ -7,7 +7,8 @@ import { OrderResultService } from './order-result.service';
 import { PurchaseOrderService } from './purchase-order.service';
 import { SaleResultService } from './sale-result.service';
 import { ServiceOrderService } from './service-order.service';
+import { AssignmentService } from './assignment.service';
 
 /** Operação: ordens de serviço, RDO, pedidos de compra e resultado da obra. */
-@Module({ imports: [HrModule, StockModule], providers: [ServiceOrderService, DailyReportService, OrderDocumentService, PurchaseOrderService, OrderResultService, SaleResultService], exports: [ServiceOrderService, DailyReportService, OrderDocumentService, PurchaseOrderService, OrderResultService, SaleResultService] })
+@Module({ imports: [HrModule, StockModule], providers: [ServiceOrderService, DailyReportService, OrderDocumentService, PurchaseOrderService, OrderResultService, SaleResultService, AssignmentService], exports: [ServiceOrderService, DailyReportService, OrderDocumentService, PurchaseOrderService, OrderResultService, SaleResultService, AssignmentService] })
 export class OperationsModule {}

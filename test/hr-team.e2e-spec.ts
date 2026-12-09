@@ -2,11 +2,12 @@ import './setup/env'; // precisa ser o primeiro import
 
 import { JwtService } from '@nestjs/jwt';
 import * as request from 'supertest';
-import { orderPeriod, overlaps, shiftsClash, spansOf } from 'src/features/hr/allocation';
+import { orderPeriod, overlaps, shiftsClash } from 'src/features/hr/allocation';
 import { encryptPayload } from 'src/utils/crypto';
 import { bootTestApp, httpServer, shutdownTestApp, flushCache } from './setup/app';
 import { resetDb, testDb } from './setup/db';
 import { makeCompany, makeCourse, makeCourseClass, makeSeller } from './setup/factories';
+import { setTeam } from './setup/escala';
 
 /**
  * Equipe da OS e do RDO pelo cadastro de funcionários: a pessoa escalada aponta
@@ -54,9 +55,11 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     } });
     return { db, company, alpinista, soldador, jose, ana, os };
   }
-  const equipe = (companyId: number, id: number, team: any[], permissions?: string[]) => api().put(`/service-orders/${id}`).set(auth(companyId, permissions)).send({ team });
+  /** Escala pela tela da Escala (com domingo, para o teste não depender do dia da semana). */
+  const escalar = (companyId: number, orderId: number, body: Record<string, unknown>) => api().post('/service-assignments').set(auth(companyId, [...ALL, 'update_escala'])).send({ orderId, includeSundays: true, ...body });
+  const ver = async (companyId: number, orderId: number) => (await api().get(`/service-orders/${orderId}`).set(auth(companyId)).expect(200)).body;
 
-  it('regras puras: período da obra e alocações que saem da equipe', () => {
+  it('regras puras: período da obra e cruzamento de datas', () => {
     const base = { plannedStart: date(5), plannedEnd: date(15), startedAt: null, finishedAt: null };
     expect(orderPeriod({ ...base, status: 'agendada' }, day(0))).toEqual({ start: day(5), end: day(15) });
     expect(orderPeriod({ ...base, status: 'agendada', plannedStart: null }, day(0))).toEqual({ start: null, end: null });
@@ -65,31 +68,28 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     expect(orderPeriod({ status: 'concluida', plannedStart: date(-20), plannedEnd: date(-5), startedAt: date(-18), finishedAt: date(-7) }, day(0))).toEqual({ start: day(-18), end: day(-7) });
     expect(overlaps('2026-01-10', '2026-01-20', '2026-01-20', null)).toBe(true);
     expect(overlaps('2026-01-10', '2026-01-19', '2026-01-20', null)).toBe(false);
-    const spans = spansOf([{ id: 1, number: 'OS-1', title: 'Obra', status: 'agendada', ...base, team: [{ name: 'Avulso', role: 'Ajudante' }, { name: 'José', role: 'Alpinista', employeeId: 7 }, { name: 'Ana', role: 'Soldador', employeeId: 8, from: day(8), to: day(9) }] }], day(0));
-    expect(spans.map((span) => [span.employeeId, span.start, span.end])).toEqual([[7, day(5), day(15)], [8, day(8), day(9)]]);
   });
 
-  it('grava a pessoa do cadastro com nome, função e usuário, e mantém a pessoa avulsa', async () => {
+  it('escala a pessoa do cadastro com nome, função e usuário; recusa o que não é do cadastro', async () => {
     const { company, jose, alpinista, soldador, os, db } = await cenario();
     const order = await os(1);
-    const saved = (await equipe(company.id, order.id, [
-      { employeeId: jose.id }, // função principal entra sozinha
-      { name: 'Diarista João', role: 'Ajudante' }, // avulso, como antes
-    ]).expect(200)).body;
-    expect(saved.team[0]).toMatchObject({ name: 'José da Silva', role: 'Alpinista N2', employeeId: jose.id, professionalId: alpinista.id, userId: null });
-    expect(saved.team[1]).toEqual({ name: 'Diarista João', role: 'Ajudante', userId: null });
-    // outra função que a pessoa exerce, e um período dentro da obra
-    const other = (await equipe(company.id, order.id, [{ employeeId: jose.id, professionalId: soldador.id, from: day(6), to: day(8) }]).expect(200)).body;
-    expect(other.team[0]).toMatchObject({ role: 'Soldador', professionalId: soldador.id, from: day(6), to: day(8) });
+    // função principal entra sozinha
+    await escalar(company.id, order.id, { people: [{ employeeId: jose.id }], from: day(5), to: day(15) }).expect(200);
+    expect((await ver(company.id, order.id)).team[0]).toMatchObject({ name: 'José da Silva', role: 'Alpinista N2', employeeId: jose.id, professionalId: alpinista.id, userId: null, from: day(5), to: day(15) });
+    // outra função que a pessoa exerce, num período dentro da obra
+    await api().post('/service-assignments/remove').set(auth(company.id, [...ALL, 'update_escala'])).send({ orderId: order.id, employeeId: jose.id, from: day(5), to: day(15) }).expect(200);
+    await escalar(company.id, order.id, { people: [{ employeeId: jose.id, professionalId: soldador.id }], from: day(6), to: day(8) }).expect(200);
+    expect((await ver(company.id, order.id)).team[0]).toMatchObject({ role: 'Soldador', professionalId: soldador.id, from: day(6), to: day(8) });
 
-    await equipe(company.id, order.id, [{ employeeId: 999999 }]).expect(400);
-    await equipe(company.id, order.id, [{ employeeId: jose.id }, { employeeId: jose.id }]).expect(400); // duas vezes
-    await equipe(company.id, order.id, [{ employeeId: jose.id, from: day(8), to: day(6) }]).expect(400);
-    await equipe(company.id, order.id, [{ employeeId: jose.id, professionalId: 999999 }]).expect(400);
+    await escalar(company.id, order.id, { people: [{ employeeId: 999999 }], from: day(6) }).expect(400);
+    await escalar(company.id, order.id, { people: [{ employeeId: jose.id }, { employeeId: jose.id }], from: day(6) }).expect(400); // duas vezes
+    await escalar(company.id, order.id, { people: [{ employeeId: jose.id }], from: day(8), to: day(6) }).expect(400);
+    await escalar(company.id, order.id, { people: [{ employeeId: jose.id, professionalId: 999999 }], from: day(6) }).expect(400);
+    await escalar(company.id, order.id, { people: [{ name: 'Diarista João' }], from: day(6) }).expect(400); // avulso: só pelo cadastro rápido
     // funcionário de outra empresa não entra
     const other2 = await makeCompany();
     const stranger = await db.hr_Employee.create({ data: { companyId: other2.id, name: 'De Fora' } });
-    await equipe(company.id, order.id, [{ employeeId: stranger.id }]).expect(400);
+    await escalar(company.id, order.id, { people: [{ employeeId: stranger.id }], from: day(6) }).expect(400);
   });
 
   it('"só as minhas": o funcionário escalado vê a OS, inclusive quando o login é ligado depois', async () => {
@@ -98,7 +98,7 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     const other = await os(2);
     const campo = await makeSeller(company.id);
     const FIELD = ['list_ordens_de_servico', 'view_ordens_de_servico', 'update_rdo'];
-    await equipe(company.id, order.id, [{ employeeId: jose.id }]).expect(200);
+    await setTeam(order.id, [{ employeeId: jose.id }]);
     const mine = () => api().get('/service-orders?limit=50').set(auth(company.id, FIELD, campo.id)).expect(200);
     expect((await mine()).body.rows).toHaveLength(0);
     // o login é ligado ao funcionário depois de a equipe já estar gravada
@@ -107,8 +107,8 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     expect(rows.map((row: any) => row.id)).toEqual([order.id]);
     await api().get(`/service-orders/${other.id}`).set(auth(company.id, FIELD, campo.id)).expect(404);
     // e quem é escalado já com login leva o usuário na equipe
-    const saved = (await equipe(company.id, other.id, [{ employeeId: jose.id }]).expect(200)).body;
-    expect(saved.team[0].userId).toBe(campo.id);
+    await setTeam(other.id, [{ employeeId: jose.id }]);
+    expect((await ver(company.id, other.id)).team[0].userId).toBe(campo.id);
     expect(await db.service_Order.count()).toBe(2);
   });
 
@@ -116,7 +116,7 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     const { company, jose, ana, os } = await cenario();
     const order = await os(1); // dias 5 a 15
     const busy = await os(2, { plannedStart: date(10), plannedEnd: date(20) });
-    await equipe(company.id, busy.id, [{ employeeId: jose.id }]).expect(200);
+    await setTeam(busy.id, [{ employeeId: jose.id }]);
     await api().post(`/employees/${ana.id}/events`).set(auth(company.id)).send({ type: 'suspensao', startDate: day(12), endDate: day(14), reason: 'Falta grave' }).expect(201);
 
     const res = await api().get(`/service-orders/${order.id}/team-options`).set(auth(company.id, OS)).expect(200);
@@ -130,7 +130,7 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     expect(of('José da Silva').documents).toEqual([expect.objectContaining({ typeName: 'ASO', kind: 'faltando' })]);
     expect(of('José da Silva').roles.map((role: any) => role.name)).toEqual(['Alpinista N2', 'Soldador']);
     // a própria obra não conta como "outra obra"
-    await equipe(company.id, order.id, [{ employeeId: ana.id }]).expect(200);
+    await setTeam(order.id, [{ employeeId: ana.id }]);
     const again = await api().get(`/service-orders/${order.id}/team-options?from=${day(5)}&to=${day(9)}`).set(auth(company.id, OS)).expect(200);
     expect(again.body.employees.find((employee: any) => employee.name === 'Ana Souza')).toMatchObject({ free: true, busy: [] });
     expect(again.body.employees.find((employee: any) => employee.name === 'José da Silva').free).toBe(true); // a outra obra começa no dia 10
@@ -148,9 +148,10 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     const future = await os(2, { plannedStart: date(10), plannedEnd: date(20) });
     const undated = await os(3, { plannedStart: null, plannedEnd: null, status: 'a_mobilizar' });
     await os(4, { status: 'cancelada', team: [{ name: 'José da Silva', role: 'Alpinista N2', employeeId: jose.id }] });
-    await equipe(company.id, running.id, [{ employeeId: jose.id }, { name: 'Diarista', role: 'Ajudante' }]).expect(200);
-    await equipe(company.id, future.id, [{ employeeId: jose.id, from: day(12), to: day(14) }, { employeeId: ana.id }]).expect(200);
-    await equipe(company.id, undated.id, [{ employeeId: ana.id }]).expect(200);
+    await setTeam(running.id, [{ employeeId: jose.id }]);
+    await setTeam(future.id, [{ employeeId: jose.id, from: day(12), to: day(14) }, { employeeId: ana.id }]);
+    // obra sem data não tem dias na Escala: a pessoa não pode ser escalada nela
+    await setTeam(undated.id, [{ employeeId: ana.id }]);
     await api().post(`/service-orders/${running.id}/reports`).set(auth(company.id, OS)).send({ date: day(-1), crew: [{ name: 'José da Silva', role: 'Alpinista N2', hours: 8, overtime: 1, employeeId: jose.id }] }).expect(201);
     await api().post(`/employees/${ana.id}/events`).set(auth(company.id)).send({ type: 'afastamento', startDate: day(1) }).expect(201);
 
@@ -161,7 +162,7 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     // a obra em execução vai até o fim previsto; a futura, só o período da pessoa; a cancelada não entra
     expect(spans(jose.id)).toEqual([['OS-2026-0001', day(-3), day(4)], ['OS-2026-0002', day(12), day(14)]]);
     expect(spans(ana.id)).toEqual([['OS-2026-0002', day(10), day(20)]]);
-    expect(res.undated.map((span: any) => [span.employeeId, span.number])).toEqual([[ana.id, 'OS-2026-0003']]);
+    expect(res.undated).toEqual([]);
     expect(res.worked).toEqual([{ employeeId: jose.id, date: day(-1), orderId: running.id, hours: 9 }]);
     // sem a permissão do histórico, o afastamento aparece só como indisponível
     expect(res.unavailable).toEqual([{ employeeId: ana.id, start: day(1), end: null, label: 'Indisponível' }]);
@@ -186,12 +187,13 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
     expect(shiftsClash('integral', 'noite')).toBe(true);
     const a = await os(1, { status: 'em_execucao', startedAt: date(-2), plannedStart: date(-2), plannedEnd: date(6) });
     const b = await os(2, { plannedStart: date(0), plannedEnd: date(6) });
-    const saved = (await equipe(company.id, a.id, [{ employeeId: jose.id, shift: 'manha' }, { employeeId: ana.id }]).expect(200)).body;
-    expect(saved.team[0].shift).toBe('manha');
-    expect(saved.team[1]).not.toHaveProperty('shift'); // dia inteiro não grava nada
-    await equipe(company.id, a.id, [{ employeeId: jose.id, shift: 'madrugada' }]).expect(400);
-    await equipe(company.id, a.id, [{ employeeId: jose.id, shift: 'manha' }, { employeeId: ana.id }]).expect(200);
-    await equipe(company.id, b.id, [{ employeeId: jose.id, shift: 'tarde' }]).expect(200);
+    await escalar(company.id, a.id, { people: [{ employeeId: jose.id }], from: day(-2), to: day(6), shift: 'manha' }).expect(200);
+    await escalar(company.id, a.id, { people: [{ employeeId: ana.id }], from: day(-2), to: day(6) }).expect(200);
+    const saved = await ver(company.id, a.id);
+    expect(saved.team.find((member: any) => member.employeeId === jose.id).shift).toBe('manha');
+    expect(saved.team.find((member: any) => member.employeeId === ana.id).shift).toBe('integral');
+    await escalar(company.id, a.id, { people: [{ employeeId: jose.id }], from: day(0), shift: 'madrugada' }).expect(400);
+    await escalar(company.id, b.id, { people: [{ employeeId: jose.id }], from: day(0), to: day(6), shift: 'tarde' }).expect(200);
 
     // quem escala a obra B vê que o José está na obra A, e em que parte do dia
     const options = (await api().get(`/service-orders/${b.id}/team-options`).set(auth(company.id, OS)).expect(200)).body;
@@ -304,24 +306,26 @@ describe('Equipe pelo cadastro de funcionários (e2e)', () => {
   it('RDO: a equipe do dia vem do cadastro e a Minha esteira avisa de documento pendente na equipe', async () => {
     const { company, jose, alpinista, os } = await cenario();
     const order = await os(1, { status: 'em_execucao', startedAt: date(-3), plannedStart: date(-3), plannedEnd: date(10) });
-    await equipe(company.id, order.id, [{ employeeId: jose.id }, { name: 'Diarista João', role: 'Ajudante' }]).expect(200);
+    await setTeam(order.id, [{ employeeId: jose.id }, { name: 'Diarista João', role: 'Ajudante' }]);
 
     const blank = (await api().get(`/service-orders/${order.id}/reports/template`).set(auth(company.id, OS)).expect(200)).body;
     expect(blank.crew[0]).toMatchObject({ name: 'José da Silva', role: 'Alpinista N2', employeeId: jose.id, professionalId: alpinista.id });
-    expect(blank.crew[1].employeeId).toBeUndefined();
+    // o diarista virou cadastro rápido de terceiro: também vem ligado
+    expect(blank.crew[1]).toMatchObject({ name: 'Diarista João', role: 'Ajudante', employeeId: expect.any(Number) });
 
     const body = { date: day(-1), crew: blank.crew.map((member: any) => ({ ...member, hours: 8 })), activities: 'Montagem' };
     const created = (await api().post(`/service-orders/${order.id}/reports`).set(auth(company.id, OS)).send(body).expect(201)).body;
     expect(created.crew[0]).toMatchObject({ employeeId: jose.id, professionalId: alpinista.id, hours: 8 });
-    expect(created.crew[1]).not.toHaveProperty('employeeId');
+    expect(created.crew[1].employeeId).toBe(blank.crew[1].employeeId);
     await api().post(`/service-orders/${order.id}/reports`).set(auth(company.id, OS)).send({ date: day(-2), crew: [{ name: 'Fantasma', role: 'X', hours: 8, employeeId: 999999 }] }).expect(400);
-    // o RDO seguinte herda a equipe de ontem com a ligação ao cadastro
+    // o RDO seguinte traz a Escala do dia com a ligação ao cadastro
     const next = (await api().get(`/service-orders/${order.id}/reports/template`).set(auth(company.id, OS)).expect(200)).body;
     expect(next.crew[0]).toMatchObject({ employeeId: jose.id, professionalId: alpinista.id });
 
     const mine = await api().get('/my-pipeline').set(auth(company.id, OS)).expect(200);
     const block = mine.body.blocks.find((item: any) => item.key === 'equipe_documentos');
-    expect(block).toMatchObject({ count: 1, items: [{ title: 'José da Silva', link: `/servicos/ordens-de-servico/${order.id}` }] });
+    // o terceiro também tem cadastro e também precisa de ASO para entrar na obra
+    expect(block).toMatchObject({ count: 2, items: [{ title: 'José da Silva', link: `/servicos/ordens-de-servico/${order.id}` }, { title: 'Diarista João' }] });
     expect(block.items[0].subtitle).toContain('ASO faltando');
   });
 });

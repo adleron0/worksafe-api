@@ -26,6 +26,8 @@ export class PeopleSection {
     const atBase = new Set(window.activities.filter((s) => s.occupies && active.has(s.employeeId) && !inField.has(s.employeeId) && !inClass.has(s.employeeId)).map((s) => s.employeeId));
     const busy = new Set([...inField, ...inClass, ...atBase]);
     const away = new Set(window.unavailable.filter((s) => active.has(s.employeeId) && !busy.has(s.employeeId) && overlaps(s.start, s.end, today, today)).map((s) => s.employeeId));
+    // faltas do dia na Escala (marcadas no RDO, ou postas ao fechar): quem foi trabalhar em outra obra não conta
+    const missed = new Set(window.days.filter((day) => day.date === today && day.status === 'falta' && active.has(day.employeeId) && !inField.has(day.employeeId)).map((day) => day.employeeId));
 
     let docsExpired: number | null = null;
     let docsExpiring: number | null = null;
@@ -41,6 +43,7 @@ export class PeopleSection {
       atBase: atBase.size,
       away: away.size,
       free: active.size - busy.size - away.size,
+      missed: missed.size,
       docsExpired,
       docsExpiring,
       link: '/rh/mapa-de-alocacao',
