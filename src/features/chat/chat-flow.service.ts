@@ -187,10 +187,10 @@ export class ChatFlowService implements OnModuleInit, OnModuleDestroy {
     const doc = sanitizeDoc(body.source === 'published' && flow.published ? flow.published : flow.draft);
     const sectors = await this.sectors.options(actor.companyId);
     const assume = (body.assume ?? {}) as Record<string, boolean>;
-    const company = await this.prisma.company.findUnique({ where: { id: actor.companyId }, select: { name: true } as any }).catch(() => null);
+    const company = await this.prisma.company.findUnique({ where: { id: actor.companyId }, select: { comercial_name: true } }).catch(() => null);
     const known = assume.conhecido === true;
     const ctx: StepCtx = {
-      vars: { nome: 'Carlos Cliente', primeiro_nome: 'Carlos', empresa: (company as any)?.name ?? 'Empresa' },
+      vars: { nome: 'Carlos Cliente', primeiro_nome: 'Carlos', empresa: company?.comercial_name ?? 'Empresa' },
       classify: (text, options) => this.classifier.classify(actor.companyId, text, options),
       check: async (rule) => assume[rule] === true,
       insideHours: typeof assume.horario === 'boolean' ? assume.horario : undefined,
@@ -314,11 +314,11 @@ export class ChatFlowService implements OnModuleInit, OnModuleDestroy {
     const conversation = await this.prisma.chat_Conversation.findUnique({ where: { id: conversationId }, include: { channel: true, contact: true } });
     if (!conversation) return null;
     const sectors = await this.sectors.options(companyId);
-    const company = await this.prisma.company.findUnique({ where: { id: companyId }, select: { name: true } as any }).catch(() => null);
+    const company = await this.prisma.company.findUnique({ where: { id: companyId }, select: { comercial_name: true } }).catch(() => null);
     const customer = conversation.contact.customerId ? await this.prisma.customer.findUnique({ where: { id: conversation.contact.customerId }, select: { name: true } }).catch(() => null) : null;
     const full = (conversation.contact.name || customer?.name || conversation.contact.pushName || '').replace(/^@/, '').trim();
     const ctx: StepCtx = {
-      vars: { nome: full, primeiro_nome: full.split(/\s+/)[0] ?? '', empresa: (company as any)?.name ?? '' },
+      vars: { nome: full, primeiro_nome: full.split(/\s+/)[0] ?? '', empresa: company?.comercial_name ?? '' },
       classify: (text, options) => this.classifier.classify(companyId, text, options),
       check: (rule) => this.check(rule, conversation.contact.customerId),
       interactive: conversation.channel.provider === 'cloud',

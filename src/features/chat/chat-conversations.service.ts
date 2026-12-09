@@ -272,7 +272,7 @@ export class ChatConversationsService {
     const links = await Promise.all(messages.map((m) => this.media.link(m.media as ChatMedia | null)));
     return {
       ...this.row({ ...conversation }, customers, users),
-      channel: { id: channel.id, name: channel.name, color: channel.color, type: channel.type, status: channel.status, phone: channel.phone, sectorId: channel.sectorId, botMode: channel.botMode, defaultBotId: channel.defaultBotId },
+      channel: { id: channel.id, name: channel.name, color: channel.color, type: channel.type, provider: channel.provider, status: channel.status, phone: channel.phone, sectorId: channel.sectorId, botMode: channel.botMode, defaultBotId: channel.defaultBotId },
       /** atendimento aberto agora (protocolo) */
       ticket: conversation.ticketId ? await this.prisma.chat_Ticket.findUnique({ where: { id: conversation.ticketId }, select: { id: true, status: true, origin: true, startedAt: true } }) : null,
       replyUntil: instagram ? await this.instagram.replyUntil(id) : conversation.channel.provider === 'cloud' ? await this.cloudWindow(id) : null,
