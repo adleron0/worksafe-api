@@ -7,6 +7,7 @@ import { encryptPayload } from 'src/utils/crypto';
 import * as Zlib from 'zlib';
 import { randomBytes } from 'crypto';
 import { AuthCacheService } from 'src/common/cache/auth-cache.service';
+import { clientIpOf } from 'src/common/security/client-ip';
 
 const accessTokenSecret = process.env.JWT_ACCESS_SECRET;
 const refreshTokenSecret = process.env.JWT_REFRESH_SECRET;
@@ -97,7 +98,7 @@ export class AuthService {
    * Monta o payload do access token a partir do usuário (com perfil,
    * permissões e produtos da empresa já carregados).
    */
-  buildAccessPayload(user: any) {
+  buildAccessPayload(user: any, sessionId?: number) {
     const productNames = (user.company?.products ?? []).map((p) => p.product.name);
     const userPermissions = user.permissions?.map((up) => up.permission.name) || [];
     const profilePermissions =
@@ -114,6 +115,8 @@ export class AuthService {
       products: productNames,
       profile: user.profile.name,
       permissions: compactPermissions,
+      // sessão de onde vem o token: última atividade e "encerrar sessão"
+      ...(sessionId ? { sid: sessionId } : {}),
     };
   }
 
@@ -128,19 +131,32 @@ export class AuthService {
     opts: { method: 'password' | 'google' },
   ) {
     const sessionMs = opts.method === 'google' ? GOOGLE_SESSION_MS : PASSWORD_SESSION_MS;
-    const accessToken = this.getAccessToken({ data: encryptPayload(this.buildAccessPayload(user)) });
     const refreshToken = this.jwtService.sign(
       // jti: dois logins no mesmo segundo gerariam o mesmo token (chave única)
       { sub: user.id, jti: randomBytes(12).toString('base64url') },
       { secret: refreshTokenSecret, expiresIn: Math.floor(sessionMs / 1000) },
     );
 
-    await this.prisma.session.create({
+    // De onde e por qual aparelho entrou: a tela de sessões mostra isso
+    const request = response?.req;
+    const now = new Date();
+    const session = await this.prisma.session.create({
       data: {
         userId: user.id,
         sessionToken: refreshToken,
-        expires: new Date(Date.now() + sessionMs),
+        expires: new Date(now.getTime() + sessionMs),
+        // "::ffff:1.2.3.4" é só o IPv4 escrito como IPv6
+        ip: request ? clientIpOf(request).replace(/^::ffff:/, '').slice(0, 64) : null,
+        userAgent: request ? String(request.headers?.['user-agent'] ?? '').slice(0, 512) || null : null,
+        method: opts.method,
+        lastSeenAt: now,
       },
+    });
+    // SQL direto: a atividade não conta como "usuário alterado" (updatedAt)
+    await this.prisma.$executeRaw`UPDATE "User" SET "lastSeenAt" = ${now} WHERE "id" = ${user.id}`;
+
+    const accessToken = this.getAccessToken({
+      data: encryptPayload(this.buildAccessPayload(user, session.id)),
     });
 
     response.cookie('refreshToken', refreshToken, {
@@ -303,7 +319,7 @@ export class AuthService {
         throw new UnauthorizedException('Acesso de convidado vencido.');
       }
 
-      const payload = this.buildAccessPayload(user);
+      const payload = this.buildAccessPayload(user, refreshTokenResult.id);
 
       // Gerar o novo accessToken
       const newAccessToken = this.getAccessToken({

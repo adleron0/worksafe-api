@@ -4,6 +4,14 @@ model Session {
   userId       Int
   expires      DateTime
   sessionToken String   @db.VarChar(255)
+  /// IP real de quem entrou (via proxy assinado)
+  ip           String?  @db.VarChar(64)
+  /// navegador/aparelho (User-Agent)
+  userAgent    String?  @db.VarChar(512)
+  /// 'password' ou 'google'
+  method       String?  @db.VarChar(20)
+  /// última requisição feita com esta sessão (gravada no máximo 1x/min)
+  lastSeenAt   DateTime?
   user         User     @relation(fields: [userId], references: [id])
 
   createdAt  DateTime  @default(now())
@@ -11,4 +19,5 @@ model Session {
   inactiveAt DateTime?
 
   @@unique([userId, sessionToken])
+  @@index([userId, createdAt])
 }

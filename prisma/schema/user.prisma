@@ -16,6 +16,8 @@ model User {
   entityIds        Int[]                    @default([])
   /// escritório dos bots: não aparece para os colegas
   presenceHidden   Boolean                  @default(false)
+  /// última vez que fez qualquer coisa no sistema (gravada no máximo 1x/min)
+  lastSeenAt       DateTime?
   birthDate        DateTime?
   companyId        Int?
   company          Company?                 @relation(fields: [companyId], references: [id])

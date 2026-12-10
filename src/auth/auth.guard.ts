@@ -17,6 +17,7 @@ import { shouldIgnoreRoute, AUTH_GUARD_CONFIG } from './auth-guard.config';
 import * as Zlib from 'zlib';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { allowedEntitiesOf, entityScope } from 'src/features/company-entity/entity-scope';
+import { SessionActivityService } from './session-activity.service';
 
 const accessTokenSecret = process.env.JWT_ACCESS_SECRET;
 
@@ -26,6 +27,7 @@ export class AuthGuard implements CanActivate {
     private jwtService: JwtService,
     private reflector: Reflector,
     private prisma: PrismaService,
+    private sessionActivity: SessionActivityService,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -79,6 +81,12 @@ export class AuthGuard implements CanActivate {
       request['user'] = payload;
     } catch {
       throw new UnauthorizedException('Token inválido');
+    }
+
+    // última atividade + sessão encerrada pelo administrador sai na hora
+    const sessionAlive = await this.sessionActivity.onRequest(Number(payload.sub), Number(payload.sid));
+    if (!sessionAlive) {
+      throw new UnauthorizedException('Sessão encerrada');
     }
 
     // Verifica as permissões

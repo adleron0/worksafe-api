@@ -106,8 +106,8 @@ export const userEntity: EntityRules = {
     list: 'list_user', getById: 'list_user', create: 'create_user',
     update: 'update_user', archive: 'inactive_user', restore: 'activate_user',
   },
-  filterable: ['name', 'email', 'cpf', 'phone', 'profileId', 'isSeller', 'sellerStatus', 'createdAt', 'profile.name'],
-  sortable: ['id', 'name', 'email', 'createdAt'],
+  filterable: ['name', 'email', 'cpf', 'phone', 'profileId', 'isSeller', 'sellerStatus', 'createdAt', 'lastSeenAt', 'profile.name'],
+  sortable: ['id', 'name', 'email', 'createdAt', 'lastSeenAt'],
   includable: ['profile', 'permissions', 'company'],
   includes: {
     profile: { select: { name: true } },
@@ -117,7 +117,7 @@ export const userEntity: EntityRules = {
   maskedFields: ['password', 'sellerConfig', 'googleSub'],
   // comissão própria do vendedor só pela rota da carteira (permissão da diretoria)
   // googleSub/externalUntil só pelo login Google e pelos convites
-  neverWritable: ['active', 'searchName', 'sellerActivatedAt', 'commissionRate', 'commissionBase', 'googleSub', 'externalUntil'],
+  neverWritable: ['active', 'searchName', 'lastSeenAt', 'sellerActivatedAt', 'commissionRate', 'commissionBase', 'googleSub', 'externalUntil'],
   // Achado nº 1: PUT /user/self não muda papel, empresa nem status de seller.
   selfRestricted: ['profileId', 'sellerStatus', 'sellerConfig', 'isSeller', 'entityIds'],
   softDelete: { field: 'inactiveAt' },

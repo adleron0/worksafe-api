@@ -20,6 +20,8 @@ import {
   ExternalInvitesController,
 } from './google/access-admin.controller';
 import { PendingAuthGuard } from './google/pending.guard';
+import { SessionActivityService } from './session-activity.service';
+import { UserSessionsController } from './user-sessions.controller';
 
 @Module({
   imports: [
@@ -40,6 +42,7 @@ import { PendingAuthGuard } from './google/pending.guard';
     GoogleAuthService,
     AccessAdminService,
     PendingAuthGuard,
+    SessionActivityService,
   ],
   controllers: [
     AuthController,
@@ -49,7 +52,8 @@ import { PendingAuthGuard } from './google/pending.guard';
     AccessRequestsAdminController,
     ExternalInvitesController,
     AccessSettingsController,
+    UserSessionsController,
   ],
-  exports: [AuthService, StudentAuthService, PasswordCodeService],
+  exports: [AuthService, StudentAuthService, PasswordCodeService, SessionActivityService],
 })
 export class AuthModule {}
