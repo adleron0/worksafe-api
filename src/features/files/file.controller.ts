@@ -134,8 +134,8 @@ export class CompanyFileController {
 
   /** Pela API: sem link direto, sem cache, e cada acesso fica registrado. */
   @Permissions('view_arquivos') @Get('files/:id/file')
-  async file(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Res() res: Response, @Query('download') download?: string) {
-    const { body, fileName, mimeType, inline } = await this.files.file(actorOf(req), id, download === '1');
+  async file(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Res() res: Response, @Query('download') download?: string, @Query('preview') preview?: string) {
+    const { body, fileName, mimeType, inline } = await this.files.file(actorOf(req), id, download === '1', preview === '1');
     res.set({
       'Content-Type': mimeType, 'Content-Length': String(body.length), 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(fileName)}`,
@@ -201,8 +201,8 @@ export class RecordFileController {
   link(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Query('download') download?: string) { return this.files.link(actorOf(req), id, download === '1'); }
 
   @Get('files/:id/file')
-  async file(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Res() res: Response, @Query('download') download?: string) {
-    const { body, fileName, mimeType, inline } = await this.files.file(actorOf(req), id, download === '1');
+  async file(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Res() res: Response, @Query('download') download?: string, @Query('preview') preview?: string) {
+    const { body, fileName, mimeType, inline } = await this.files.file(actorOf(req), id, download === '1', preview === '1');
     res.set({
       'Content-Type': mimeType, 'Content-Length': String(body.length), 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(fileName)}`,

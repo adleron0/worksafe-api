@@ -92,6 +92,17 @@ describe('Financeiro — anexos das contas (e2e)', () => {
     expect(nova.tag).toBe('recibo');
   });
 
+  it('a miniatura (preview=1) traz o arquivo sem contar como "visualizado"; abrir de verdade conta', async () => {
+    const { conta, h } = await cenario();
+    const file = (await enviar(h, 'payable', conta.id, PDF, 'boleto.pdf', 'application/pdf', 'boleto').expect(201)).body;
+    const vistos = () => testDb().flow_Event.count({ where: { entityId: file.id, type: 'visualizado' } });
+    const previa = await api().get(`/record-files/files/${file.id}/file?preview=1`).set(h).expect(200);
+    expect(previa.headers['content-type']).toContain('application/pdf');
+    expect(await vistos()).toBe(0);
+    await api().get(`/record-files/files/${file.id}/file`).set(h).expect(200);
+    expect(await vistos()).toBe(1);
+  });
+
   it('excluir apaga de vez, com as versões, do banco e do armazenamento', async () => {
     const { company, conta, h } = await cenario();
     const file = (await enviar(h, 'payable', conta.id, PDF, 'boleto.pdf', 'application/pdf', 'boleto').expect(201)).body;

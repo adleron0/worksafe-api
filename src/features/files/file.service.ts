@@ -720,10 +720,11 @@ export class CompanyFileService {
   }
 
   /** O arquivo (ou uma versão anterior), para ver ou baixar. Cada acesso fica registrado (quem e quando). */
-  async file(actor: FileActor, id: number, download: boolean) {
+  /** `preview`: a miniatura da tela de anexos. Não conta como "visualizado" no histórico (abre sozinha, a cada lista). */
+  async file(actor: FileActor, id: number, download: boolean, preview = false) {
     const file = await this.fileOf(actor, await this.tree(actor), id, { version: true });
     const body = await this.storage.get(file.fileKey);
-    await recordFlowEvent(this.prisma, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: download ? 'download' : 'visualizado', userId: actor.userId, note: file.replacedAt ? 'versão anterior' : null });
+    if (!preview) await recordFlowEvent(this.prisma, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: download ? 'download' : 'visualizado', userId: actor.userId, note: file.replacedAt ? 'versão anterior' : null });
     const inline = !download && opensInline(file.mimeType);
     // o que não é seguro abrir no navegador sai sempre como download, sem tipo que o navegador execute
     return { body, fileName: downloadName(file.name, file.fileName), mimeType: opensInline(file.mimeType) ? file.mimeType : 'application/octet-stream', inline };
