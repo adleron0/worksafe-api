@@ -180,12 +180,16 @@ export class RecordFileController {
   @UseInterceptors(FileInterceptor('file', UPLOAD))
   replace(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json, @Uploaded() file?: UploadedFile) { return this.files.replace(actorOf(req), id, file, body ?? {}); }
 
-  /** Renomear ou corrigir a observação (arquivo de registro não muda de lugar). */
+  /** Renomear, corrigir a observação ou trocar a etiqueta (anexo do financeiro). Arquivo de registro não muda de lugar. */
   @Put('files/:id')
   updateFile(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) {
-    const { name, notes, clientVisible } = (body ?? {}) as { name?: unknown; notes?: unknown; clientVisible?: unknown };
-    return this.files.updateFile(actorOf(req), id, { ...(name !== undefined ? { name } : {}), ...(notes !== undefined ? { notes } : {}), ...(clientVisible !== undefined ? { clientVisible } : {}) });
+    const { name, notes, clientVisible, tag } = (body ?? {}) as { name?: unknown; notes?: unknown; clientVisible?: unknown; tag?: unknown };
+    return this.files.updateFile(actorOf(req), id, { ...(name !== undefined ? { name } : {}), ...(notes !== undefined ? { notes } : {}), ...(clientVisible !== undefined ? { clientVisible } : {}), ...(tag !== undefined ? { tag } : {}) });
   }
+
+  /** Excluir de vez um anexo do financeiro (conta a pagar ou a receber), sem lixeira. */
+  @Delete('files/:id/permanent')
+  deleteFile(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.files.deleteRecordFile(actorOf(req), id); }
 
   @Delete('files/:id')
   trashFile(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.files.trashFile(actorOf(req), id); }

@@ -29,6 +29,16 @@ const hasDateFilter = (query: Query) =>
 export class LedgerService {
   constructor(private readonly prisma: PrismaService, private readonly recurrences: RecurrenceService) {}
 
+  /** Quantos anexos (arquivos vigentes) cada conta da página tem: o clipe da coluna Documentos. */
+  private async withAttachments<T extends { id: number }>(companyId: number, entity: 'payable' | 'receivable', rows: T[]): Promise<Array<T & { attachments: number }>> {
+    if (!rows.length) return [];
+    const groups = await this.prisma.file_Item.groupBy({
+      by: ['entityId'], where: { companyId, entity, entityId: { in: rows.map((row) => row.id) }, trashedAt: null, replacedAt: null, uploadId: null }, _count: { _all: true },
+    });
+    const count = new Map(groups.map((group) => [group.entityId as number, group._count._all]));
+    return rows.map((row) => ({ ...row, attachments: count.get(row.id) ?? 0 }));
+  }
+
   // ------------------------------------------------------------ contas a pagar
 
   /** Tudo o que filtra, menos a visão (os cartões mostram todas as faixas do mesmo recorte). */
@@ -147,7 +157,7 @@ export class LedgerService {
       this.prisma.financial_Payable.count({ where }),
       this.payableSummary(base, query, today),
     ]);
-    return { today, view, rows, total, summary };
+    return { today, view, rows: await this.withAttachments(companyId, 'payable', rows), total, summary };
   }
 
   /** Cartões: faixas do que está em aberto, o que foi pago e os totais por situação — no mesmo recorte da lista. */
@@ -329,7 +339,7 @@ export class LedgerService {
       this.prisma.financialRecords.count({ where }),
       this.receivableSummary(base, query, today),
     ]);
-    return { today, view, rows, total, summary };
+    return { today, view, rows: await this.withAttachments(companyId, 'receivable', rows), total, summary };
   }
 
   private async receivableSummary(base: Prisma.FinancialRecordsWhereInput, query: Query, today: string) {

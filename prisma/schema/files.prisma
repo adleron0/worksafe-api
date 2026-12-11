@@ -47,6 +47,10 @@ model File_Item {
   mimeType String @db.VarChar(150)
   size     BigInt
   notes    String? @db.VarChar(500)
+  // etiqueta do anexo de uma conta a pagar ou a receber (boleto, nota_fiscal, recibo,
+  // comprovante, contrato, medicao, guia_imposto, outro); vazio nos outros arquivos
+  tag String? @db.VarChar(20)
+
   // arquivo de proposta que o cliente vê e baixa pela página da proposta (desligado por padrão)
   clientVisible Boolean @default(false)
 

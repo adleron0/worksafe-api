@@ -10,7 +10,7 @@ import {
   DEFAULT_FILE_TYPES, DEFAULT_FOLDERS, DIRECT_MAX_BYTES, FILE_MAX_BYTES, LINK_SECONDS, PART_BYTES, PART_LINK_SECONDS, PENDING_UPLOAD_HOURS, TRASH_DAYS, ZIP_MAX_BYTES, ZIP_MAX_FILES,
   cleanName, downloadName, extensionOf, fold, opensInline, uploadedName,
 } from './file.rules';
-import { RecordAccess, RecordEntity, recordAccess, recordEntityOf, visibleRecords } from './file.records';
+import { RecordAccess, RecordEntity, isFinancialEntity, recordAccess, recordEntityOf, suggestedTag, tagOf, visibleRecords } from './file.records';
 
 /**
  * Arquivos da empresa: pastas livres em árvore e os arquivos dentro delas.
@@ -145,14 +145,16 @@ export class CompanyFileService {
   }
 
   /** Onde um arquivo novo entra: numa pasta que a pessoa pode alterar, ou num registro que ela pode alterar. */
-  private async targetOf(actor: FileActor, tree: Tree, body: Body): Promise<{ folderId: number | null; entity: RecordEntity | null; entityId: number | null }> {
+  private async targetOf(actor: FileActor, tree: Tree, body: Body, fileName: string, mimeType: string): Promise<{ folderId: number | null; entity: RecordEntity | null; entityId: number | null; tag: string | null }> {
     if (body.entity) {
       const access = await this.recordOf(actor, body.entity, body.entityId);
       if (!access.write) throw new ForbiddenException('Seu perfil não pode enviar arquivos para este registro');
-      return { folderId: null, entity: access.entity, entityId: access.id };
+      // anexo de conta a pagar ou a receber: a etiqueta escolhida ou a sugerida
+      const tag = isFinancialEntity(access.entity) ? tagOf(body.tag) ?? suggestedTag(fileName, mimeType, access) : null;
+      return { folderId: null, entity: access.entity, entityId: access.id, tag };
     }
     this.needWrite(actor);
-    return { folderId: this.folderOf(tree, Number(body.folderId)).id, entity: null, entityId: null };
+    return { folderId: this.folderOf(tree, Number(body.folderId)).id, entity: null, entityId: null, tag: null };
   }
 
   /** O arquivo e as versões anteriores dele. */
@@ -188,7 +190,7 @@ export class CompanyFileService {
     const status = statusOf(file, day);
     return {
       id: file.id, folderId: file.folderId, entity: file.entity, entityId: file.entityId, name: file.name, fileName: file.fileName, mimeType: file.mimeType, size: Number(file.size), notes: file.notes,
-      inline: opensInline(file.mimeType), clientVisible: file.clientVisible, uploadedBy: file.uploadedByUserId ? names.get(file.uploadedByUserId) ?? null : null, createdAt: file.createdAt,
+      inline: opensInline(file.mimeType), clientVisible: file.clientVisible, tag: file.tag, uploadedBy: file.uploadedByUserId ? names.get(file.uploadedByUserId) ?? null : null, createdAt: file.createdAt,
       typeId: file.typeId, typeName: file.type?.name ?? null, issueDate: iso(file.issueDate), expiryDate: iso(file.expiryDate), warnDays: file.warnDays,
       status, statusLabel: DOCUMENT_STATUS_LABEL[status],
     };
@@ -472,12 +474,12 @@ export class CompanyFileService {
     const expiry = await this.expiryOf(actor.companyId, { issueDate: null, expiryDate: null, ...body, typeId: 'typeId' in body ? body.typeId : current.typeId }, null);
     // mantém o nome mostrado quando o tipo de arquivo é o mesmo; se mudou (PDF por imagem), vale o nome do novo
     const name = extensionOf(downloadName(current.name, current.fileName)) === extensionOf(fileName) ? current.name : fileName;
-    return { folderId: current.folderId, entity: current.entity, entityId: current.entityId, clientVisible: current.clientVisible, name, ...expiry, warnDays: 'warnDays' in body ? expiry.warnDays : current.warnDays, notes: 'notes' in body ? cleanName(body.notes, 500) || null : current.notes };
+    return { folderId: current.folderId, entity: current.entity, entityId: current.entityId, clientVisible: current.clientVisible, tag: current.tag, name, ...expiry, warnDays: 'warnDays' in body ? expiry.warnDays : current.warnDays, notes: 'notes' in body ? cleanName(body.notes, 500) || null : current.notes };
   }
 
   async upload(actor: FileActor, file: UploadedFile | undefined, body: Body) {
-    const target = await this.targetOf(actor, await this.tree(actor), body);
     const { put, ...stored } = await this.store(actor, file);
+    const target = await this.targetOf(actor, await this.tree(actor), body, stored.fileName, stored.mimeType);
     const expiry = await this.expiryOf(actor.companyId, body, null);
     await put();
     const created = await this.prisma.$transaction(async (tx) => {
@@ -524,7 +526,7 @@ export class CompanyFileService {
     const replaced = Number(body.replaceId) > 0 ? await this.fileOf(actor, tree, Number(body.replaceId), { write: true }) : null;
     const placement = replaced
       ? await this.versionOf(actor, replaced, identity.fileName, body)
-      : { ...(await this.targetOf(actor, tree, body)), name: identity.fileName, ...(await this.expiryOf(actor.companyId, body, null)), notes: cleanName(body.notes, 500) || null };
+      : { ...(await this.targetOf(actor, tree, body, identity.fileName, identity.mimeType)), name: identity.fileName, ...(await this.expiryOf(actor.companyId, body, null)), notes: cleanName(body.notes, 500) || null };
     const uploadId = await this.storage.startUpload(identity.fileKey, identity.mimeType);
     const row = await this.prisma.file_Item.create({ data: { companyId: actor.companyId, ...identity, ...placement, size: BigInt(size), uploadId, replacesId: replaced?.id ?? null, uploadedByUserId: actor.userId || null } });
     return { id: row.id, partBytes: PART_BYTES, parts: Math.ceil(size / PART_BYTES) };
@@ -674,12 +676,20 @@ export class CompanyFileService {
       const value = body.clientVisible === true || body.clientVisible === 'true';
       if (value !== file.clientVisible) { data.clientVisible = value; visibility = value; }
     }
+    let retagged = '';
+    if ('tag' in body) {
+      // só anexo de conta a pagar ou a receber tem etiqueta; vazio volta a "outro"
+      if (!isFinancialEntity(file.entity)) throw new BadRequestException('Só os anexos do financeiro têm etiqueta');
+      const tag = tagOf(body.tag) ?? 'outro';
+      if (tag !== file.tag) { data.tag = tag; retagged = tag; }
+    }
     if (['typeId', 'issueDate', 'expiryDate', 'warnDays'].some((key) => key in body)) Object.assign(data, await this.expiryOf(actor.companyId, body, file));
     const updated = await this.prisma.$transaction(async (tx) => {
       // as versões anteriores acompanham o arquivo quando ele muda de pasta
       if (moved) await tx.file_Item.updateMany({ where: this.groupWhere(file), data: { folderId: moved } });
       const row = await tx.file_Item.update({ where: { id }, data, include: WITH_TYPE });
       if (visibility !== null) await recordFlowEvent(tx, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: 'visibilidade', userId: actor.userId, note: visibility ? 'o cliente passa a ver pela página da proposta' : 'o cliente deixa de ver' });
+      if (retagged) await recordFlowEvent(tx, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: 'etiqueta', userId: actor.userId, note: `${file.tag ?? 'sem etiqueta'} → ${retagged}` });
       if (renamed) await recordFlowEvent(tx, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: 'renomeado', userId: actor.userId, note: `${file.name} → ${renamed}` });
       if (moved) await recordFlowEvent(tx, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: 'movido', userId: actor.userId, note: tree.chain(moved).map((item) => item.name).join(' › ') });
       return row;
@@ -695,6 +705,18 @@ export class CompanyFileService {
       await recordFlowEvent(tx, FILE_ENTITY, { companyId: actor.companyId, entityId: id, type: 'lixeira', userId: actor.userId, note: file.name });
     });
     return { id, folderId: file.folderId };
+  }
+
+  /**
+   * Excluir um anexo do financeiro: sai de vez, com as versões anteriores, do
+   * sistema e do armazenamento (não passa pela lixeira). Quem pode alterar a
+   * conta pode excluir; fica o registro de quem excluiu.
+   */
+  async deleteRecordFile(actor: FileActor, id: number) {
+    const file = await this.fileOf(actor, await this.tree(actor), id, { write: true });
+    if (!isFinancialEntity(file.entity)) throw new BadRequestException('Este arquivo vai para a lixeira, não é excluído direto');
+    await this.destroyFiles(actor.companyId, await this.prisma.file_Item.findMany({ where: this.groupWhere(file) }), actor.userId);
+    return { id };
   }
 
   /** O arquivo (ou uma versão anterior), para ver ou baixar. Cada acesso fica registrado (quem e quando). */
@@ -828,10 +850,20 @@ export class CompanyFileService {
       this.prisma.file_Item.findMany({ where: { ...where, replacedAt: { not: null } }, include: WITH_TYPE, orderBy: [{ replacedAt: 'desc' }, { id: 'desc' }] }),
       this.prisma.file_Item.findMany({ where: { ...where, trashedAt: { not: null }, replacedAt: null }, include: WITH_TYPE, orderBy: [{ trashedAt: 'desc' }, { id: 'desc' }] }),
     ]);
-    const names = await this.userNames([...files, ...old, ...trashed].flatMap((file) => [file.uploadedByUserId, file.trashedByUserId]));
+    // de onde a conta veio (OS, proposta do contrato): os arquivos de lá, só para consulta, se a pessoa vê aquele registro
+    const related = (await Promise.all((access.related ?? []).map(async (link) => {
+      const source = await this.recordOf(actor, link.entity, link.id).catch(() => null);
+      if (!source) return null;
+      const rows = await this.prisma.file_Item.findMany({ where: { companyId: actor.companyId, entity: source.entity, entityId: source.id, ...CURRENT }, include: WITH_TYPE, orderBy: [{ name: 'asc' }, { id: 'asc' }], take: LIST_LIMIT });
+      return rows.length ? { entity: source.entity, id: source.id, label: source.label, files: rows } : null;
+    }))).filter((group): group is NonNullable<typeof group> => !!group);
+    const names = await this.userNames([...files, ...old, ...trashed, ...related.flatMap((group) => group.files)].flatMap((file) => [file.uploadedByUserId, file.trashedByUserId]));
     const day = today();
     return {
       record: { entity: access.entity, id: access.id, label: access.label }, canWrite: access.write, canManage: actor.canManage,
+      // anexo do financeiro: tem etiqueta e sai de vez ao excluir (sem lixeira)
+      financial: isFinancialEntity(access.entity),
+      related: related.map((group) => ({ entity: group.entity, id: group.id, label: group.label, files: group.files.map((file) => this.presentFile(file, names, day)) })),
       files: files.map((file) => ({
         ...this.presentFile(file, names, day),
         versions: old.filter((version) => file.versionGroup && version.versionGroup === file.versionGroup).map((version) => ({ ...this.presentFile(version, names, day), replacedAt: version.replacedAt })),
