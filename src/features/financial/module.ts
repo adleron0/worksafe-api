@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { PrivateStorageModule } from 'src/common/storage/module';
 import { FinancialrecordsModule } from 'src/features/gateway/financialrecords/module';
 import { BalanceService } from './balance.service';
 import { ChartAccountService } from './chart-account.service';
@@ -13,5 +14,5 @@ import { RetentionService } from './retention.service';
 
 const services = [BalanceService, ChartAccountService, FinancialService, PayableService, RecurrenceService, LedgerService, ReportService, TreasuryService, StatementDraftService, RetentionService];
 
-@Module({ imports: [FinancialrecordsModule], providers: services, exports: services })
+@Module({ imports: [FinancialrecordsModule, PrivateStorageModule], providers: services, exports: services })
 export class FinancialModule {}

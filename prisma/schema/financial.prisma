@@ -340,6 +340,10 @@ model Financial_StatementDraft {
   difference      Decimal               @default(0) @db.Decimal(18, 2) // saldo inicial + linhas - saldo final
   lines           Json // [{ fitId, date, amount, memo, suggestion? }]
   applyResult     Json?
+  // conferência com o PDF anexado (linhas achadas no texto, totais do resumo do banco, se pode lançar)
+  pdfCheck        Json?
+  // sha256 do PDF: as partes do mesmo extrato somam juntas contra o resumo
+  pdfSha          String?               @db.VarChar(64)
   botId           Int?
   createdByUserId Int?
   appliedAt       DateTime?
@@ -348,6 +352,7 @@ model Financial_StatementDraft {
 
   @@index([companyId, status])
   @@index([bankAccountId])
+  @@index([bankAccountId, pdfSha])
 }
 
 // Imposto retido pelo cliente na nota (ISS, INSS, IR, PIS, COFINS, CSLL): o cliente
