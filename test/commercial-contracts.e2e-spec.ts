@@ -213,7 +213,7 @@ describe('Comercial — contratos e contas a receber (e2e)', () => {
     expect((await api().get(`/commercial/contracts/${contract.id}`).set(h)).body.billed).toBe(0);
   });
 
-  it('situação do contrato: concluir, cancelar (só sem título em aberto) e reabrir; datas', async () => {
+  it('situação do contrato: concluir, cancelar (título em aberto é só aviso) e reabrir; datas', async () => {
     const { h, contract } = await contratoAceito({ installments: [{ percent: 1, dueRule: 'dias_apos_conclusao', dueDays: 10 }] });
     const status = (target: string, note?: string) => api().patch(`/commercial/contracts/status/${contract.id}`).set(h).send({ status: target, note });
     const put = (body: Record<string, unknown>) => api().put(`/commercial/contracts/${contract.id}`).set(h).send(body);
@@ -226,7 +226,12 @@ describe('Comercial — contratos e contas a receber (e2e)', () => {
 
     await status('inventada').expect(400);
     const billed = (await faturar(h, contract.id, contract.installments[0].id).expect(201)).body;
-    await status('cancelado').expect(409); // há título em aberto
+    // título em aberto não impede: a conferência só avisa, e a conta continua no financeiro
+    const impact = (await api().get(`/commercial/contracts/${contract.id}/cancel-impact`).set(h).expect(200)).body;
+    expect(impact).toMatchObject({ contract: { id: contract.id, status: 'vigente' }, openReceivables: { count: 1 }, receivedCount: 0, authorizedInvoices: [] });
+    expect((await status('cancelado').expect(200)).body.status).toBe('cancelado');
+    expect((await testDb().financialRecords.findUniqueOrThrow({ where: { id: billed.financialRecordId } })).status).not.toBe('cancelled');
+    await status('vigente').expect(200);
     await status('concluido', 'Serviço entregue').expect(200);
     await api().post(`/commercial/contracts/${contract.id}/installments/${contract.installments[0].id}/unbill`).set(h).expect(201);
     await faturar(h, contract.id, contract.installments[0].id).expect(409); // concluído não fatura
@@ -235,6 +240,19 @@ describe('Comercial — contratos e contas a receber (e2e)', () => {
     expect((await status('vigente').expect(200)).body.status).toBe('vigente');
     expect(billed.financialRecordId).toBeGreaterThan(0);
     expect((await api().get('/commercial/contracts?status=cancelado').set(h)).body.total).toBe(0);
+  });
+
+  it('cancelar a venda pode cancelar junto as contas em aberto; cancelar a proposta aceita cancela a venda', async () => {
+    const { h, proposal, contract } = await contratoAceito();
+    await faturar(h, contract.id, contract.installments[0].id).expect(201);
+    const record = await testDb().financialRecords.findFirstOrThrow({ where: { contractId: contract.id, inactiveAt: null, status: { not: 'cancelled' } } });
+    // a proposta aceita cancela em qualquer situação, e leva a venda e (se pedido) as contas em aberto junto
+    const cancelled = (await api().patch(`/commercial/proposals/status/${proposal.id}`).set(h).send({ status: 'cancelada', note: 'Cliente desistiu', cancelReceivables: true }).expect(200)).body;
+    expect(cancelled.status).toBe('cancelada');
+    expect((await testDb().commercial_Contract.findUniqueOrThrow({ where: { id: contract.id } })).status).toBe('cancelado');
+    expect((await testDb().financialRecords.findUniqueOrThrow({ where: { id: record.id } })).status).toBe('cancelled');
+    // e a proposta pode ser arquivada em qualquer situação
+    await api().patch(`/commercial/proposals/inactive/${proposal.id}`).set(h).expect(200);
   });
 
   it('contrato de treinamento: criar a turma fechada do item', async () => {

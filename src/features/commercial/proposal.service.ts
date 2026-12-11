@@ -20,7 +20,7 @@ import { RentalTerms, periodsEnd, rentalAvailability, rentalTermsOf } from 'src/
 type Body = Record<string, any>;
 type Tx = Prisma.TransactionClient;
 import { proposalsVisibleTo } from './ownership';
-import { claimProposal } from './locks';
+import { claimProposal, lockContract } from './locks';
 import { stageForNew } from './stage.service';
 
 export interface Actor { userId: number; companyId: number; canSeeCosts: boolean; seesAll: boolean }
@@ -1171,10 +1171,11 @@ export class ProposalService {
 
   async setStatus(actor: Actor, id: number, body: Body) {
     const row = await this.byId(actor, id);
-    if (row.inactiveAt) throw new ConflictException('Proposta inativa');
     const target = String(body.status) as CommercialProposalStatus;
+    if (row.inactiveAt && target !== 'cancelada') throw new ConflictException('Proposta arquivada: traga de volta à lista antes');
+    // cancelar não tem trava: quem tem a permissão cancela em qualquer situação (aceita leva a venda junto)
     const allowed: Partial<Record<CommercialProposalStatus, CommercialProposalStatus[]>> = {
-      enviada: ['rascunho'], aceita: SENT, recusada: SENT, cancelada: ['rascunho', ...SENT],
+      enviada: ['rascunho'], aceita: SENT, recusada: SENT, cancelada: ['rascunho', ...SENT, 'aceita', 'recusada', 'expirada', 'substituida'],
     };
     if (!allowed[target]) throw new BadRequestException('Situação inválida');
     if (!allowed[target]!.includes(row.status)) throw new ConflictException(`Uma proposta ${row.status} não pode passar para ${target}`);
@@ -1211,6 +1212,11 @@ export class ProposalService {
       frozen = { frozenHtml: html, frozenHash: sha256(html), publicKey: this.documents.newKey(), documentBody: source.body, termIds: source.termIds, itemsMode: source.itemsMode, templateId: source.templateId };
     }
     const note = clean(body.note, 500) || null;
+    // a venda que nasceu do aceite é cancelada junto (as contas em aberto só se o usuário pedir)
+    const sale = target === 'cancelada'
+      ? await this.prisma.commercial_Contract.findFirst({ where: { companyId: actor.companyId, proposalId: id, status: { not: 'cancelado' } }, select: { id: true } })
+      : null;
+    let cancelledRecords: number[] = [];
     await this.prisma.$transaction(async (tx) => {
       // muda só se continuar como foi lida; ao enviar, também só se ninguém salvou depois (o documento congelado é o que está gravado)
       await claimProposal(tx, id, allowed[target]!, {
@@ -1228,7 +1234,12 @@ export class ProposalService {
         });
         await this.contracts.createFromProposal(tx, id, { manual: true, userId: actor.userId || null, note, at: new Date().toISOString() }, order);
       }
+      if (sale) {
+        await lockContract(tx, sale.id);
+        cancelledRecords = await this.contracts.cancelInTx(tx, sale.id, { note, cancelReceivables: body.cancelReceivables === true || body.cancelReceivables === 'true' });
+      }
     });
+    await this.contracts.afterCancel(cancelledRecords);
     if (['aceita', 'recusada', 'cancelada'].includes(target)) await this.dealEvents.decided(actor.companyId, id);
     if (notify && frozen) {
       // a proposta já está enviada e com link: se o e-mail falhar, avisa em vez de desfazer o envio
@@ -1297,9 +1308,7 @@ export class ProposalService {
 
   async setActive(actor: Actor, id: number, active: boolean) {
     const row = await this.byId(actor, id);
-    if (!active && !['rascunho', 'cancelada', 'recusada'].includes(row.status)) {
-      throw new ConflictException('Só rascunho, cancelada ou recusada pode ser inativada');
-    }
+    // arquivar não tem trava: só tira da lista (a situação continua a mesma)
     await this.prisma.commercial_Proposal.update({ where: { id }, data: { inactiveAt: active ? null : new Date() } });
     return { id, active };
   }

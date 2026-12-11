@@ -575,16 +575,63 @@ export class ContractService {
     const target = String(body.status) as CommercialContractStatus;
     if (!STATUSES.includes(target)) throw new BadRequestException('Situação inválida');
     if (target === row.status) return this.get(actor, id);
-    await this.prisma.$transaction(async (tx) => {
+    const note = clean(body.note, 500) || null;
+    const cancelled = await this.prisma.$transaction(async (tx) => {
       // com a venda travada: ninguém fatura entre a conferência e o cancelamento
       await lockContract(tx, id);
-      if (target === 'cancelado') {
-        const open = await tx.financialRecords.count({ where: { contractId: id, inactiveAt: null, status: { notIn: [...PAID, 'cancelled'] } } });
-        if (open > 0) throw new ConflictException(`Há ${open} conta(s) a receber em aberto deste contrato: desfaça o faturamento ou dê baixa antes de cancelar`);
-      }
-      await tx.commercial_Contract.update({ where: { id }, data: { status: target, statusNote: clean(body.note, 500) || null } });
+      // conta em aberto não impede cancelar (o usuário decide): só cancela as contas se ele pedir
+      if (target === 'cancelado') return this.cancelInTx(tx, id, { note, cancelReceivables: body.cancelReceivables === true || body.cancelReceivables === 'true' });
+      await tx.commercial_Contract.update({ where: { id }, data: { status: target, statusNote: note } });
+      return [];
     });
+    await this.afterCancel(cancelled);
     return this.get(actor, id);
+  }
+
+  /**
+   * O que continua pendurado se a venda for cancelada. São só avisos: nada
+   * impede o cancelamento, quem tem a permissão decide.
+   */
+  async cancelImpact(actor: ContractActor, id: number) {
+    const row = await this.ownedById(actor, id);
+    return this.impactOf(actor.companyId, row.id, row.number, row.status);
+  }
+
+  async impactOf(companyId: number, contractId: number, number: string, status: CommercialContractStatus) {
+    const [open, invoices, order, rentals] = await Promise.all([
+      this.prisma.financialRecords.findMany({ where: { contractId, inactiveAt: null, status: { notIn: [...PAID, 'cancelled'] } }, select: { value: true } }),
+      this.prisma.fiscal_InvoiceLink.findMany({ where: { contractId, invoice: { companyId, status: 'autorizada' } }, select: { invoice: { select: { id: true, number: true } } } }),
+      this.prisma.service_Order.findFirst({ where: { companyId, contractId, status: { notIn: ['concluida', 'encerrada', 'cancelada'] } }, select: { id: true, number: true, status: true } }),
+      this.prisma.stock_Rental.findMany({ where: { companyId, contractId, status: { in: ['reservada', 'ativa'] } }, select: { id: true, number: true, status: true } }),
+    ]);
+    const received = await this.prisma.financialRecords.count({ where: { contractId, inactiveAt: null, status: { in: PAID } } });
+    const invoiceNumbers = [...new Map(invoices.map((link) => [link.invoice.id, link.invoice.number])).values()].filter((n): n is NonNullable<typeof n> => n !== null && n !== undefined).map(String);
+    return {
+      contract: { id: contractId, number, status },
+      openReceivables: { count: open.length, amount: round2(open.reduce((sum, r) => sum + Number(r.value ?? 0), 0)) },
+      receivedCount: received,
+      authorizedInvoices: invoiceNumbers,
+      serviceOrder: order,
+      rentals,
+    };
+  }
+
+  /**
+   * Cancela a venda dentro da transação de quem chama (a venda já deve estar
+   * travada). Com cancelReceivables, as contas a receber em aberto dela também
+   * são canceladas; devolve os ids delas para acertar as comissões depois.
+   */
+  async cancelInTx(tx: Tx, contractId: number, options: { note: string | null; cancelReceivables: boolean }): Promise<number[]> {
+    await tx.commercial_Contract.update({ where: { id: contractId }, data: { status: 'cancelado', statusNote: options.note } });
+    if (!options.cancelReceivables) return [];
+    const open = await tx.financialRecords.findMany({ where: { contractId, inactiveAt: null, status: { notIn: [...PAID, 'cancelled'] } }, select: { id: true } });
+    if (open.length) await tx.financialRecords.updateMany({ where: { id: { in: open.map((r) => r.id) } }, data: { status: 'cancelled' } });
+    return open.map((r) => r.id);
+  }
+
+  /** Depois de cancelar contas: a comissão prevista delas é cancelada. */
+  async afterCancel(recordIds: number[]) {
+    for (const recordId of recordIds) await this.wallet.syncRecordSafe(recordId);
   }
 
   // ------------------------------------------------------------------ faturamento

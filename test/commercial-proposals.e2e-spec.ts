@@ -304,7 +304,9 @@ describe('Comercial — propostas (e2e)', () => {
     expect(sent).toMatchObject({ status: 'enviada', editable: false });
     expect(sent.sentAt).toBeTruthy();
     await api().put(`/commercial/proposals/${proposal.id}`).set(h).send(sent.draft).expect(409);
-    await api().patch(`/commercial/proposals/inactive/${proposal.id}`).set(h).expect(409);
+    // arquivar não tem trava: sai da lista e volta
+    await api().patch(`/commercial/proposals/inactive/${proposal.id}`).set(h).expect(200);
+    await api().patch(`/commercial/proposals/active/${proposal.id}`).set(h).expect(200);
 
     // revisão: nova versão em rascunho, a anterior fica substituída e some da lista
     const revision = (await api().post(`/commercial/proposals/${proposal.id}/revise`).set(h).expect(201)).body;
@@ -330,7 +332,9 @@ describe('Comercial — propostas (e2e)', () => {
     expect(accepted).toMatchObject({ status: 'aceita', statusNote: 'Aceite por e-mail em 14/11' });
     expect(accepted.decidedAt).toBeTruthy();
     await api().post(`/commercial/proposals/${second.id}/revise`).set(h).expect(409);
-    await status(second.id, 'cancelada').expect(409);
+    // cancelar a aceita é permitido (a situação só avisa): a venda vai junto
+    expect((await status(second.id, 'cancelada').expect(200)).body.status).toBe('cancelada');
+    await status(second.id, 'cancelada').expect(409); // já cancelada
     // a próxima proposta nova continua a sequência, sem pular por causa das revisões
     expect((await criar(company.id, { customerId: customer.id, title: 'Nova' })).number).toBe(`PC-${YEAR}-0002`);
   });

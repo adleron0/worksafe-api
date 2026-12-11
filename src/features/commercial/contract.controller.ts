@@ -53,6 +53,9 @@ export class ContractController {
     return this.contracts.setCustomerOrder(actorOf(req), id, body ?? {}, file);
   }
 
+  @Permissions('list_comercial') @Get(':id/cancel-impact')
+  cancelImpact(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.contracts.cancelImpact(actorOf(req), id); }
+
   @Permissions('update_comercial') @Patch('status/:id')
   status(@Param('id', ParseIntPipe) id: number, @Req() req: Request, @Body() body: Json) { return this.contracts.setStatus(actorOf(req), id, body ?? {}); }
 

@@ -341,7 +341,7 @@ export const WRITE_TOOLS: ToolDefinition[] = [
   {
     name: 'mudar_situacao_proposta',
     title: 'Preparando a mudança da proposta',
-    description: 'Marca uma proposta enviada como aceita ou recusada, ou cancela. O aceite cria a venda e a OS. Precisa da confirmação da pessoa no cartão.',
+    description: 'Marca uma proposta enviada como aceita ou recusada, ou cancela (em qualquer situação; se já foi aceita, a venda é cancelada junto e as contas a receber continuam no financeiro). O aceite cria a venda e a OS. Precisa da confirmação da pessoa no cartão.',
     inputSchema: obj({ propostaId: int('Id da proposta'), situacao: str('Nova situação', { enum: ['aceita', 'recusada', 'cancelada'] }), motivo: str('Motivo (recusa ou cancelamento)') }, ['propostaId', 'situacao']),
     permissions: ['update_comercial'],
     risk: 'sensitive',
@@ -352,7 +352,11 @@ export const WRITE_TOOLS: ToolDefinition[] = [
       const verb = { aceita: 'Marcar como ACEITA', recusada: 'Marcar como recusada', cancelada: 'Cancelar' }[input.situacao as 'aceita'];
       return {
         summary: `${verb} a proposta ${proposalLine(row)} (${brl(row.total)})?`,
-        details: [{ label: 'Cliente', value: row.customer?.name ?? '—' }, { label: 'Situação atual', value: row.status }, ...(input.motivo ? [{ label: 'Motivo', value: text(input.motivo, 300) }] : [])],
+        details: [
+          { label: 'Cliente', value: row.customer?.name ?? '—' }, { label: 'Situação atual', value: row.status },
+          ...(input.situacao === 'cancelada' && row.status === 'aceita' ? [{ label: 'Atenção', value: 'A venda desta proposta também é cancelada. As contas a receber em aberto continuam no financeiro.' }] : []),
+          ...(input.motivo ? [{ label: 'Motivo', value: text(input.motivo, 300) }] : []),
+        ],
         payload: { proposalId: id, status: input.situacao, reason: text(input.motivo, 500) },
       };
     },

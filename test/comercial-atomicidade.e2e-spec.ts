@@ -96,13 +96,14 @@ describe('Comercial — atomicidade, idempotência e "só as minhas" (e2e)', () 
     }
   });
 
-  it('"Registrar aceite" à mão em duas abas cria uma venda só, e cancelar não passa por cima do aceite', async () => {
+  it('"Registrar aceite" à mão em duas abas cria uma venda só, e cancelar depois cancela a venda junto', async () => {
     const { h, sent } = await cenario();
     const results = await Promise.all([1, 2].map(() => api().patch(`/commercial/proposals/status/${sent.id}`).set(h).send({ status: 'aceita' })));
     expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
     expect(await contractsOf(sent.id)).toBe(1);
-    await api().patch(`/commercial/proposals/status/${sent.id}`).set(h).send({ status: 'cancelada' }).expect(409);
-    expect((await testDb().commercial_Proposal.findUniqueOrThrow({ where: { id: sent.id } })).status).toBe('aceita');
+    await api().patch(`/commercial/proposals/status/${sent.id}`).set(h).send({ status: 'cancelada' }).expect(200);
+    expect((await testDb().commercial_Proposal.findUniqueOrThrow({ where: { id: sent.id } })).status).toBe('cancelada');
+    expect((await testDb().commercial_Contract.findFirstOrThrow({ where: { proposalId: sent.id } })).status).toBe('cancelado');
   });
 
   it('proposta enviada não é gravada por baixo (outra aba, desconto da negociação)', async () => {
@@ -147,7 +148,7 @@ describe('Comercial — atomicidade, idempotência e "só as minhas" (e2e)', () 
     expect(fresh.depositRecordId).toBe(deposits[0].id);
   });
 
-  it('cancelar a venda enquanto ela é faturada: ou fatura, ou cancela, nunca título em venda cancelada', async () => {
+  it('cancelar a venda enquanto ela é faturada: o cancelamento sempre passa e nenhum título nasce depois dele', async () => {
     const { h, sent } = await cenario();
     await aceitar(sent).expect(201);
     const list = (await api().get('/commercial/contracts').set(h).expect(200)).body;
@@ -158,8 +159,11 @@ describe('Comercial — atomicidade, idempotência e "só as minhas" (e2e)', () 
     ]);
     const fresh = await testDb().commercial_Contract.findUniqueOrThrow({ where: { id: contract.id } });
     const open = await testDb().financialRecords.count({ where: { contractId: contract.id, inactiveAt: null } });
-    if (fresh.status === 'cancelado') { expect(cancel.status).toBe(200); expect(bill.status).toBe(409); expect(open).toBe(0); }
-    else { expect(bill.status).toBe(201); expect(cancel.status).toBe(409); expect(open).toBe(1); }
+    expect(cancel.status).toBe(200);
+    expect(fresh.status).toBe('cancelado');
+    // faturou antes (título fica, é só aviso) ou chegou depois e foi recusado
+    if (bill.status === 201) expect(open).toBe(1);
+    else { expect(bill.status).toBe(409); expect(open).toBe(0); }
   });
 
   it('"só as minhas": quem não vê todas não mexe na venda de outro vendedor por nenhuma rota', async () => {
