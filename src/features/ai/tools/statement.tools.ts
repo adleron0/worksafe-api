@@ -33,6 +33,32 @@ function candidateText(c: any) {
   return `${head}${who} ${brl(c.value)}${extra}${c.mode === 'vincular' ? ' (já baixada, só marca)' : ''}`;
 }
 
+/** A conferência com o PDF, em poucas palavras para o modelo. */
+function pdfText(draft: any) {
+  const pdf = draft.pdf;
+  if (!pdf) return null;
+  return {
+    situacao: pdf.status, travaOLancamento: pdf.blocks, motivos: pdf.reasons,
+    ...(pdf.source === 'pdf' ? {
+      arquivo: pdf.fileName, linhasAchadasNoPdf: pdf.found, linhasQueNaoEstaoNoPdf: pdf.missing,
+      resumoDoPdf: pdf.summary ? { saldoAnterior: pdf.summary.opening, totalDeCreditos: pdf.summary.credits, totalDeDebitos: pdf.summary.debits, saldoFinal: pdf.summary.closing } : null,
+      somaDasLinhas: pdf.group ? { creditos: pdf.group.credits, debitos: pdf.group.debits, rascunhos: pdf.group.draftIds } : null,
+      naoAchadas: (pdf.missingLines ?? []).slice(0, 15).map((l: any) => ({ linha: l.line, data: l.date, valor: l.amount, historico: l.memo })),
+    } : {}),
+  };
+}
+
+/** O PDF anexado na conversa com o bot (o mais recente, ou o do nome informado). */
+async function attachedPdf(ctx: any, deps: any, fileName?: string) {
+  if (!ctx.conversationId) return null;
+  const messages = await deps.prisma.ai_Message.findMany({ where: { conversationId: ctx.conversationId, role: 'user', conversation: { companyId: ctx.companyId } }, orderBy: { id: 'desc' }, take: 40, select: { content: true } });
+  const pdfs = (messages as any[]).flatMap((m) => (((m.content ?? {}) as any).attachments ?? []) as Array<{ name: string; mediaType: string; key: string }>)
+    .filter((a) => a.mediaType === 'application/pdf' && String(a.key).startsWith(`ai/${ctx.companyId}/${ctx.conversationId}/`));
+  if (!pdfs.length) return null;
+  const wanted = String(fileName ?? '').toLowerCase();
+  return (wanted ? pdfs.find((a) => wanted.includes(a.name.toLowerCase()) || a.name.toLowerCase().includes(wanted)) : null) ?? pdfs[0];
+}
+
 /** Resumo enxuto do rascunho para o modelo: totais, conferência e as linhas que pedem decisão. */
 function summarize(draft: any, maxLines = 50, fromLine = 1) {
   const items: any[] = draft.items ?? [];
@@ -41,6 +67,8 @@ function summarize(draft: any, maxLines = 50, fromLine = 1) {
   return {
     rascunhoId: draft.id, situacao: draft.status, conta: draft.bankAccount?.name, periodo: draft.period,
     conferencia: { saldoInicial: draft.check?.opening, entradas: draft.check?.credits, saidas: draft.check?.debits, saldoFinal: draft.check?.closing, diferenca: draft.check?.difference, confere: draft.check?.ok },
+    conferenciaComPdf: pdfText(draft),
+    podeLancar: draft.canApply,
     saldoDoSistemaNaData: draft.balance?.system,
     totais: { linhas: items.length, jaConciliadas: draft.totals?.reconciled, comPar: draft.totals?.suggested, semPar: draft.totals?.unmatched, possiveisRepeticoes: repeated.length, antesDoSaldoInicial: draft.totals?.beforeStart },
     // o mesmo movimento já entrou por outro extrato (OFX × PDF, releitura): vai como "ignorar" até a pessoa dizer que é outro
@@ -118,7 +146,7 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
   {
     name: 'fin_ler_extrato',
     title: 'Conferindo o extrato',
-    description: 'Registra o extrato bancário que você leu (PDF anexado pela pessoa) como RASCUNHO, sem lançar nada. Mande TODAS as linhas de movimento do período na ordem do extrato (saída com valor negativo, entrada positivo; ignore linhas de saldo do dia), o saldo anterior ao primeiro lançamento e o saldo final. O sistema confere se saldo inicial + linhas = saldo final; se não conferir, releia a página e mande de novo com substituiRascunhoId. Devolve o que já está conciliado, os pares encontrados e as linhas sem par para você sugerir a classificação. Extrato longo: mande em partes de até 200 linhas (por semana ou quinzena), cada parte com o saldo do início e do fim dela.',
+    description: 'Registra o extrato bancário que você leu (PDF anexado pela pessoa) como RASCUNHO, sem lançar nada. Mande TODAS as linhas de movimento do período na ordem do extrato, copiadas do PDF (data e valor exatamente como estão; saída com valor negativo, entrada positivo; ignore linhas de saldo do dia), o saldo anterior ao primeiro lançamento e o saldo final. NUNCA complete, estime ou invente linha: o sistema relê o PDF anexado e confere cada linha pela data e pelo valor, e a soma contra o resumo do banco (Total de Créditos e Total de Débitos); linha que não está no PDF ou soma diferente do resumo travam o lançamento. Se a conferência falhar, releia o PDF e mande de novo com substituiRascunhoId. Devolve a conferência, o que já está conciliado, os pares encontrados e as linhas sem par para você sugerir a classificação. Extrato longo: mande em partes de até 200 linhas (por semana ou quinzena), cada parte com o saldo do início e do fim dela; as partes do mesmo PDF somam juntas contra o resumo.',
     inputSchema: obj({
       contaBancariaId: int('Conta bancária do extrato (veja fin_situacao_inicial)'),
       saldoInicial: num('Saldo anterior ao primeiro lançamento do período'),
@@ -126,6 +154,8 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
       periodoDe: date('Primeiro dia do período do extrato'),
       periodoAte: date('Último dia do período do extrato'),
       arquivo: str('Nome do arquivo lido'),
+      totalCreditos: num('Total de Créditos impresso no resumo do banco (sem sinal), se houver'),
+      totalDebitos: num('Total de Débitos impresso no resumo do banco (sem sinal), se houver'),
       substituiRascunhoId: int('Rascunho anterior deste mesmo extrato que deve ser descartado (releitura)'),
       lancamentos: {
         type: 'array', description: 'Linhas de movimento, na ordem do extrato',
@@ -138,13 +168,16 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
       if (!bankAccountId) throw new ToolRefusal('Informe a conta bancária do extrato');
       const lines = (Array.isArray(input.lancamentos) ? input.lancamentos : []).map((line: any) => ({ date: String(line?.data ?? ''), amount: Number(line?.valor), memo: text(line?.historico, 200) }));
       if (!lines.length) throw new ToolRefusal('Nenhum lançamento lido');
+      // o PDF que a pessoa anexou na conversa: o sistema confere as linhas contra ele
+      const pdf = await attachedPdf(ctx, deps, input.arquivo ? String(input.arquivo) : undefined);
       const replaced = positiveInt(input.substituiRascunhoId);
       if (replaced) await deps.api.call(ctx, 'PATCH', `financial/statement-drafts/${replaced}/discard`).catch(() => undefined);
       const draft = await deps.api.call(ctx, 'POST', 'financial/statement-drafts', {
         body: {
           bankAccountId, openingBalance: input.saldoInicial, closingBalance: input.saldoFinal, lines,
           periodFrom: isDate(input.periodoDe) ? input.periodoDe : undefined, periodTo: isDate(input.periodoAte) ? input.periodoAte : undefined,
-          fileName: input.arquivo ? text(input.arquivo, 200) : undefined, source: ctx.origin === 'mcp' ? 'mcp' : 'pdf', botId: ctx.botId ?? undefined,
+          fileName: input.arquivo ? text(input.arquivo, 200) : (pdf?.name ? text(pdf.name, 200) : undefined), source: ctx.origin === 'mcp' ? 'mcp' : 'pdf', botId: ctx.botId ?? undefined,
+          pdfKey: pdf?.key, pdfName: pdf?.name, totalCredits: input.totalCreditos ?? undefined, totalDebits: input.totalDebitos ?? undefined,
         },
       });
       const out = summarize(draft);
@@ -152,9 +185,19 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
         out.extratosSobrepostos.length ? `Já existe extrato lançado desta conta no mesmo período (${out.extratosSobrepostos.map((o) => o.periodo).join(', ')}): avise a pessoa antes de seguir.` : '',
         out.possiveisRepeticoes.length ? `${out.possiveisRepeticoes.length} linha(s) já entraram por outro extrato e vão como "ignorar"; mostre a lista à pessoa e só mude para criar se ela disser que é outro movimento.` : '',
       ].filter(Boolean).join(' ');
-      return draft.check?.ok
-        ? { ...out, proximoPasso: `${warn ? `${warn} ` : ''}A soma confere. Para cada linha sem par: identifique quem pagou ou recebeu (CNPJ, CPF, chave PIX ou nome no histórico) entre fornecedores, clientes e funcionários, sugira a classificação (fin_sugerir_classificacao_extrato), mostre o resumo à pessoa e prepare o lançamento (fin_lancar_extrato).` }
-        : { ...out, proximoPasso: `A soma NÃO confere (diferença de ${brl(draft.check?.difference)}). Releia o extrato procurando linha faltando, valor trocado ou sinal errado e mande de novo com substituiRascunhoId=${draft.id}. Se persistir, mostre a diferença à pessoa.` };
+      if (!draft.check?.ok) return { ...out, proximoPasso: `A soma NÃO confere (diferença de ${brl(draft.check?.difference)}). Releia o extrato procurando linha faltando, valor trocado ou sinal errado e mande de novo com substituiRascunhoId=${draft.id}. Se persistir, mostre a diferença à pessoa.` };
+      if (draft.pdf?.blocks) {
+        const parts = draft.pdf.source === 'pdf' && draft.pdf.values > 0; // linhas todas no PDF, falta a soma bater (outras partes ou linha esquecida)
+        return {
+          ...out,
+          proximoPasso: draft.pdf.missing
+            ? `A conferência com o PDF NÃO passou: ${draft.pdf.missing} linha(s) não existem no PDF (veja conferenciaComPdf.naoAchadas). Não invente nem complete linhas: releia o PDF e mande só o que está nele, com data e valor exatos, usando substituiRascunhoId=${draft.id}. Se não conseguir, diga à pessoa que não leu o extrato direito e peça o OFX. Não prepare o lançamento.`
+            : parts
+              ? `As linhas estão no PDF, mas a soma ainda não bate com o resumo do banco: ${draft.pdf.reasons.join('; ')}. Se faltam partes do extrato, mande as outras partes; senão releia procurando linha faltando. Não prepare o lançamento até bater.`
+              : `O lançamento está travado: ${draft.pdf.reasons.join('; ')}. Mostre isso à pessoa; não prepare o lançamento.`,
+        };
+      }
+      return { ...out, proximoPasso: `${warn ? `${warn} ` : ''}${draft.pdf?.status === 'confere' ? 'Todas as linhas estão no PDF e a soma bate com o resumo do banco.' : 'A soma confere.'} Para cada linha sem par: identifique quem pagou ou recebeu (CNPJ, CPF, chave PIX ou nome no histórico) entre fornecedores, clientes e funcionários, sugira a classificação (fin_sugerir_classificacao_extrato), mostre o resumo à pessoa e prepare o lançamento (fin_lancar_extrato).` };
     },
   },
   {
@@ -216,6 +259,7 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
       if (!draft.check?.ok) throw new ToolRefusal(`A soma do extrato não confere (diferença de ${brl(draft.check?.difference)}): releia antes de lançar`);
       if (draft.status === 'lancado') throw new ToolRefusal('Este extrato já foi lançado');
       if (draft.status === 'descartado') throw new ToolRefusal('Este extrato foi descartado');
+      if (draft.pdf?.blocks) throw new ToolRefusal(`A conferência com o PDF não passou, então o extrato não pode ser lançado: ${draft.pdf.reasons.join('; ')}`);
       const actions = new Map<string, { n: number; total: number }>();
       let noCategory = 0;
       for (const item of draft.items as any[]) {
@@ -230,6 +274,9 @@ export const STATEMENT_TOOLS: ToolDefinition[] = [
         { label: 'Conta', value: draft.bankAccount?.name ?? '' },
         { label: 'Período', value: `${String(draft.period.from).split('-').reverse().join('/')} a ${String(draft.period.to).split('-').reverse().join('/')}` },
         { label: 'Conferência', value: `${brl(draft.check.opening)} + ${brl(draft.check.credits)} − ${brl(Math.abs(draft.check.debits))} = ${brl(draft.check.closing)} ✓` },
+        draft.pdf?.status === 'confere'
+          ? { label: 'Conferido com o PDF', value: `${draft.pdf.found} linha(s) achadas no PDF; créditos ${brl(draft.pdf.summary?.credits ?? draft.pdf.group?.credits)} e débitos ${brl(draft.pdf.summary?.debits ?? draft.pdf.group?.debits)} batem com o resumo do banco ✓` }
+          : { label: 'Sem PDF', value: 'linhas não conferidas com o PDF (mandadas sem anexo)' },
         ...[...actions.entries()].map(([action, value]) => ({ label: ACTION_LABEL[action] ?? action, value: `${value.n} linha(s), ${brl(value.total)}` })),
       ];
       if (draft.totals?.reconciled) details.push({ label: 'Já conciliadas', value: `${draft.totals.reconciled} (não mexe)` });
