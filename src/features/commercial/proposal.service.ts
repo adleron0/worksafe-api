@@ -972,10 +972,16 @@ export class ProposalService {
     const userName = new Map(users.map((s) => [s.id, s.name]));
     // acompanhamento: próximo retorno marcado e último contato de cada proposta
     const followUps = await this.activities.followUps(actor.companyId, rows.map((row) => row.id));
+    // venda das aceitas: o menu do cartão leva até ela (é a venda que se cancela, não a proposta)
+    const acceptedIds = rows.filter((row) => row.status === 'aceita').map((row) => row.id);
+    const contracts = acceptedIds.length
+      ? await this.prisma.commercial_Contract.findMany({ where: { companyId: actor.companyId, proposalId: { in: acceptedIds } }, select: { id: true, status: true, proposalId: true } })
+      : [];
+    const contractOf = new Map(contracts.map((contract) => [contract.proposalId, { id: contract.id, status: contract.status }]));
     return {
       total,
       rows: rows.map((row) => ({
-        ...row, followUp: followUps.get(row.id) ?? { next: null, pending: 0, lastAt: null }, total: Number(row.total), validUntil: iso(row.validUntil), seller: row.sellerId ? userName.get(row.sellerId) ?? null : null,
+        ...row, followUp: followUps.get(row.id) ?? { next: null, pending: 0, lastAt: null }, contract: contractOf.get(row.id) ?? null, total: Number(row.total), validUntil: iso(row.validUntil), seller: row.sellerId ? userName.get(row.sellerId) ?? null : null,
         createdBy: row.createdByUserId ? userName.get(row.createdByUserId) ?? null : null,
         expired: SENT.includes(row.status) && !!row.validUntil && iso(row.validUntil)! < today(),
       })),
