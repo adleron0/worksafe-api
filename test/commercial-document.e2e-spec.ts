@@ -215,7 +215,10 @@ describe('Comercial — documento, link público e aceite (e2e)', () => {
     const view = (await api().get(pub(key)).expect(200)).body;
     expect(view).toMatchObject({ status: 'aceita', canDecide: false, accepted: { name: 'Maria Souza', role: 'Gerente de Suprimentos' } });
     expect(JSON.stringify(view)).not.toContain('52998224725');
-    await api().post(`/commercial/proposals/${proposal.id}/revise`).set(h).expect(409);
+    // revisar a aceita não tira o aceite: a versão nova nasce ao lado e a venda segue com a aceita
+    const revision = (await api().post(`/commercial/proposals/${proposal.id}/revise`).set(h).expect(201)).body;
+    expect(revision.status).toBe('rascunho');
+    expect((await api().get(`/commercial/proposals/${proposal.id}`).set(h).expect(200)).body.status).toBe('aceita');
   });
 
   it('com e-mail configurado, o aceite exige o código enviado ao contato da proposta', async () => {

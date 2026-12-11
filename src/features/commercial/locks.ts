@@ -23,9 +23,9 @@ export const PROPOSAL_CHANGED = 'A proposta mudou enquanto você mexia nela (out
  * a proposta antes do cliente aceitar podia gravar por cima do aceite.
  */
 export async function claimProposal(
-  tx: Tx, id: number, from: readonly string[], data: Prisma.Commercial_ProposalUncheckedUpdateManyInput, updatedAt?: Date,
+  tx: Tx, id: number, from: readonly string[], data: Prisma.Commercial_ProposalUncheckedUpdateManyInput, updatedAt?: Date, evenArchived = false,
 ): Promise<void> {
-  const where: Prisma.Commercial_ProposalWhereInput = { id, inactiveAt: null, status: { in: from as Prisma.EnumCommercialProposalStatusFilter['in'] } };
+  const where: Prisma.Commercial_ProposalWhereInput = { id, ...(evenArchived ? {} : { inactiveAt: null }), status: { in: from as Prisma.EnumCommercialProposalStatusFilter['in'] } };
   if (updatedAt) where.updatedAt = updatedAt;
   const changed = await tx.commercial_Proposal.updateMany({ where, data });
   if (!changed.count) throw new ConflictException(PROPOSAL_CHANGED);

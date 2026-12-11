@@ -21,7 +21,7 @@ type Body = Record<string, any>;
 type Tx = Prisma.TransactionClient;
 import { proposalsVisibleTo } from './ownership';
 import { claimProposal, lockContract } from './locks';
-import { stageForNew } from './stage.service';
+import { STAGE_PENDING, stageForNew } from './stage.service';
 
 export interface Actor { userId: number; companyId: number; canSeeCosts: boolean; seesAll: boolean }
 
@@ -582,17 +582,21 @@ export class ProposalService {
   }
 
   /** Grava cabeçalho, seções, itens e parcelas de uma vez (substitui os filhos). */
-  private async persist(tx: Tx, companyId: number, id: number, draft: Draft, snapshot: PricingSnapshot, result: ReturnType<ProposalService['calc']>) {
+  private async persist(
+    tx: Tx, companyId: number, id: number, draft: Draft, snapshot: PricingSnapshot, result: ReturnType<ProposalService['calc']>,
+    claim: { from: CommercialProposalStatus[]; data?: Prisma.Commercial_ProposalUncheckedUpdateManyInput; evenArchived?: boolean } = { from: ['rascunho'] },
+  ) {
     const t = result.totals;
     const { sections, installments, images, schedule, rental, measurement, ...header } = draft;
-    // só rascunho é gravado: se, no meio do caminho, a proposta foi enviada ou aceita, nada muda
-    await claimProposal(tx, id, ['rascunho'], {
+    // grava só se a situação continua a que foi lida: se, no meio do caminho, outra pessoa enviou ou aceitou, nada muda
+    await claimProposal(tx, id, claim.from, {
+      ...(claim.data ?? {}),
       ...header, rental: rental ? (rental as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
       measurement: measurement ? (measurement as unknown as Prisma.InputJsonValue) : Prisma.JsonNull, images: images as unknown as Prisma.InputJsonValue, schedule: schedule as unknown as Prisma.InputJsonValue, validUntil: header.validUntil ? asDate(header.validUntil) : null, referenceDate: asDate(header.referenceDate),
       snapshot: snapshot as unknown as Prisma.InputJsonValue,
       totalCost: round2(t.cost), totalSuggested: round2(t.suggested), totalNet: round2(t.net), totalTax: round2(t.tax), total: round2(t.total),
       profit: round2(t.profit), commission: round2(t.commission),
-    });
+    }, undefined, claim.evenArchived);
     await tx.commercial_ProposalSection.deleteMany({ where: { proposalId: id } });
     await tx.commercial_ProposalInstallment.deleteMany({ where: { proposalId: id } });
     for (const [s, section] of sections.entries()) {
@@ -632,7 +636,8 @@ export class ProposalService {
       where: { companyId: row.companyId, OR: [{ id: rootId }, { rootId }] }, orderBy: { revision: 'asc' },
       select: { id: true, number: true, revision: true, status: true, total: true, createdAt: true },
     });
-    const editable = row.status === 'rascunho' && !row.inactiveAt;
+    // sem trava: toda versão em uso é editável (a tela avisa o que salvar implica)
+    const editable = row.status !== 'substituida';
     return {
       id: row.id, number: row.number, revision: row.revision, rootId: row.rootId, status: row.status, inactiveAt: row.inactiveAt,
       expired: SENT.includes(row.status) && !!row.validUntil && iso(row.validUntil)! < today(),
@@ -1056,8 +1061,7 @@ export class ProposalService {
 
   async update(actor: Actor, id: number, body: Body) {
     const existing = await this.byId(actor, id);
-    if (existing.inactiveAt) throw new ConflictException('Proposta inativa');
-    if (existing.status !== 'rascunho') throw new ConflictException('Só rascunho pode ser editado. Para mudar uma proposta enviada, crie uma revisão.');
+    if (existing.status === 'substituida') throw new ConflictException(`A ${existing.number} foi substituída por uma revisão: edite a versão mais nova`);
     const snapshot = await this.snapshotFor(actor, body, existing);
     const draft = this.parse(body, actor, snapshot, existing);
     // trocou o vendedor sem informar a comissão: vale a do novo vendedor (ou o padrão)
@@ -1065,7 +1069,14 @@ export class ProposalService {
     await this.assertRefs(actor.companyId, draft);
     await this.fill(actor.companyId, draft, snapshot);
     const result = this.calc(draft, snapshot);
-    await this.prisma.$transaction((tx) => this.persist(tx, actor.companyId, id, draft, snapshot, result));
+    // sem trava: edita em qualquer situação. Já enviada (ou encerrada sem venda) volta a rascunho: o cliente
+    // não aceita um documento diferente do que está gravado, e vê a mudança quando for enviada de novo (mesmo link).
+    // Aceita continua aceita: a venda já tem o documento e as parcelas do aceite e não muda.
+    const reopen = !['rascunho', 'aceita'].includes(existing.status);
+    await this.prisma.$transaction(async (tx) => {
+      await this.persist(tx, actor.companyId, id, draft, snapshot, result, { from: [existing.status], evenArchived: true, ...(reopen ? { data: { status: 'rascunho', statusNote: null, decidedAt: null } } : {}) });
+      if (reopen) await this.documents.event(existing, 'reaberta', { userId: actor.userId || null, note: `Editada quando estava ${existing.status}: voltou a rascunho` }, tx);
+    });
     return this.get(actor, id);
   }
 
@@ -1094,9 +1105,11 @@ export class ProposalService {
         const revision = (last._max.revision ?? 0) + 1;
         const root = rootId === revisionOf.id ? revisionOf : await tx.commercial_Proposal.findUniqueOrThrow({ where: { id: rootId } });
         numbering = { year: root.year, sequence: root.sequence, number: `${root.number}-R${revision}`, revision, rootId };
-        // só substitui se ela ainda puder ser revisada: se o cliente aceitou nesse meio-tempo, a revisão não nasce
-        await claimProposal(tx, revisionOf.id, revisableFrom, { status: 'substituida' });
-        await this.documents.event(revisionOf, 'revisada', { userId: actor.userId || null, note: `Substituída por ${numbering.number}` }, tx);
+        // só substitui se ela ainda estiver como foi lida: se o cliente aceitou nesse meio-tempo, a revisão não nasce.
+        // A aceita não é substituída (a venda continua ligada a ela): só ganha a versão nova ao lado.
+        if (revisionOf.status === 'aceita') await claimProposal(tx, revisionOf.id, ['aceita'], { updatedAt: new Date() }, undefined, true);
+        else await claimProposal(tx, revisionOf.id, revisableFrom, { status: 'substituida' }, undefined, true);
+        await this.documents.event(revisionOf, 'revisada', { userId: actor.userId || null, note: revisionOf.status === 'aceita' ? `Nova versão ${numbering.number}` : `Substituída por ${numbering.number}` }, tx);
       } else {
         numbering = await this.nextNumber(tx, actor.companyId);
       }
@@ -1162,40 +1175,69 @@ export class ProposalService {
   /** Proposta enviada não é editada: nasce uma revisão em rascunho e a anterior fica como substituída. */
   async revise(actor: Actor, id: number) {
     const source = await this.byId(actor, id);
-    if (source.inactiveAt) throw new ConflictException('Proposta inativa');
-    if (![...SENT, 'recusada', 'expirada'].includes(source.status)) {
-      throw new ConflictException(source.status === 'rascunho' ? 'Esta proposta ainda é um rascunho: edite direto' : 'Esta proposta não pode mais ser revisada');
+    // sem trava: revisa em qualquer situação (só a versão já substituída aponta para a mais nova)
+    if (source.status === 'substituida') throw new ConflictException(`A ${source.number} já foi substituída por uma revisão: revise a versão mais nova`);
+    // aceita continua aceita (a venda segue com ela): a revisão nasce ao lado, como nova versão
+    return this.get(actor, await this.copy(actor, source, source, undefined, [source.status]));
+  }
+
+  /**
+   * O que a mudança de situação implica. Nada disso impede: quem tem a
+   * permissão decide. A API só pede a confirmação (force) quando há aviso.
+   */
+  async statusWarnings(actor: Actor, id: number, target: string) {
+    return this.warningsFor(await this.byId(actor, id), target as CommercialProposalStatus);
+  }
+
+  private async warningsFor(row: ProposalRow, target: CommercialProposalStatus): Promise<string[]> {
+    const warnings: string[] = [];
+    if (target === 'enviada' || target === 'aceita') {
+      if (target === 'aceita' && !row.frozenHtml) warnings.push('A proposta ainda não foi enviada ao cliente: o documento é montado agora e fica como o aceito.');
+      if (target === 'aceita' && row.frozenHtml && row.status === 'rascunho') warnings.push('A proposta mudou depois do último envio: o documento é montado de novo e fica como o aceito.');
+      if (row.validUntil && iso(row.validUntil)! < today()) warnings.push('A validade da proposta já venceu.');
+      if (!row.items.length) warnings.push('A proposta não tem itens.');
+      if (!(Number(row.total) > 0)) warnings.push('O total da proposta está zerado.');
+      if (row.stageApproval === STAGE_PENDING) warnings.push('A etapa do funil ainda aguarda aprovação.');
+      const plan = row.kind === 'servico' ? parsePlan(row.measurement, row.schedule) : null;
+      // locação é cobrada por medição (período a período): não tem parcelas
+      if (row.kind === 'locacao') {
+        if (!row.items.some((item) => item.type === 'locacao_cliente' && item.stockItemId)) warnings.push('Nenhum equipamento do estoque na proposta.');
+      } else if (plan) {
+        const problem = planProblem(plan);
+        if (problem) warnings.push(`${problem}.`.replace(/\.\.$/, '.'));
+      } else if (!row.installments.length) warnings.push('As condições de pagamento não foram definidas.');
+      const problem = row.kind !== 'locacao' && !plan && row.installments.length ? installmentsProblem(Number(row.total), row.installments.map((inst) => ({
+        percent: inst.percent === null ? null : Number(inst.percent), amount: inst.amount === null ? null : Number(inst.amount),
+        dueRule: inst.dueRule, workPercent: inst.workPercent === null ? null : Number(inst.workPercent),
+      }))) : null;
+      if (problem) warnings.push(`${problem}.`.replace(/\.\.$/, '.'));
     }
-    return this.get(actor, await this.copy(actor, source, source));
+    if (target === 'aceita') {
+      if (['recusada', 'expirada', 'cancelada'].includes(row.status)) warnings.push(`A proposta estava ${row.status}.`);
+      const old = await this.prisma.commercial_Contract.findUnique({ where: { proposalId: row.id }, select: { number: true, status: true } });
+      if (old?.status === 'cancelado') warnings.push(`A venda ${old.number}, cancelada antes, é reaberta como estava.`);
+    }
+    if (target === 'enviada' && row.status === 'visualizada') warnings.push('O cliente já abriu esta proposta: o link continua o mesmo e passa a mostrar o documento novo.');
+    if (target !== 'aceita' && row.status === 'aceita') {
+      const sale = await this.prisma.commercial_Contract.findUnique({ where: { proposalId: row.id }, select: { number: true, status: true } });
+      if (sale && sale.status !== 'cancelado') warnings.push(`A proposta já foi aceita: a venda ${sale.number} é cancelada junto.`);
+    }
+    if (target === 'recusada' && row.status === 'rascunho') warnings.push('A proposta ainda não foi enviada ao cliente.');
+    return warnings;
   }
 
   async setStatus(actor: Actor, id: number, body: Body) {
     const row = await this.byId(actor, id);
     const target = String(body.status) as CommercialProposalStatus;
-    if (row.inactiveAt && target !== 'cancelada') throw new ConflictException('Proposta arquivada: traga de volta à lista antes');
-    // cancelar não tem trava: quem tem a permissão cancela em qualquer situação (aceita leva a venda junto)
-    const allowed: Partial<Record<CommercialProposalStatus, CommercialProposalStatus[]>> = {
-      enviada: ['rascunho'], aceita: SENT, recusada: SENT, cancelada: ['rascunho', ...SENT, 'aceita', 'recusada', 'expirada', 'substituida'],
-    };
-    if (!allowed[target]) throw new BadRequestException('Situação inválida');
-    if (!allowed[target]!.includes(row.status)) throw new ConflictException(`Uma proposta ${row.status} não pode passar para ${target}`);
-    if (target === 'enviada') {
-      if (row.validUntil && iso(row.validUntil)! < today()) throw new BadRequestException('A validade da proposta já venceu: ajuste a data antes de enviar');
-      if (!row.items.length) throw new BadRequestException('Adicione ao menos um item antes de enviar');
-      if (!(Number(row.total) > 0)) throw new BadRequestException('O total da proposta está zerado');
-      const plan = row.kind === 'servico' ? parsePlan(row.measurement, row.schedule) : null;
-      // locação é cobrada por medição (período a período): não tem parcelas
-      if (row.kind === 'locacao') {
-        if (!row.items.some((item) => item.type === 'locacao_cliente' && item.stockItemId)) throw new BadRequestException('Adicione ao menos um equipamento do estoque antes de enviar');
-      } else if (plan) {
-        const problem = planProblem(plan);
-        if (problem) throw new BadRequestException(problem);
-      } else if (!row.installments.length) throw new BadRequestException('Defina as condições de pagamento antes de enviar');
-      const problem = row.kind !== 'locacao' && !plan ? installmentsProblem(Number(row.total), row.installments.map((inst) => ({
-        percent: inst.percent === null ? null : Number(inst.percent), amount: inst.amount === null ? null : Number(inst.amount),
-        dueRule: inst.dueRule, workPercent: inst.workPercent === null ? null : Number(inst.workPercent),
-      }))) : null;
-      if (problem) throw new BadRequestException(problem);
+    // sem trava por situação: quem tem a permissão muda para qualquer uma (a situação só avisa)
+    if (!['enviada', 'aceita', 'recusada', 'cancelada'].includes(target)) throw new BadRequestException('Situação inválida');
+    if (row.status === target) throw new ConflictException(`A ${row.number} já está ${target}`);
+    if (row.status === 'substituida') throw new ConflictException(`A ${row.number} foi substituída por uma revisão: mude a versão mais nova`);
+    const from = (['rascunho', 'enviada', 'visualizada', 'aceita', 'recusada', 'expirada', 'cancelada'] as CommercialProposalStatus[]).filter((status) => status !== target);
+    // o cancelamento já mostra o que fica pendurado na própria janela: não pede de novo
+    const warnings = target === 'cancelada' ? [] : await this.warningsFor(row, target);
+    if (warnings.length && !(body.force === true || body.force === 'true')) {
+      throw new ConflictException({ message: `Confira antes: ${warnings.join(' ')}`, warnings, needsConfirm: true });
     }
     // "Enviar por e-mail": o link segue para o e-mail do contato DESTA proposta, exatamente como está nela.
     const notify = target === 'enviada' && (body.notify === true || body.notify === 'true');
@@ -1204,26 +1246,28 @@ export class ProposalService {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(row.contactEmail ?? '')) throw new BadRequestException('Informe o e-mail do contato do cliente (passo Proposta, em Mais opções) antes de enviar por e-mail');
     }
     // Ao enviar, o documento é montado e congelado: é ele (e o hash dele) que o cliente lê e aceita.
+    // Aceite à mão de quem nunca foi enviada (ou mudou depois do envio): o documento é montado agora e é ele que fica como o aceito.
     let frozen: { frozenHtml: string; frozenHash: string; publicKey: string; documentBody: string; termIds: number[]; itemsMode: string; templateId: number | null } | null = null;
-    if (target === 'enviada') {
+    if (target === 'enviada' || (target === 'aceita' && (!row.frozenHtml || row.status === 'rascunho'))) {
       const draft = this.draftOf(row);
       const sentAt = new Date();
       const { html, source } = await this.renderFor(actor.companyId, row.number, sentAt, draft, this.calc(draft, row.snapshot as unknown as PricingSnapshot));
-      frozen = { frozenHtml: html, frozenHash: sha256(html), publicKey: this.documents.newKey(), documentBody: source.body, termIds: source.termIds, itemsMode: source.itemsMode, templateId: source.templateId };
+      // reenvio mantém o link que o cliente já tem
+      frozen = { frozenHtml: html, frozenHash: sha256(html), publicKey: row.publicKey ?? this.documents.newKey(), documentBody: source.body, termIds: source.termIds, itemsMode: source.itemsMode, templateId: source.templateId };
     }
     const note = clean(body.note, 500) || null;
-    // a venda que nasceu do aceite é cancelada junto (as contas em aberto só se o usuário pedir)
-    const sale = target === 'cancelada'
+    // saindo de aceita, a venda que nasceu do aceite é cancelada junto (as contas em aberto só se o usuário pedir)
+    const sale = row.status === 'aceita'
       ? await this.prisma.commercial_Contract.findFirst({ where: { companyId: actor.companyId, proposalId: id, status: { not: 'cancelado' } }, select: { id: true } })
       : null;
     let cancelledRecords: number[] = [];
     await this.prisma.$transaction(async (tx) => {
       // muda só se continuar como foi lida; ao enviar, também só se ninguém salvou depois (o documento congelado é o que está gravado)
-      await claimProposal(tx, id, allowed[target]!, {
+      await claimProposal(tx, id, from, {
         status: target, statusNote: note,
-        ...(frozen ? { ...frozen, sentAt: new Date() } : {}),
-        ...(target === 'aceita' || target === 'recusada' ? { decidedAt: new Date() } : {}),
-      }, target === 'enviada' ? row.updatedAt : undefined);
+        ...(frozen ? { ...frozen, ...(target === 'enviada' ? { sentAt: new Date(), viewedAt: null } : {}) } : {}),
+        decidedAt: target === 'aceita' || target === 'recusada' ? new Date() : target === 'enviada' ? null : undefined,
+      }, frozen ? row.updatedAt : undefined, true);
       await this.documents.event(row, target, { userId: actor.userId || null, note, documentHash: frozen?.frozenHash ?? row.frozenHash }, tx);
       // aceite registrado à mão também vira contrato
       if (target === 'aceita') {
@@ -1233,6 +1277,8 @@ export class ProposalService {
           ...(body.customerOrderDate !== undefined ? { date: body.customerOrderDate } : {}),
         });
         await this.contracts.createFromProposal(tx, id, { manual: true, userId: actor.userId || null, note, at: new Date().toISOString() }, order);
+        // aceita de novo depois de cancelada: a venda de antes volta a valer
+        await tx.commercial_Contract.updateMany({ where: { proposalId: id, status: 'cancelado' }, data: { status: 'vigente', statusNote: note } });
       }
       if (sale) {
         await lockContract(tx, sale.id);

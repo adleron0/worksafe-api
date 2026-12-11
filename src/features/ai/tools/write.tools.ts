@@ -304,7 +304,7 @@ export const WRITE_TOOLS: ToolDefinition[] = [
   {
     name: 'enviar_proposta',
     title: 'Preparando o envio da proposta',
-    description: 'Envia uma proposta ao cliente: muda para "enviada" (gera o link público) e manda o link por e-mail para o contato CADASTRADO na proposta. Nunca envia para outro endereço. Precisa da confirmação da pessoa no cartão.',
+    description: 'Envia uma proposta ao cliente (de qualquer situação; o que estiver faltando aparece como aviso no cartão): muda para "enviada" (gera o link público, ou reaproveita o que o cliente já tem) e manda o link por e-mail para o contato CADASTRADO na proposta. Nunca envia para outro endereço. Precisa da confirmação da pessoa no cartão.',
     inputSchema: obj({ propostaId: int('Id da proposta'), mensagem: str('Mensagem curta para o e-mail (opcional)') }, ['propostaId']),
     permissions: ['update_comercial'],
     risk: 'sensitive',
@@ -312,23 +312,29 @@ export const WRITE_TOOLS: ToolDefinition[] = [
       const id = positiveInt(input.propostaId);
       if (!id) throw new ToolRefusal('Informe o id da proposta');
       const row: any = await asRefusal(() => deps.proposals.get(proposalActor(ctx), id));
-      if (!['rascunho', 'enviada', 'visualizada'].includes(row.status)) throw new ToolRefusal(`A proposta está ${row.status}: não dá para enviar`);
+      if (row.status === 'substituida') throw new ToolRefusal('Esta versão foi substituída por uma revisão: envie a versão mais nova');
       const email = row.contactEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(row.contactEmail) ? row.contactEmail : null;
+      // sem trava: envia de qualquer situação; o que antes barrava aparece como aviso no cartão
+      const needsSend = !['enviada', 'visualizada'].includes(row.status);
+      const warnings = needsSend ? await deps.proposals.statusWarnings(proposalActor(ctx), id, 'enviada') : [];
       const details = [
         { label: 'Cliente', value: row.customer?.name ?? '—' },
         { label: 'Total', value: brl(row.total) },
+        ...(needsSend && row.status !== 'rascunho' ? [{ label: 'Situação atual', value: row.status }] : []),
+        ...warnings.map((warning) => ({ label: 'Atenção', value: warning })),
         { label: 'E-mail', value: email ?? 'sem e-mail de contato: só o link será gerado' },
         // o texto vai no e-mail ao cliente: a pessoa precisa ver o que confirma (injeção tipo "pague no PIX X")
         ...(email && text(input.mensagem, 1000) ? [{ label: 'Mensagem no e-mail', value: text(input.mensagem, 1000) }] : []),
       ];
       return {
         summary: `Enviar a proposta ${proposalLine(row)} (${brl(row.total)})${email ? ` para ${email}` : ''}?`,
-        details, payload: { proposalId: id, email, message: text(input.mensagem, 1000), wasDraft: row.status === 'rascunho' },
+        details, payload: { proposalId: id, email, message: text(input.mensagem, 1000), wasDraft: needsSend },
       };
     },
     execute: async (ctx, payload, deps) => {
       const actor = proposalActor(ctx);
-      if (payload.wasDraft) await asRefusal(() => deps.proposals.setStatus(actor, payload.proposalId, { status: 'enviada' }));
+      // a pessoa confirmou no cartão, já com os avisos à vista
+      if (payload.wasDraft) await asRefusal(() => deps.proposals.setStatus(actor, payload.proposalId, { status: 'enviada', force: true }));
       let emailed = false;
       if (payload.email) {
         await asRefusal(() => deps.proposals.sendEmail(actor, payload.proposalId, { to: payload.email, message: payload.message }));
@@ -341,7 +347,7 @@ export const WRITE_TOOLS: ToolDefinition[] = [
   {
     name: 'mudar_situacao_proposta',
     title: 'Preparando a mudança da proposta',
-    description: 'Marca uma proposta enviada como aceita ou recusada, ou cancela (em qualquer situação; se já foi aceita, a venda é cancelada junto e as contas a receber continuam no financeiro). O aceite cria a venda e a OS. Precisa da confirmação da pessoa no cartão.',
+    description: 'Marca uma proposta como aceita ou recusada, ou cancela, em qualquer situação (o que a mudança implica aparece como aviso no cartão; se já foi aceita, a venda é cancelada junto e as contas a receber continuam no financeiro). O aceite cria a venda e a OS. Precisa da confirmação da pessoa no cartão.',
     inputSchema: obj({ propostaId: int('Id da proposta'), situacao: str('Nova situação', { enum: ['aceita', 'recusada', 'cancelada'] }), motivo: str('Motivo (recusa ou cancelamento)') }, ['propostaId', 'situacao']),
     permissions: ['update_comercial'],
     risk: 'sensitive',
@@ -350,18 +356,21 @@ export const WRITE_TOOLS: ToolDefinition[] = [
       if (!id || !['aceita', 'recusada', 'cancelada'].includes(input.situacao)) throw new ToolRefusal('Informe a proposta e a nova situação (aceita, recusada ou cancelada)');
       const row: any = await asRefusal(() => deps.proposals.get(proposalActor(ctx), id));
       const verb = { aceita: 'Marcar como ACEITA', recusada: 'Marcar como recusada', cancelada: 'Cancelar' }[input.situacao as 'aceita'];
+      // sem trava por situação: o que a mudança implica aparece no cartão, e a confirmação da pessoa vale como "fazer mesmo assim"
+      const warnings = input.situacao === 'cancelada' ? [] : await asRefusal(() => deps.proposals.statusWarnings(proposalActor(ctx), id, input.situacao));
       return {
         summary: `${verb} a proposta ${proposalLine(row)} (${brl(row.total)})?`,
         details: [
           { label: 'Cliente', value: row.customer?.name ?? '—' }, { label: 'Situação atual', value: row.status },
           ...(input.situacao === 'cancelada' && row.status === 'aceita' ? [{ label: 'Atenção', value: 'A venda desta proposta também é cancelada. As contas a receber em aberto continuam no financeiro.' }] : []),
+          ...warnings.map((warning: string) => ({ label: 'Atenção', value: warning })),
           ...(input.motivo ? [{ label: 'Motivo', value: text(input.motivo, 300) }] : []),
         ],
         payload: { proposalId: id, status: input.situacao, reason: text(input.motivo, 500) },
       };
     },
     execute: async (ctx, payload, deps) => {
-      await asRefusal(() => deps.proposals.setStatus(proposalActor(ctx), payload.proposalId, { status: payload.status, reason: payload.reason, note: payload.reason }));
+      await asRefusal(() => deps.proposals.setStatus(proposalActor(ctx), payload.proposalId, { status: payload.status, reason: payload.reason, note: payload.reason, force: true }));
       const row: any = await deps.proposals.get(proposalActor(ctx), payload.proposalId);
       return { message: `Proposta ${row.number} agora está ${row.status}.`, link: `/comercial/propostas/${row.id}` };
     },

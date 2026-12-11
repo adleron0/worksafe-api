@@ -562,7 +562,8 @@ export class DocumentService {
       row.sellerId ? this.prisma.user.findUnique({ where: { id: row.sellerId }, select: { name: true } }) : null,
     ]);
     const open = row.status === 'visualizada';
-    const showContent = row.status !== 'substituida' && row.status !== 'cancelada';
+    // rascunho com link: foi editada depois do envio; o cliente vê de novo quando for reenviada
+    const showContent = row.status !== 'substituida' && row.status !== 'cancelada' && row.status !== 'rascunho';
     const attachments = showContent ? await this.files.clientFiles(row.companyId, await this.familyIds(row)) : [];
     const accepted = row.status === 'aceita'
       ? await this.prisma.commercial_ProposalEvent.findFirst({ where: { proposalId: row.id, type: 'aceita' }, orderBy: { id: 'desc' }, select: { name: true, role: true, createdAt: true } })

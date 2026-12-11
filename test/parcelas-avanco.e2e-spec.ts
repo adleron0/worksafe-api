@@ -109,9 +109,9 @@ describe('Parcelas por avanço da obra (e2e)', () => {
     // marcos fora de ordem (ou zerados) aparecem no cálculo e impedem o envio
     const wrong = (await api().put(`/commercial/proposals/${created.id}`).set(h).send({ ...created.draft, installments: [series[0], { ...series[1], workPercent: 80 }, { ...series[2], workPercent: 60 }] }).expect(200)).body;
     expect(wrong.calc.installmentsProblem).toContain('precisam crescer');
-    await api().patch(`/commercial/proposals/status/${created.id}`).set(h).send({ status: 'enviada' }).expect(400);
+    await api().patch(`/commercial/proposals/status/${created.id}`).set(h).send({ status: 'enviada' }).expect(409); // só aviso: pede confirmação
     await api().put(`/commercial/proposals/${created.id}`).set(h).send({ ...created.draft, installments: [series[0], { ...series[1], workPercent: 0 }, series[2]] }).expect(200);
-    await api().patch(`/commercial/proposals/status/${created.id}`).set(h).send({ status: 'enviada' }).expect(400);
+    await api().patch(`/commercial/proposals/status/${created.id}`).set(h).send({ status: 'enviada' }).expect(409); // só aviso: pede confirmação
     await api().put(`/commercial/proposals/${created.id}`).set(h).send({ ...created.draft, installments: series }).expect(200);
 
     // o documento diz o marco e a caução

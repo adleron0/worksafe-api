@@ -111,9 +111,9 @@ describe('Medição de obra — boletim de medição (e2e)', () => {
     // a mobilização é a frente 1 (medição inicial), as outras dividem o resto
     expect(created.calc.measurementPlan).toMatchObject({ problem: null, mobilization: { value: mob }, fronts: [{ id: 1, value: mob, mobilization: true }, { id: 2, value: half }, { id: 3, value: r2(T - mob - half) }] });
 
-    // pesos que não fecham 100% não deixam enviar
+    // pesos que não fecham 100% viram aviso no envio (pede confirmação)
     await api().put(`/commercial/proposals/${created.id}`).set(h).send({ ...created.draft, measurement: { ...created.draft.measurement, fronts: [{ title: 'Jateamento', step: 0, weight: 0.4 }, { title: 'Pintura', step: 1, weight: 0.5, rule: 'conclusao' }] } }).expect(200);
-    await api().patch(`/commercial/proposals/status/${created.id}`).set(h).send({ status: 'enviada' }).expect(400);
+    expect((await api().patch(`/commercial/proposals/status/${created.id}`).set(h).send({ status: 'enviada' }).expect(409)).body.needsConfirm).toBe(true);
     await api().put(`/commercial/proposals/${created.id}`).set(h).send({ ...created.draft, measurement: { ...created.draft.measurement, fronts: [{ title: 'Jateamento', step: 0, weight: 0.5 }, { title: 'Pintura', step: 1, weight: 0.5, rule: 'conclusao' }] } }).expect(200);
     // o documento troca as parcelas pelas condições da medição
     const doc = (await api().post(`/commercial/proposals/${created.id}/document-preview`).set(h).send({}).expect(201)).body;

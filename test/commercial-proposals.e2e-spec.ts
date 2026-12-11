@@ -289,21 +289,23 @@ describe('Comercial — propostas (e2e)', () => {
     const proposal = await criar(company.id, exemplo(customer.id, pro('Alpinista N1')));
     const status = (id: number, target: string, note?: string) => api().patch(`/commercial/proposals/status/${id}`).set(h).send({ status: target, note });
 
-    // sem parcelas não envia; parcelas que não fecham também não
-    await status(proposal.id, 'enviada').expect(400);
+    // sem parcelas, ou com parcelas que não fecham, o envio pede confirmação (é só aviso)
+    const noPlan = (await status(proposal.id, 'enviada').expect(409)).body;
+    expect(noPlan).toMatchObject({ needsConfirm: true });
+    expect(noPlan.warnings.join(' ')).toContain('condições de pagamento');
     const half = { percent: 0.5, dueRule: 'dias_apos_nf', dueDays: 28 };
     await api().put(`/commercial/proposals/${proposal.id}`).set(h).send({ ...proposal.draft, installments: [half] }).expect(200);
-    await status(proposal.id, 'enviada').expect(400);
+    expect((await status(proposal.id, 'enviada').expect(409)).body.needsConfirm).toBe(true);
     const withPlan = (await api().put(`/commercial/proposals/${proposal.id}`).set(h)
       .send({ ...proposal.draft, installments: [{ ...half, description: 'Entrada' }, { amount: 10294.55, dueRule: 'data_fixa', dueDate: '2027-03-10' }] }).expect(200)).body;
     expect(withPlan.calc.installments.map((i: any) => i.value)).toEqual([10294.56, 10294.55]);
     expect(withPlan.calc.installmentsDiff).toBe(0);
 
-    await status(proposal.id, 'aceita').expect(409); // rascunho não pula para aceita
+    expect((await status(proposal.id, 'aceita').expect(409)).body.needsConfirm).toBe(true); // aceitar rascunho só pede confirmação
     const sent = (await status(proposal.id, 'enviada').expect(200)).body;
-    expect(sent).toMatchObject({ status: 'enviada', editable: false });
+    // enviada continua editável (sem trava): salvar a faz voltar a rascunho (ver comercial-atomicidade)
+    expect(sent).toMatchObject({ status: 'enviada', editable: true });
     expect(sent.sentAt).toBeTruthy();
-    await api().put(`/commercial/proposals/${proposal.id}`).set(h).send(sent.draft).expect(409);
     // arquivar não tem trava: sai da lista e volta
     await api().patch(`/commercial/proposals/inactive/${proposal.id}`).set(h).expect(200);
     await api().patch(`/commercial/proposals/active/${proposal.id}`).set(h).expect(200);
@@ -331,7 +333,8 @@ describe('Comercial — propostas (e2e)', () => {
     const accepted = (await status(second.id, 'aceita', 'Aceite por e-mail em 14/11').expect(200)).body;
     expect(accepted).toMatchObject({ status: 'aceita', statusNote: 'Aceite por e-mail em 14/11' });
     expect(accepted.decidedAt).toBeTruthy();
-    await api().post(`/commercial/proposals/${second.id}/revise`).set(h).expect(409);
+    // revisar a aceita é permitido: a versão nova nasce ao lado e a aceita continua aceita
+    await api().post(`/commercial/proposals/${second.id}/revise`).set(h).expect(201);
     // cancelar a aceita é permitido (a situação só avisa): a venda vai junto
     expect((await status(second.id, 'cancelada').expect(200)).body.status).toBe('cancelada');
     await status(second.id, 'cancelada').expect(409); // já cancelada
@@ -354,7 +357,8 @@ describe('Comercial — propostas (e2e)', () => {
     expect((await api().get('/commercial/proposals').set(h)).body.rows.map((r: any) => r.id)).toEqual([proposal.id]);
     expect((await api().get('/commercial/proposals?inactive=true').set(h)).body.rows).toHaveLength(2);
     await api().patch(`/commercial/proposals/active/${copy.id}`).set(h).expect(200);
-    await api().patch(`/commercial/proposals/status/${copy.id}`).set(h).send({ status: 'enviada' }).expect(409);
+    // cancelada pode ser enviada de novo (sem trava)
+    expect((await api().patch(`/commercial/proposals/status/${copy.id}`).set(h).send({ status: 'enviada' }).expect(200)).body.status).toBe('enviada');
     await api().patch(`/commercial/proposals/status/${proposal.id}`).set(h).send({ status: 'inventada' }).expect(400);
   });
 
@@ -363,8 +367,8 @@ describe('Comercial — propostas (e2e)', () => {
     const h = auth(company.id);
     const beta = await makeCustomer(company.id, 'Beta Engenharia');
     const a = await criar(company.id, exemplo(customer.id, pro('Alpinista N1'), { installments: [{ percent: 1, dueRule: 'dias_apos_nf', dueDays: 30 }], validUntil: '2020-01-01' }));
-    // validade vencida não envia; com a data ajustada, sim
-    await api().patch(`/commercial/proposals/status/${a.id}`).set(h).send({ status: 'enviada' }).expect(400);
+    // validade vencida só avisa (pede confirmação); com a data ajustada, envia direto
+    expect((await api().patch(`/commercial/proposals/status/${a.id}`).set(h).send({ status: 'enviada' }).expect(409)).body.warnings).toContain('A validade da proposta já venceu.');
     await api().put(`/commercial/proposals/${a.id}`).set(h).send({ ...a.draft, validUntil: '2099-12-31' }).expect(200);
     await criar(company.id, { kind: 'treinamento', customerId: beta.id, title: 'NR-35 para a equipe' });
     await api().patch(`/commercial/proposals/status/${a.id}`).set(h).send({ status: 'enviada' }).expect(200);

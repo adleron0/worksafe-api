@@ -106,12 +106,40 @@ describe('Comercial — atomicidade, idempotência e "só as minhas" (e2e)', () 
     expect((await testDb().commercial_Contract.findFirstOrThrow({ where: { proposalId: sent.id } })).status).toBe('cancelado');
   });
 
-  it('proposta enviada não é gravada por baixo (outra aba, desconto da negociação)', async () => {
+  it('sem travas: aceite à mão de rascunho (com confirmação), recusar a aceita cancela a venda, aceitar de novo reabre a mesma', async () => {
     const { h, proposal } = await cenario();
-    // enviada: a gravação por baixo (desconto da negociação, outra aba) é recusada
-    await api().put(`/commercial/proposals/${proposal.id}`).set(h).send({ title: 'Outro título' }).expect(409);
-    const stored = await testDb().commercial_Proposal.findUniqueOrThrow({ where: { id: proposal.id } });
-    expect(stored.title).toBe('Jateamento de estrutura');
+    const draft = (await api().post(`/commercial/proposals/${proposal.id}/duplicate`).set(h).expect(201)).body;
+    const status = (body: Record<string, unknown>) => api().patch(`/commercial/proposals/status/${draft.id}`).set(h).send(body);
+    const ask = (await status({ status: 'aceita' }).expect(409)).body;
+    expect(ask.needsConfirm).toBe(true);
+    expect(ask.warnings.join(' ')).toContain('ainda não foi enviada');
+    expect(await contractsOf(draft.id)).toBe(0);
+    await status({ status: 'aceita', force: true }).expect(200);
+    const sale = await testDb().commercial_Contract.findFirstOrThrow({ where: { proposalId: draft.id } });
+    expect(sale.documentHash).toBeTruthy();
+    // recusar a aceita: avisa que a venda vai junto
+    expect((await status({ status: 'recusada' }).expect(409)).body.warnings.join(' ')).toContain(sale.number);
+    await status({ status: 'recusada', force: true }).expect(200);
+    expect((await testDb().commercial_Contract.findUniqueOrThrow({ where: { id: sale.id } })).status).toBe('cancelado');
+    // aceitar de novo reabre a venda de antes (não cria outra)
+    expect((await status({ status: 'aceita' }).expect(409)).body.warnings.join(' ')).toContain('reaberta');
+    await status({ status: 'aceita', force: true }).expect(200);
+    expect(await contractsOf(draft.id)).toBe(1);
+    expect((await testDb().commercial_Contract.findUniqueOrThrow({ where: { id: sale.id } })).status).toBe('vigente');
+    await status({ status: 'aceita', force: true }).expect(409); // já aceita
+  });
+
+  it('editar a proposta enviada volta a rascunho: o cliente não aceita o documento velho e o reenvio usa o mesmo link', async () => {
+    const { h, proposal, sent } = await cenario();
+    const edited = (await api().put(`/commercial/proposals/${proposal.id}`).set(h).send({ ...sent.draft, title: 'Outro título' }).expect(200)).body;
+    expect(edited).toMatchObject({ status: 'rascunho', editable: true });
+    expect(edited.draft.title).toBe('Outro título');
+    // o link continua, mas não mostra nem aceita o documento antigo
+    expect((await api().get(`/commercial/public/proposals/${sent.publicKey}`).expect(200)).body).toMatchObject({ status: 'rascunho', html: null, canDecide: false });
+    await aceitar(sent).expect(409);
+    const again = (await api().patch(`/commercial/proposals/status/${proposal.id}`).set(h).send({ status: 'enviada' }).expect(200)).body;
+    expect(again.publicKey).toBe(sent.publicKey);
+    expect(again.documentHash).not.toBe(sent.documentHash);
   });
 
   it('venda rápida: parcelas que não fecham o total são recusadas sem deixar nada gravado', async () => {
