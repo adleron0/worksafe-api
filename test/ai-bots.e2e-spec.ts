@@ -423,9 +423,10 @@ describe('Bots de IA (e2e)', () => {
   it('escolha de modelo: catálogo com preço e troca de todos os bots de uma vez', async () => {
     const { company, db } = await cenario();
     const config = (await api().get('/ai/bots/config').set(auth(company.id)).expect(200)).body;
-    const hydrogen = config.models.find((model: any) => model.id === 'gemini-4-hydrogen');
-    expect(hydrogen).toMatchObject({ provider: 'gemini', recommended: true, price: { input: 1.5, output: 7.5 } });
-    expect(hydrogen.perThousand).toBeCloseTo(36.7, 1);
+    const helium = config.models.find((model: any) => model.id === 'gemini-helium');
+    expect(helium).toMatchObject({ provider: 'gemini', recommended: true, price: { input: 1.5, output: 7.5 } });
+    expect(helium.perThousand).toBeCloseTo(36.7, 1);
+    expect(config.models.find((model: any) => model.id === 'gemini-4-hydrogen')).toMatchObject({ provider: 'gemini' });
     expect(config.models.filter((model: any) => model.recommended)).toHaveLength(1);
     const total = config.bots.length;
 

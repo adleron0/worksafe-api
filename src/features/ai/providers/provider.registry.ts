@@ -24,12 +24,14 @@ export interface CatalogModel {
 /**
  * Modelos oferecidos na tela, do recomendado para os demais. Preços em dólar
  * por milhão de tokens, conferidos nas páginas dos fornecedores em 19/11/2026 (Gemini revisto em
- * 24/11/2026: 3.1 Flash-Lite e a mudança do 3.8 Flash em 1º/jan/2027).
+ * 24/11/2026: 3.1 Flash-Lite e a mudança do 3.8 Flash em 1º/jan/2027; Helium incluído em
+ * 20/12/2026 como novo recomendado, no lugar do Hydrogen).
  */
 export const MODEL_CATALOG: CatalogModel[] = [
-  { id: 'gemini-4-hydrogen', provider: 'gemini', label: 'Gemini 4 Hydrogen', recommended: true, note: 'Melhor custo-benefício: bom com ferramentas e tarefas de várias etapas, rápido.', price: { input: 1.5, output: 7.5, cached: 0.075 } },
-  { id: 'gemini-4-neon', provider: 'gemini', label: 'Gemini 4 Neon', note: 'Mais caprichado em tarefas longas e difíceis; custa o dobro do Hydrogen.', price: { input: 3, output: 15, cached: 0.15 } },
-  { id: 'gemini-3.8-flash', provider: 'gemini', label: 'Gemini 3.8 Flash', note: 'Geração anterior; erra mais com ferramentas. ATENÇÃO: dobra de preço em 1º/jan/2027 e passa a custar o mesmo que o Hydrogen (US$ 1,50 / 7,50) — aí não compensa mais.', price: { input: 0.75, output: 3.75, cached: 0.075 }, next: { from: '2027-01-01', price: { input: 1.5, output: 7.5, cached: 0.15 } } },
+  { id: 'gemini-helium', provider: 'gemini', label: 'Gemini Helium', recommended: true, note: 'Sucessor do Hydrogen (dez/2026): mesmo preço por token, mesma qualidade com mais de 40% menos tokens de saída; mais rápido e bom com ferramentas.', price: { input: 1.5, output: 7.5, cached: 0.075 } },
+  { id: 'gemini-4-hydrogen', provider: 'gemini', label: 'Gemini 4 Hydrogen', note: 'Geração anterior ao Helium, mesmo preço por token; gasta mais tokens de saída. Fica como reserva.', price: { input: 1.5, output: 7.5, cached: 0.075 } },
+  { id: 'gemini-4-neon', provider: 'gemini', label: 'Gemini 4 Neon', note: 'Mais caprichado em tarefas longas e difíceis; custa o dobro do Helium.', price: { input: 3, output: 15, cached: 0.15 } },
+  { id: 'gemini-3.8-flash', provider: 'gemini', label: 'Gemini 3.8 Flash', note: 'Geração anterior; erra mais com ferramentas. ATENÇÃO: dobra de preço em 1º/jan/2027 e passa a custar o mesmo que o Helium (US$ 1,50 / 7,50) — aí não compensa mais.', price: { input: 0.75, output: 3.75, cached: 0.075 }, next: { from: '2027-01-01', price: { input: 1.5, output: 7.5, cached: 0.15 } } },
   { id: 'gemini-3.1-flash-lite', provider: 'gemini', label: 'Gemini 3.1 Flash-Lite', note: 'Bom só para consulta, conversa e leitura (inclusive PDF); bom como modelo econômico. Para gravar no sistema, deixe o principal decidir.', price: { input: 0.25, output: 1.5, cached: 0.025 } },
   { id: 'gemini-3.5-flash-lite', provider: 'gemini', label: 'Gemini 3.5 Flash-Lite', note: 'Flash-Lite mais novo, um pouco mais caro que o 3.1; só para consulta, conversa e leitura.', price: { input: 0.3, output: 2.5, cached: 0.03 } },
   { id: 'gemini-4-carbon', provider: 'gemini', label: 'Gemini 4 Carbon', note: 'Para problemas muito pesados; exagero para os bots. Dobra de preço em 1º/dez/2026.', price: { input: 2, output: 10, cached: 0.1 }, next: { from: '2026-12-01', price: { input: 4, output: 20, cached: 0.2 } } },
@@ -75,7 +77,7 @@ export function costPerThousand(price: ModelPrice): number {
 }
 
 const PROVIDER_DEFAULT_PRICE: Record<string, ModelPrice> = {
-  gemini: MODEL_PRICES['gemini-4-hydrogen'],
+  gemini: MODEL_PRICES['gemini-helium'],
   anthropic: MODEL_PRICES['claude-sonnet-5-5'],
   openai: { input: 2, output: 8, cached: 0.5 },
   openrouter: { input: 2, output: 8, cached: 0.5 },
@@ -91,8 +93,8 @@ export const isTestProvider = (provider: string) => (provider === 'fake' || prov
 /** Modelos padrão: "rápido" para consultas, "forte" para ações com várias etapas. */
 export const DEFAULT_MODELS = {
   get provider() { return process.env.AI_DEFAULT_PROVIDER || 'gemini'; },
-  get fast() { return process.env.AI_MODEL_FAST || 'gemini-4-hydrogen'; },
-  get strong() { return process.env.AI_MODEL_STRONG || 'gemini-4-hydrogen'; },
+  get fast() { return process.env.AI_MODEL_FAST || 'gemini-helium'; },
+  get strong() { return process.env.AI_MODEL_STRONG || 'gemini-helium'; },
 };
 
 /** Fornecedores que aparecem na tela de configuração. */
