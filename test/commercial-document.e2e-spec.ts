@@ -148,6 +148,42 @@ describe('Comercial — documento, link público e aceite (e2e)', () => {
     expect((await testDb().commercial_Proposal.findUniqueOrThrow({ where: { id: proposal.id } })).documentBody).toBeNull();
   });
 
+  it('só o valor total: vale na proposta que segue o modelo, no "Ver como cliente", na prévia e no envio', async () => {
+    const { h, proposal } = await cenario();
+    const html = async () => (await api().get(`/commercial/proposals/${proposal.id}/client-view`).set(h).expect(200)).body.html as string;
+    expect(proposal.draft).toMatchObject({ documentBody: null, itemsMode: 'detalhado' });
+    expect(await html()).toContain('Valor unit.');
+
+    const preview = (await api().post(`/commercial/proposals/${proposal.id}/document-preview`).set(h).send({ itemsMode: 'global' }).expect(201)).body;
+    expect(preview.html).not.toContain('Valor unit.');
+
+    // editar uma proposta que já existia, sem texto próprio
+    const saved = (await api().put(`/commercial/proposals/${proposal.id}`).set(h).send({ ...proposal.draft, itemsMode: 'global' }).expect(200)).body;
+    expect(saved.draft).toMatchObject({ documentBody: null, itemsMode: 'global' });
+    const global = await html();
+    expect(global).toContain('Alpinista N1');
+    expect(global).toContain('20.589,11');
+    expect(global).not.toContain('Valor unit.');
+
+    // o envio congela o mesmo formato
+    const sentProposal = await enviar(h, proposal.id);
+    expect(sentProposal.draft.itemsMode).toBe('global');
+    const view = (await api().get(pub(sentProposal.publicKey)).expect(200)).body;
+    expect(view.html).not.toContain('Valor unit.');
+  });
+
+  it('a proposta nova nasce com o formato da tabela do modelo, e mudar o modelo depois não a altera', async () => {
+    const { h, customer } = await cenario();
+    const template = (await api().get('/commercial/templates').set(h).expect(200)).body.find((t: any) => t.kind === 'servico');
+    await api().put(`/commercial/templates/${template.id}`).set(h).send({ itemsMode: 'global' }).expect(200);
+    const create = (extra = {}) => api().post('/commercial/proposals').set(h).send({ kind: 'servico', customerId: customer.id, title: 'Nova', ...extra }).expect(201);
+    const born = (await create()).body;
+    expect(born.draft.itemsMode).toBe('global');
+    expect((await create({ itemsMode: 'detalhado' })).body.draft.itemsMode).toBe('detalhado');
+    await api().put(`/commercial/templates/${template.id}`).set(h).send({ itemsMode: 'detalhado' }).expect(200);
+    expect((await api().get(`/commercial/proposals/${born.id}`).set(h).expect(200)).body.draft.itemsMode).toBe('global');
+  });
+
   it('enviar congela o documento, gera o link e a página pública mostra só o documento', async () => {
     const { h, proposal } = await cenario();
     const sentProposal = await enviar(h, proposal.id);

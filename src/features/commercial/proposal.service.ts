@@ -808,12 +808,15 @@ export class ProposalService {
     return lines;
   }
 
-  /** Corpo, termos e formato a usar: os da proposta, ou os do modelo quando ela ainda não tem documento. */
+  /**
+   * Corpo e termos a usar: os da proposta, ou os do modelo quando ela ainda não tem documento.
+   * O formato da tabela de itens é sempre o da proposta (ela nasce com o do modelo).
+   */
   private async documentSource(companyId: number, draft: Draft) {
     if (draft.documentBody) return { body: draft.documentBody, termIds: draft.termIds, itemsMode: draft.itemsMode, templateId: draft.templateId };
     const template = await this.documents.templateFor(companyId, draft.kind, draft.templateId);
     if (!template) throw new BadRequestException('Cadastre um modelo de proposta antes de gerar o documento');
-    return { body: template.body, termIds: draft.termIds.length ? draft.termIds : template.termIds, itemsMode: (draft.documentBody ? draft.itemsMode : template.itemsMode) as ItemsMode, templateId: template.id };
+    return { body: template.body, termIds: draft.termIds.length ? draft.termIds : template.termIds, itemsMode: draft.itemsMode, templateId: template.id };
   }
 
   private async renderFor(companyId: number, number: string, date: Date, draft: Draft, result: ReturnType<ProposalService['calc']>) {
@@ -1039,6 +1042,11 @@ export class ProposalService {
     const kind = (KINDS.includes(body.kind) ? body.kind : 'servico') as CommercialProposalKind;
     const seeded = Array.isArray(body.sections) ? body : { ...body, sections: PRESETS[kind].map((section) => ({ ...section, items: [] })) };
     const draft = this.parse(seeded, actor, snapshot);
+    // sem formato informado, a tabela de itens nasce como a do modelo
+    if (!ITEMS_MODES.includes(body.itemsMode)) {
+      const mode = (await this.documents.templateFor(actor.companyId, draft.kind, draft.templateId))?.itemsMode as ItemsMode;
+      if (ITEMS_MODES.includes(mode)) draft.itemsMode = mode;
+    }
     // sem vendedor informado, a proposta nasce com quem a está criando
     if (!('sellerId' in body) && actor.userId && (await this.prisma.user.findFirst({ where: { id: actor.userId, companyId: actor.companyId, inactiveAt: null }, select: { id: true } }))) draft.sellerId = actor.userId;
     if (!this.explicitCommission(actor, body)) await this.applyCommissionDefault(actor.companyId, draft, snapshot);
